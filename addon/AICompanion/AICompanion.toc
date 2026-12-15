@@ -1,0 +1,7 @@
+## Interface: 30300
+## Title: AI Companion
+## Notes: Chat panel for the server-side AI companion (mod-ai-companion). Type /ai <question>.
+## Version: 0.4.0
+## SavedVariables: AICompanionDB
+
+AICompanion.lua

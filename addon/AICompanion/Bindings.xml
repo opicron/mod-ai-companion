@@ -1,0 +1,5 @@
+<Bindings>
+  <Binding name="AICOMPANION_TOGGLE" header="AICOMPANION">
+    AICompanion_Toggle()
+  </Binding>
+</Bindings>

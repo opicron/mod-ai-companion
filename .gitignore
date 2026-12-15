@@ -1,0 +1,5 @@
+# Local configuration is never committed; only the .conf.dist template is.
+*.conf
+!*.conf.dist
+.DS_Store
+Thumbs.db

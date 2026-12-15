@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#ifndef MOD_AI_COMPANION_CONFIG_H
+#define MOD_AI_COMPANION_CONFIG_H
+
+#include <cstdint>
+#include <string>
+
+namespace AICompanion
+{
+struct Config
+{
+    bool        enabled = true;
+    std::string url;
+    std::string model;
+    uint32_t    maxTokens = 700;
+    float       temperature = 0.5f;
+    uint32_t    timeoutSeconds = 30;
+    uint32_t    workers = 2;
+    uint32_t    maxQueue = 8;
+    uint32_t    flushIntervalMs = 200;
+    uint32_t    historyTurns = 6;
+    uint32_t    cooldownSeconds = 2;
+    uint32_t    maxRequestChars = 1000;
+    std::string systemPrompt;
+    std::string guidesDir;
+    bool        travelEnabled = false;
+    uint32_t    travelMinSecurity = 2;
+    bool        debug = false;
+};
+
+// Reads worldserver config. World thread only.
+void LoadConfig();
+
+// Returns a copy, so worker threads never observe a reload half-way.
+Config GetConfig();
+}
+
+#endif

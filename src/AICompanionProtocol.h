@@ -1,0 +1,146 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#ifndef MOD_AI_COMPANION_PROTOCOL_H
+#define MOD_AI_COMPANION_PROTOCOL_H
+
+// Wire protocol between the AICompanion addon and this module.
+//
+// Transport: addon messages with prefix "AICMP", whispered to oneself. On the
+// 3.3.5 wire that is a LANG_ADDON whisper whose text is "AICMP\t<payload>".
+// A message is at most 255 bytes including the envelope.
+//
+//   client -> server                      server -> client
+//   HELLO~<protocol>                      READY~<protocol>[~travel] | OFF~<reason>
+//   REQ~<id>~<i>/<n>~<text chunk>         D~<id>~<escaped text>
+//   CANCEL~<id>                           END~<id>
+//   RESET                                 ERR~<id>~<reason>
+//   GO~<kind>~<id>                        NOTE~<escaped text>
+//   GO~zonexy~<zone>~<x>~<y>
+//                                         T~<id>~<tool name> <arguments>
+//
+// GO asks to be taken to a link's target (kind npc, quest or dungeon), or to
+// a point on a zone map (zone = area id or English name, x and y = map
+// percentages); the
+// answer is a NOTE, which the addon prints as a line of its own. READY carries
+// "travel" when the player may use GO.
+//
+// One T per lookup the model makes, escaped like D text and cut short if long;
+// the addon shows it as progress.
+//
+// Text in D messages is escaped so a message never contains a raw newline:
+// backslash -> "\\", newline -> "\n". Carriage returns and other control
+// characters are dropped.
+//
+// Because every backslash from the model is doubled, the server can embed its
+// own sequences that the model cannot forge. Links use them, with fields
+// separated by '^':
+//   \Li<entry>^<quality>^<name>\E                        item
+//   \Lq<id>^<level>^<title>\E                            quest
+//   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
+//   \Ld<id>^<name>^<type>^<entrance>\E                   dungeon or raid
+//   \Lp<zone id>^<x>^<y>^<zone name>\E                   place on a zone map (x, y in percent)
+// The addon turns these into hyperlinks. A link is never split across messages.
+//
+// The model asks for a link by writing [[item:ID]], [[quest:ID]], [[npc:ID]] or
+// [[dungeon:ID]], and copies [[loc:ZONE:X:Y]] markers from tool results for places.
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+
+namespace AICompanion
+{
+constexpr char             Envelope[] = "AICMP\t";
+constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
+constexpr unsigned         ProtocolVersion = 1;
+constexpr std::size_t      MaxWireLength = 255;
+constexpr std::size_t      MaxIdLength = 8;
+// Envelope + "D~" + id + "~" leaves this much for escaped text.
+constexpr std::size_t      DeltaBudget = MaxWireLength - EnvelopeLength - 2 - MaxIdLength - 1;
+// Longest "[[...]]" marker body the stream scanner waits for before treating "[[" as plain text.
+constexpr std::size_t      MaxMarkerLength = 64;
+
+// Request ids come from the client and are echoed back; keep them boring.
+inline bool IsValidId(std::string_view id)
+{
+    if (id.empty() || id.size() > MaxIdLength)
+        return false;
+    for (char c : id)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+            return false;
+    return true;
+}
+
+// Byte length of the UTF-8 sequence starting with this lead byte; 1 for
+// anything that is not a valid lead byte, so garbage still makes progress.
+inline std::size_t Utf8SequenceLength(unsigned char lead)
+{
+    if (lead < 0x80)
+        return 1;
+    if ((lead & 0xE0) == 0xC0)
+        return 2;
+    if ((lead & 0xF0) == 0xE0)
+        return 3;
+    if ((lead & 0xF8) == 0xF0)
+        return 4;
+    return 1;
+}
+
+// Takes escaped text from the front of `raw` (starting at `offset`) until
+// `budget` bytes of output are filled, never splitting a UTF-8 sequence or an
+// escape pair. Advances `offset` past what was consumed.
+//
+// A UTF-8 sequence cut off at the very end of `raw` is left unconsumed when
+// `final` is false, because the rest of it may still be on its way; when
+// `final` is true it is dropped.
+inline std::string TakeEscapedPiece(std::string_view raw, std::size_t& offset, std::size_t budget, bool final)
+{
+    std::string out;
+    out.reserve(budget);
+    while (offset < raw.size())
+    {
+        unsigned char const c = static_cast<unsigned char>(raw[offset]);
+        if (c == '\n')
+        {
+            if (out.size() + 2 > budget)
+                break;
+            out += "\\n";
+            ++offset;
+        }
+        else if (c == '\\')
+        {
+            if (out.size() + 2 > budget)
+                break;
+            out += "\\\\";
+            ++offset;
+        }
+        else if (c < 0x20 || c == 0x7F)
+        {
+            if (c == '\t')
+            {
+                if (out.size() + 1 > budget)
+                    break;
+                out += ' ';
+            }
+            ++offset;
+        }
+        else
+        {
+            std::size_t const length = Utf8SequenceLength(c);
+            if (offset + length > raw.size())
+            {
+                if (final)
+                    offset = raw.size();
+                break;
+            }
+            if (out.size() + length > budget)
+                break;
+            out.append(raw.substr(offset, length));
+            offset += length;
+        }
+    }
+    return out;
+}
+}
+
+#endif

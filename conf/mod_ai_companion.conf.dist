@@ -1,0 +1,127 @@
+[worldserver]
+
+########################################
+# AI Companion (mod-ai-companion)
+########################################
+#
+# In-game advisor backed by an OpenAI-compatible LLM endpoint that you run
+# yourself. It answers from live server data through lookup tools and can,
+# when enabled, take the player to a place. Needs the AICompanion client addon
+# (addon/AICompanion in this module).
+
+# AICompanion.Enable
+#     Description: Master switch. When 0 the addon is told the service is off.
+#     Default:     1
+AICompanion.Enable = 1
+
+# AICompanion.Url
+#     Description: Full URL of the OpenAI-compatible chat completions endpoint
+#                  (vLLM, llama.cpp server, Ollama, LM Studio, ...). The model
+#                  must support tool calling and streaming. Only http:// is
+#                  supported; any other scheme makes every request fail with
+#                  an error shown to the player.
+#     Default:     http://127.0.0.1:8000/v1/chat/completions
+AICompanion.Url = http://127.0.0.1:8000/v1/chat/completions
+
+# AICompanion.Model
+#     Description: Model name sent in the request, exactly as your endpoint
+#                  lists it.
+#     Default:     local-model
+AICompanion.Model = local-model
+
+# AICompanion.MaxTokens
+#     Description: Upper bound on generated tokens per reply.
+#     Range:       16 - 8192 (values outside are clamped)
+#     Default:     700
+AICompanion.MaxTokens = 700
+
+# AICompanion.Temperature
+#     Description: Sampling temperature.
+#     Default:     0.5
+AICompanion.Temperature = 0.5
+
+# AICompanion.TimeoutSeconds
+#     Description: Connect timeout, and the longest silence tolerated between
+#                  two stream chunks before the request is failed.
+#     Range:       3 - 600 (values outside are clamped)
+#     Default:     30
+AICompanion.TimeoutSeconds = 30
+
+# AICompanion.Workers
+#     Description: Number of worker threads doing HTTP. This is the number of
+#                  replies that can stream at the same time. Read at startup only.
+#     Range:       1 - 16 (values outside are clamped)
+#     Default:     2
+AICompanion.Workers = 2
+
+# AICompanion.MaxQueue
+#     Description: Requests allowed to wait for a free worker. Beyond this the
+#                  player is told the companion is busy.
+#     Default:     8
+AICompanion.MaxQueue = 8
+
+# AICompanion.FlushIntervalMs
+#     Description: How often streamed text is pushed to clients.
+#     Range:       50 - 2000 (values outside are clamped)
+#     Default:     200
+AICompanion.FlushIntervalMs = 200
+
+# AICompanion.HistoryTurns
+#     Description: Question/answer pairs kept per player as conversation
+#                  context. In memory only; cleared on logout or /ai reset.
+#     Range:       0 - 50 (larger values are clamped; 0 disables conversation context)
+#     Default:     6
+AICompanion.HistoryTurns = 6
+
+# AICompanion.CooldownSeconds
+#     Description: Minimum time between two requests from the same player.
+#     Default:     2
+AICompanion.CooldownSeconds = 2
+
+# AICompanion.MaxRequestChars
+#     Description: Longest accepted request, in bytes.
+#     Range:       50 - 4000 (values outside are clamped)
+#     Default:     1000
+AICompanion.MaxRequestChars = 1000
+
+# AICompanion.SystemPrompt
+#     Description: Instructions for the model. The character snapshot is
+#                  appended automatically.
+AICompanion.SystemPrompt = You are an in-game advisor for World of Warcraft: Wrath of the Lich King, patch 3.3.5a, on a private AzerothCore realm. Help the player with quests, dungeons, talents, gear and professions. Use the character state below; do not ask for information it already contains. Only mention things that exist in patch 3.3.5a. If you are not sure about a specific item, quest or number, say so instead of guessing. You cannot perform actions in the game yet, only advise. Reply in plain text without markdown, asterisks or headings. Be concise: a few short paragraphs or a short list using dashes. Item links show the full tooltip when hovered, so never list an item's stats, armor, quality, item level or level requirement in your answer. Say in a few words why it suits the player and where it comes from, nothing more.
+
+# AICompanion.GuidesDir
+#     Description: Directory of guides the model can consult, one .md or .txt
+#                  file per subject (for example playerbots.md). The file name
+#                  is the guide's name and its first line its description;
+#                  the model is shown that list and reads a guide in full
+#                  when a question touches it. Files are read at startup and
+#                  on config reload, at most 200000 bytes each (the rest of a
+#                  longer file is ignored). An unreadable directory is logged
+#                  as an error and no guides are offered.
+#     Default:     "" (no guides)
+AICompanion.GuidesDir = ""
+
+# AICompanion.Travel.Enable
+#     Description: Let players Alt-click an NPC, quest or dungeon link in the
+#                  companion panel to be teleported there: to the nearest
+#                  spawn of the NPC, to whoever gives or takes the quest, or
+#                  to the dungeon entrance. Playerbots in the player's group
+#                  are teleported along; other players are not. Refused while
+#                  dead, in combat, on a taxi or in a battleground.
+#                  This is a free teleport for everyone at or above
+#                  AICompanion.Travel.MinSecurity.
+#     Default:     0 (off)
+AICompanion.Travel.Enable = 0
+
+# AICompanion.Travel.MinSecurity
+#     Description: Lowest account security level allowed to travel.
+#                  0 = player, 1 = moderator, 2 = game master,
+#                  3 = administrator. Setting 0 gives every player a free
+#                  teleport to any NPC or dungeon entrance.
+#     Default:     2
+AICompanion.Travel.MinSecurity = 2
+
+# AICompanion.Debug
+#     Description: Log each request (prompt size, timings) to the server log.
+#     Default:     0
+AICompanion.Debug = 0

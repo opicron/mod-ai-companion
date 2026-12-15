@@ -1,0 +1,1226 @@
+-- AI Companion: UI for the server-side mod-ai-companion module.
+--
+-- All game logic and the LLM call live on the server. This addon only sends
+-- the player's question and renders the streamed answer.
+--
+-- Protocol (addon messages, prefix "AICMP", whispered to self):
+--   client -> server                    server -> client
+--   HELLO~<protocol>                    READY~<protocol> | OFF~<reason>
+--   REQ~<id>~<i>/<n>~<text chunk>       D~<id>~<escaped text>
+--   CANCEL~<id>                         END~<id>
+--   RESET                               ERR~<id>~<reason>
+--
+-- Escapes in D/ERR text: "\n" newline, "\\" backslash, and server-made links
+--   \Li<entry>^<quality>^<name>\E                        item
+--   \Lq<id>^<level>^<title>\E                            quest
+--   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
+
+local PREFIX = "AICMP"
+local PROTOCOL = 1
+local CHUNK_BYTES = 200        -- request text per addon message
+local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
+local MAX_ENTRIES = 60         -- transcript blocks kept
+local SPLIT_AT = 1000          -- start a new text block past this many bytes
+local RESPONSE_TIMEOUT = 45    -- seconds without any server message
+local HANDSHAKE_TIMEOUT = 5    -- same, when the server never answered HELLO
+
+-- Player settings, kept in AICompanionDB. Opacity and scale are percentages
+-- so every setting is a whole number a slider can step through.
+local DEFAULTS = {
+    width = 440,
+    height = 380,
+    font = 1,          -- index into FONTS
+    fontSize = 14,
+    alpha = 85,        -- background opacity
+    scale = 100,
+    scrollStep = 40,   -- pixels per scrollbar arrow click or wheel notch
+    keepTranscript = true,
+}
+
+local FONTS = {
+    { name = "Arial Narrow", path = "Fonts\\ARIALN.TTF" },
+    { name = "Friz Quadrata", path = "Fonts\\FRIZQT__.TTF" },
+    { name = "Morpheus", path = "Fonts\\MORPHEUS.TTF" },
+    { name = "Skurri", path = "Fonts\\SKURRI.TTF" },
+}
+
+-- Set at login, once the saved variables are loaded.
+local db = DEFAULTS
+
+local function ApplyFont(target)
+    target:SetFont((FONTS[db.font] or FONTS[1]).path, db.fontSize)
+end
+local ENTRY_GAP = 8            -- pixels between transcript entries
+local BLANK_LINE_HEIGHT = 8    -- pixels an empty line in an answer takes
+
+local COLOR_YOU = "|cff7fbfff"
+local COLOR_AI = "|cffffd100"
+local COLOR_NOTE = "|cff999999"
+local COLOR_ERROR = "|cffff5555"
+local COLOR_NPC = "|cff66ccff"
+local COLOR_QUEST = "|cffffff00"
+local COLOR_DUNGEON = "|cffff9933"
+local COLOR_PLACE = "|cff66ff99"
+
+local QUALITY_COLORS = {
+    [0] = "|cff9d9d9d", [1] = "|cffffffff", [2] = "|cff1eff00", [3] = "|cff0070dd",
+    [4] = "|cffa335ee", [5] = "|cffff8000", [6] = "|cffe6cc80", [7] = "|cffe6cc80",
+}
+
+local state = {
+    ready = false,      -- server answered the handshake
+    off = nil,          -- reason the server gave for being unavailable
+    nextId = 0,
+    activeId = nil,     -- request currently streaming
+    lastActivity = 0,
+    entries = {},       -- { prefix = "...", text = "..." }; text is display-ready
+    travel = false,     -- server lets this player Alt-click links to travel
+}
+
+-- NPC links have no native tooltip; what the server told us about each is kept here.
+local npcInfo = {}
+-- Same for dungeon and raid links.
+local dungeonInfo = {}
+
+local frame, scroll, child, input, button, measure
+local blocks = {}
+local needsScroll = false
+-- True while the view should follow new text. Scrolling up to read turns it
+-- off; scrolling back to the end, or asking something, turns it on again.
+local stickToEnd = true
+-- Set from a layout change until the scroll position has been brought up to
+-- date, so the scroll events that causes are not mistaken for the player.
+local layoutPending = false
+-- The scroll range needs a frame or two to settle after a layout change, and
+-- longer when the panel has just been opened; the position is applied on each.
+local settleFrames = 0
+-- Where to put the view once things have settled, when it is not following
+-- the end: the position the panel was closed at.
+local restoreOffset
+-- Button that jumps to the end; only visible while scrolled up.
+local jumpButton
+
+local function UpdateJumpButton()
+    if jumpButton then
+        if stickToEnd then
+            jumpButton:Hide()
+        else
+            jumpButton:Show()
+        end
+    end
+end
+local needsLinkRefresh = false
+
+----------------------------------------------------------------------
+-- Text decoding
+----------------------------------------------------------------------
+
+-- Plain text must not be able to inject colour codes, textures or links.
+local function Sanitize(text)
+    return (text:gsub("|", "||"))
+end
+
+-- The client only knows items it has seen. Showing an unknown item in a
+-- tooltip is what makes it ask the server, so a hidden tooltip does that as
+-- soon as a link arrives and the data is there by the time the player hovers.
+local scanTip
+local function RequestItem(id)
+    if GetItemInfo(id) then
+        return
+    end
+    if not scanTip then
+        scanTip = CreateFrame("GameTooltip", "AICompanionScanTip", nil, "GameTooltipTemplate")
+    end
+    scanTip:SetOwner(UIParent, "ANCHOR_NONE")
+    scanTip:SetHyperlink("item:" .. id)
+    scanTip:Hide()
+end
+
+local function BuildLink(token)
+    local kind, body = token:sub(1, 1), token:sub(2)
+    if kind == "i" then
+        local id, quality, name = body:match("^(%d+)%^(%d+)%^(.*)$")
+        if id then
+            RequestItem(id)
+            return (QUALITY_COLORS[tonumber(quality)] or QUALITY_COLORS[1]) .. "|Hitem:" .. id
+                .. ":0:0:0:0:0:0:0:" .. UnitLevel("player") .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    elseif kind == "q" then
+        local id, level, title = body:match("^(%d+)%^(%-?%d+)%^(.*)$")
+        if id then
+            return COLOR_QUEST .. "|Hquest:" .. id .. ":" .. level .. "|h[" .. Sanitize(title) .. "]|h|r"
+        end
+    elseif kind == "n" then
+        local id, name, subname, level, location = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^([^%^]*)%^(.*)$")
+        if id then
+            npcInfo[id] = { name = name, subname = subname, level = level, location = location }
+            return COLOR_NPC .. "|Haicnpc:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    elseif kind == "p" then
+        -- A place on a zone map. Everything the click needs is in the link itself.
+        local zone, x, y, name = body:match("^(%d+)%^([%d%.]+)%^([%d%.]+)%^(.*)$")
+        if zone then
+            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. "|h[" .. Sanitize(name)
+                .. " " .. x .. ", " .. y .. "]|h|r"
+        end
+    elseif kind == "d" then
+        local id, name, kindText, entrance = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^(.*)$")
+        if id then
+            dungeonInfo[id] = { name = name, kind = kindText, entrance = entrance }
+            return COLOR_DUNGEON .. "|Haicdgn:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    end
+    return ""
+end
+
+-- Turns wire text into display text. Links never span two messages, so each
+-- message decodes on its own.
+local function Decode(wire)
+    local out = {}
+    local position = 1
+    while true do
+        local slash = wire:find("\\", position, true)
+        if not slash then
+            table.insert(out, Sanitize(wire:sub(position)))
+            break
+        end
+        table.insert(out, Sanitize(wire:sub(position, slash - 1)))
+        local code = wire:sub(slash + 1, slash + 1)
+        position = slash + 2
+        if code == "n" then
+            table.insert(out, "\n")
+        elseif code == "\\" then
+            table.insert(out, "\\")
+        elseif code == "L" then
+            local stop = wire:find("\\E", position, true)
+            if not stop then
+                break
+            end
+            table.insert(out, BuildLink(wire:sub(position, stop - 1)))
+            position = stop + 2
+        end
+    end
+    return table.concat(out)
+end
+
+----------------------------------------------------------------------
+-- Links
+----------------------------------------------------------------------
+
+-- Item link under the cursor whose data has not arrived yet, and the frame it belongs to.
+local pendingLink, pendingOwner
+
+-- Item link the tooltip is showing, for the shift-compare tooltips, and whether they are up.
+local hoverOwner, comparing
+-- When the view last scrolled. A link that slides under a resting cursor is
+-- not being pointed at, so no tooltip opens until the scrolling has stopped.
+local lastScrollTime = 0
+-- The link under the cursor, and the one to show again once scrolling stops:
+-- { owner = block, link = "..." }.
+local hoverLink
+local resumeHover
+
+local function HideCompare()
+    comparing = false
+    for i = 1, 3 do
+        local shopping = _G["ShoppingTooltip" .. i]
+        if shopping then
+            shopping:Hide()
+        end
+    end
+end
+
+-- Same as Blizzard's bag and item-ref tooltips: hold the compare modifier
+-- (Shift by default) to see the equipped item next to the hovered one.
+local function UpdateCompare()
+    if not hoverOwner or not GameTooltip:IsOwned(hoverOwner) or not GameTooltip:GetItem() then
+        if comparing then
+            HideCompare()
+        end
+        return
+    end
+    local want = IsModifiedClick("COMPAREITEMS")
+    if want and not comparing then
+        comparing = true
+        GameTooltip_ShowCompareItem(GameTooltip)
+    elseif not want and comparing then
+        HideCompare()
+    end
+end
+
+local function OnLinkEnter(self, link)
+    if GetTime() - lastScrollTime < 0.3 then
+        -- Not shown while the text is moving, but remembered: the client reports
+        -- entering a link only once, so dropping this would leave the link dead
+        -- until the cursor left it and came back.
+        resumeHover = { owner = self, link = link }
+        return
+    end
+    pendingLink, pendingOwner = nil, nil
+    hoverOwner = self
+    hoverLink = link
+    HideCompare()
+    GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+    local npcId = link:match("^aicnpc:(%d+)")
+    local dungeonId = link:match("^aicdgn:(%d+)")
+    local placeX, placeY = link:match("^aicloc:%d+:([%d%.]+):([%d%.]+)")
+    if placeX then
+        GameTooltip:AddLine("Map location", 1, 1, 1)
+        GameTooltip:AddLine(placeX .. ", " .. placeY, 0.4, 0.8, 1)
+    elseif dungeonId then
+        local info = dungeonInfo[dungeonId]
+        if not info then
+            return
+        end
+        GameTooltip:AddLine(info.name, 1, 1, 1)
+        if info.kind ~= "" then
+            GameTooltip:AddLine(info.kind, 1, 0.82, 0)
+        end
+        if info.entrance ~= "" then
+            GameTooltip:AddLine("Entrance: " .. info.entrance, 0.4, 0.8, 1, true)
+        end
+    elseif npcId then
+        local info = npcInfo[npcId]
+        if not info then
+            return
+        end
+        GameTooltip:AddLine(info.name, 1, 1, 1)
+        if info.subname ~= "" then
+            GameTooltip:AddLine("<" .. info.subname .. ">", 0.8, 0.8, 0.8)
+        end
+        if info.level ~= "" then
+            GameTooltip:AddLine("Level " .. info.level, 1, 0.82, 0)
+        end
+        if info.location ~= "" then
+            GameTooltip:AddLine(info.location, 0.4, 0.8, 1, true)
+        end
+    elseif link:match("^item:") and not GetItemInfo(link) then
+        -- An unknown item would show as an empty sliver; say so and fill it in when the data arrives.
+        RequestItem(link:match("^item:(%d+)"))
+        GameTooltip:AddLine("Loading item...", 0.6, 0.6, 0.6)
+        pendingLink, pendingOwner = link, self
+    else
+        GameTooltip:SetHyperlink(link)
+    end
+    if state.travel and (npcId or dungeonId or placeX or link:match("^quest:")) then
+        GameTooltip:AddLine("Alt-click to travel there", 0.5, 1, 0.5)
+    end
+    GameTooltip:Show()
+end
+
+local function HideLinkTooltip()
+    pendingLink, pendingOwner = nil, nil
+    hoverOwner = nil
+    hoverLink = nil
+    HideCompare()
+    GameTooltip:Hide()
+end
+
+-- The client says the cursor left the link.
+local function OnLinkLeave()
+    resumeHover = nil
+    HideLinkTooltip()
+end
+
+-- Once scrolling has stopped, brings back the tooltip of the link the cursor
+-- is still resting on. The cursor has to be over that line of text: a line
+-- that scrolled away took its link with it.
+local function ResumeLinkTooltip()
+    if not resumeHover or GetTime() - lastScrollTime < 0.3 then
+        return
+    end
+    local owner, link = resumeHover.owner, resumeHover.link
+    resumeHover = nil
+    if owner:IsVisible() and MouseIsOver(owner) then
+        OnLinkEnter(owner, link)
+    end
+end
+
+local function UpdatePendingTooltip()
+    if pendingLink and GetItemInfo(pendingLink) then
+        local link, owner = pendingLink, pendingOwner
+        pendingLink, pendingOwner = nil, nil
+        GameTooltip:SetOwner(owner, "ANCHOR_CURSOR")
+        GameTooltip:SetHyperlink(link)
+        GameTooltip:Show()
+        HideCompare() -- UpdateCompare reopens them for the item now shown
+    end
+end
+
+local function OnLinkClick(self, link, text, mouseButton)
+    local npcId = link:match("^aicnpc:(%d+)")
+    local dungeonId = link:match("^aicdgn:(%d+)")
+    local placeZone, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
+    if placeZone then
+        if IsAltKeyDown() and state.travel then
+            SendAddonMessage(PREFIX, "GO~zonexy~" .. placeZone .. "~" .. placeX .. "~" .. placeY, "WHISPER",
+                UnitName("player"))
+        end
+        return
+    end
+    if IsAltKeyDown() and state.travel then
+        -- The server knows where these are and takes us (and party bots) there.
+        local questId = link:match("^quest:(%d+)")
+        local kind = npcId and "npc" or dungeonId and "dungeon" or questId and "quest"
+        if kind then
+            SendAddonMessage(PREFIX, "GO~" .. kind .. "~" .. (npcId or dungeonId or questId), "WHISPER",
+                UnitName("player"))
+            return
+        end
+    end
+    if dungeonId then
+        return
+    end
+    if npcId then
+        -- No client window exists for an NPC template; shift-click pastes the name.
+        local info = npcInfo[npcId]
+        if info and IsShiftKeyDown() and ChatFrameEditBox and ChatFrameEditBox:IsVisible() then
+            ChatFrameEditBox:Insert(info.name)
+        end
+        return
+    end
+    -- Standard handling: tooltip window, shift-click to link in chat, ctrl-click to preview.
+    SetItemRef(link, text, mouseButton)
+end
+
+----------------------------------------------------------------------
+-- Transcript
+----------------------------------------------------------------------
+
+-- Each line of the transcript is a SimpleHTML frame, the one text widget in
+-- this client whose hyperlinks can be hovered and clicked.
+local function CreateBlock()
+    local block = CreateFrame("SimpleHTML", nil, child)
+    block:SetFontObject(ChatFontNormal)
+    ApplyFont(block)
+    block:SetJustifyH("LEFT")
+    if block.SetHyperlinksEnabled then
+        block:SetHyperlinksEnabled(true)
+    end
+    block:SetScript("OnHyperlinkEnter", OnLinkEnter)
+    block:SetScript("OnHyperlinkLeave", OnLinkLeave)
+    block:SetScript("OnHyperlinkClick", OnLinkClick)
+    return block
+end
+
+-- SimpleHTML works out where its links can be hovered when the text is set,
+-- from where the block is on screen at that moment. A block that has moved
+-- since (new layout, scrolling) keeps the old areas, which then cover only a
+-- sliver of the link, so the text is set again once things have settled.
+local function RefreshLinks()
+    for _, block in ipairs(blocks) do
+        if block:IsShown() and block.shownText then
+            block:SetText(block.shownText)
+        end
+    end
+end
+
+-- One SimpleHTML block per line of text. A block holding several paragraphs
+-- draws the blank lines between them but leaves them out when working out
+-- where its links are, so the hover areas end up above the links they belong
+-- to. A block that never contains a line break cannot drift like that.
+local function Relayout()
+    local width = child:GetWidth()
+    local total = 0
+    local used = 0
+    measure:SetWidth(width)
+    for _, entry in ipairs(state.entries) do
+        local text = entry.prefix .. entry.text
+        if entry.streaming then
+            text = text .. COLOR_NOTE .. "_|r"
+        end
+        if used > 0 and not entry.continued then
+            total = total + ENTRY_GAP
+        end
+        for line in (text .. "\n"):gmatch("(.-)\n") do
+            if line:match("^%s*$") then
+                total = total + BLANK_LINE_HEIGHT
+            else
+                used = used + 1
+                local block = blocks[used]
+                if not block then
+                    block = CreateBlock()
+                    blocks[used] = block
+                end
+                -- SimpleHTML does not report its content height; a FontString
+                -- with the same font, width and text does.
+                measure:SetText(line)
+                local height = math.max(measure:GetHeight(), 12) + 2
+
+                block:ClearAllPoints()
+                block:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -total)
+                block:SetWidth(width)
+                block:SetHeight(height)
+                block:SetText(line)
+                block.shownText = line
+                block:Show()
+                total = total + height
+            end
+        end
+    end
+    for i = used + 1, #blocks do
+        blocks[i]:Hide()
+    end
+    measure:SetText("")
+    child:SetHeight(math.max(total, 1))
+    needsScroll = true
+    layoutPending = true
+end
+
+-- `text` must already be display-ready (sanitized or decoded).
+local function AddEntry(prefix, text, continued)
+    local entry = { prefix = prefix, text = text or "", continued = continued }
+    table.insert(state.entries, entry)
+    while #state.entries > MAX_ENTRIES do
+        table.remove(state.entries, 1)
+    end
+    return entry
+end
+
+local function Note(text, color)
+    AddEntry((color or COLOR_NOTE) .. text .. "|r", "")
+    Relayout()
+end
+
+-- The answer block currently being streamed into.
+local current
+
+-- Grey progress line shown while the server looks things up; gone once the answer starts.
+local statusEntry
+
+local function ClearStatus()
+    if not statusEntry then
+        return
+    end
+    for i, entry in ipairs(state.entries) do
+        if entry == statusEntry then
+            table.remove(state.entries, i)
+            break
+        end
+    end
+    statusEntry = nil
+end
+
+local function SetStatus(text)
+    if not statusEntry then
+        statusEntry = AddEntry("", "")
+    end
+    statusEntry.prefix = COLOR_NOTE .. text .. "|r"
+    Relayout()
+end
+
+local TOOL_STATUS = {
+    find_items = "Searching items...",
+    item_sources = "Checking where items come from...",
+    lookup_item = "Looking up an item...",
+    lookup_quest = "Looking up a quest...",
+    lookup_npc = "Looking up an NPC...",
+    list_inventory = "Checking your bags...",
+}
+
+-- The server says the text streamed so far was only the model talking to itself before a lookup.
+local function RetractAnswer()
+    local kept = {}
+    for _, entry in ipairs(state.entries) do
+        if entry.answerId ~= state.activeId then
+            table.insert(kept, entry)
+        elseif AICompanionDB.debug and entry.text ~= "" then
+            entry.prefix = entry.continued and "" or (COLOR_NOTE .. "(model) |r")
+            entry.streaming = nil
+            entry.answerId = nil
+            table.insert(kept, entry)
+        end
+    end
+    state.entries = kept
+    current = nil
+    Relayout()
+end
+
+local function ToolCalled(description)
+    if AICompanionDB.debug then
+        ClearStatus()
+        Note("(lookup) " .. description)
+    else
+        local name = description:match("^([%w_]+)")
+        SetStatus(TOOL_STATUS[name] or "Looking things up...")
+    end
+end
+
+local function AppendAnswer(text)
+    ClearStatus()
+    if not current then
+        current = AddEntry(COLOR_AI .. "Companion:|r ", "")
+        current.streaming = true
+        current.answerId = state.activeId
+    end
+    if current.text == "" and not current.continued then
+        -- Models often open with blank lines.
+        text = text:gsub("^%s+", "")
+    end
+    current.text = current.text .. text
+    -- A single block should not grow without bound; continue in a new one at
+    -- a line break once this one is long. Links never contain a line break.
+    if #current.text > SPLIT_AT then
+        local head, tail = current.text:match("^(.*)\n([^\n]*)$")
+        if head and #head > 0 then
+            current.text = head
+            current.streaming = nil
+            current = AddEntry("", tail, true)
+            current.streaming = true
+            current.answerId = state.activeId
+        end
+    end
+    Relayout()
+end
+
+local function FinishAnswer()
+    ClearStatus()
+    if current then
+        current.streaming = nil
+        current = nil
+    end
+    state.activeId = nil
+    if button then
+        button:SetText("Send")
+    end
+    Relayout()
+end
+
+----------------------------------------------------------------------
+-- Protocol
+----------------------------------------------------------------------
+
+local function SendRaw(payload)
+    SendAddonMessage(PREFIX, payload, "WHISPER", UnitName("player"))
+end
+
+-- Splits text into pieces of at most `size` bytes without cutting a UTF-8 sequence.
+local function SplitUtf8(text, size)
+    local pieces = {}
+    local start = 1
+    local length = #text
+    while start <= length do
+        local stop = math.min(start + size - 1, length)
+        if stop < length then
+            -- Back off while the byte after the cut is a continuation byte.
+            while stop > start do
+                local nextByte = text:byte(stop + 1)
+                if nextByte >= 128 and nextByte < 192 then
+                    stop = stop - 1
+                else
+                    break
+                end
+            end
+        end
+        table.insert(pieces, text:sub(start, stop))
+        start = stop + 1
+    end
+    return pieces
+end
+
+local function Ask(text)
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if text == "" then
+        return
+    end
+    if state.activeId then
+        Note("Still answering. Use /ai stop to interrupt.")
+        return
+    end
+    if #text > MAX_REQUEST_BYTES then
+        Note("That question is too long.", COLOR_ERROR)
+        return
+    end
+
+    frame:Show()
+    stickToEnd = true
+    AddEntry(COLOR_YOU .. "You:|r ", Sanitize(text))
+    Relayout()
+
+    if state.off then
+        Note("The companion is switched off on the server.", COLOR_ERROR)
+        return
+    end
+    if not state.ready then
+        -- Maybe the handshake was lost; try again alongside the request.
+        SendRaw("HELLO~" .. PROTOCOL)
+    end
+
+    state.nextId = state.nextId + 1
+    local id = tostring(state.nextId)
+    state.activeId = id
+    state.lastActivity = GetTime()
+    button:SetText("Stop")
+
+    local pieces = SplitUtf8(text, CHUNK_BYTES)
+    for i, piece in ipairs(pieces) do
+        SendRaw("REQ~" .. id .. "~" .. i .. "/" .. #pieces .. "~" .. piece)
+    end
+end
+
+local function Stop()
+    if state.activeId then
+        SendRaw("CANCEL~" .. state.activeId)
+        FinishAnswer()
+        Note("Stopped.")
+    end
+end
+
+local function Reset()
+    SendRaw("RESET")
+    current = nil
+    statusEntry = nil
+    state.activeId = nil
+    state.entries = {}
+    stickToEnd = true
+    db.transcript = nil
+    if button then
+        button:SetText("Send")
+    end
+    Note("Conversation cleared.")
+end
+
+local function OnServerMessage(message)
+    local verb, rest = message:match("^(%u+)~?(.*)$")
+    if not verb then
+        return
+    end
+
+    if verb == "READY" then
+        state.ready = true
+        state.off = nil
+        state.travel = rest:find("~travel", 1, true) ~= nil
+        return
+    elseif verb == "OFF" then
+        state.ready = false
+        state.off = rest
+        return
+    elseif verb == "NOTE" then
+        local text = Decode(rest)
+        Note(text)
+        if not (frame and frame:IsShown()) then
+            -- Travel asked for by another addon (AICompanion_TravelZoneXY) reports here too.
+            DEFAULT_CHAT_FRAME:AddMessage("|cff88ccffAI Companion:|r " .. text)
+        end
+        return
+    end
+
+    local id, body = rest:match("^([^~]*)~?(.*)$")
+    if id ~= state.activeId then
+        return
+    end
+    state.lastActivity = GetTime()
+
+    if verb == "D" then
+        AppendAnswer(Decode(body))
+    elseif verb == "X" then
+        RetractAnswer()
+    elseif verb == "T" then
+        ToolCalled(Decode(body))
+    elseif verb == "END" then
+        FinishAnswer()
+    elseif verb == "ERR" then
+        FinishAnswer()
+        Note(Decode(body), COLOR_ERROR)
+    end
+end
+
+----------------------------------------------------------------------
+-- Frame
+----------------------------------------------------------------------
+
+local function Submit()
+    local text = input:GetText()
+    input:SetText("")
+    Ask(text)
+end
+
+-- Margins between the panel edge and the text: left inset, scrollbar, a little air.
+local TEXT_MARGIN = 12 + 32 + 4
+
+local needsResize = false
+
+-- Makes the panel match the settings. Safe to call whenever one changes.
+local function ApplySettings()
+    frame:SetWidth(db.width)
+    frame:SetHeight(db.height)
+    frame:SetScale(db.scale / 100)
+    frame:SetBackdropColor(0, 0, 0, db.alpha / 100)
+    child:SetWidth(db.width - TEXT_MARGIN)
+    ApplyFont(measure)
+    for _, block in ipairs(blocks) do
+        ApplyFont(block)
+    end
+    Relayout()
+end
+
+local optionsPanel
+
+local function CreateOptions()
+    local panel = CreateFrame("Frame", "AICompanionOptions", UIParent)
+    panel.name = "AI Companion"
+
+    local heading = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    heading:SetPoint("TOPLEFT", panel, "TOPLEFT", 16, -16)
+    heading:SetText("AI Companion")
+
+    local hint = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    hint:SetPoint("TOPLEFT", heading, "BOTTOMLEFT", 0, -6)
+    hint:SetText("The panel can also be resized by dragging its bottom-right corner.")
+
+    local refreshers = {}
+    local y = -76
+
+    local function AddSlider(key, label, low, high, step, suffix)
+        local name = "AICompanionOption_" .. key
+        local slider = CreateFrame("Slider", name, panel, "OptionsSliderTemplate")
+        slider:SetPoint("TOPLEFT", panel, "TOPLEFT", 24, y)
+        slider:SetWidth(260)
+        slider:SetMinMaxValues(low, high)
+        slider:SetValueStep(step)
+        _G[name .. "Low"]:SetText(low .. suffix)
+        _G[name .. "High"]:SetText(high .. suffix)
+        local function ShowValue(value)
+            _G[name .. "Text"]:SetText(label .. ": " .. value .. suffix)
+        end
+        slider:SetScript("OnValueChanged", function(self, value)
+            -- This client's sliders report values between steps.
+            value = math.floor(value / step + 0.5) * step
+            ShowValue(value)
+            if db[key] ~= value then
+                db[key] = value
+                ApplySettings()
+            end
+        end)
+        table.insert(refreshers, function()
+            slider:SetValue(db[key])
+            ShowValue(db[key])
+        end)
+        y = y - 46
+    end
+
+    AddSlider("fontSize", "Font size", 8, 24, 1, "")
+    AddSlider("width", "Panel width", 300, 1000, 10, "")
+    AddSlider("height", "Panel height", 200, 900, 10, "")
+    AddSlider("alpha", "Background opacity", 0, 100, 5, "%")
+    AddSlider("scale", "Panel scale", 50, 200, 5, "%")
+    AddSlider("scrollStep", "Scroll speed", 10, 200, 10, " px")
+
+    local fontButton = CreateFrame("Button", "AICompanionOption_font", panel, "UIPanelButtonTemplate")
+    fontButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
+    fontButton:SetWidth(220)
+    fontButton:SetHeight(22)
+    fontButton:SetScript("OnClick", function(self)
+        db.font = db.font % #FONTS + 1
+        self:SetText("Font: " .. FONTS[db.font].name)
+        ApplySettings()
+    end)
+    table.insert(refreshers, function()
+        fontButton:SetText("Font: " .. (FONTS[db.font] or FONTS[1]).name)
+    end)
+    y = y - 34
+
+    local debugBox = CreateFrame("CheckButton", "AICompanionOption_debug", panel,
+        "InterfaceOptionsCheckButtonTemplate")
+    debugBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
+    _G["AICompanionOption_debugText"]:SetText("Show lookups (debug)")
+    debugBox:SetScript("OnClick", function(self)
+        db.debug = self:GetChecked() and true or false
+    end)
+    table.insert(refreshers, function()
+        debugBox:SetChecked(db.debug)
+    end)
+    y = y - 34
+
+    local keepBox = CreateFrame("CheckButton", "AICompanionOption_keep", panel,
+        "InterfaceOptionsCheckButtonTemplate")
+    keepBox:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
+    _G["AICompanionOption_keepText"]:SetText("Keep the transcript between sessions")
+    keepBox:SetScript("OnClick", function(self)
+        db.keepTranscript = self:GetChecked() and true or false
+    end)
+    table.insert(refreshers, function()
+        keepBox:SetChecked(db.keepTranscript)
+    end)
+    y = y - 34
+
+    local resetButton = CreateFrame("Button", "AICompanionOption_reset", panel, "UIPanelButtonTemplate")
+    resetButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
+    resetButton:SetWidth(220)
+    resetButton:SetHeight(22)
+    resetButton:SetText("Reset size, font and position")
+    resetButton:SetScript("OnClick", function()
+        for key, value in pairs(DEFAULTS) do
+            db[key] = value
+        end
+        db.pos = nil
+        frame:ClearAllPoints()
+        frame:SetPoint("CENTER", UIParent, "CENTER", 300, 0)
+        ApplySettings()
+        for _, refresh in ipairs(refreshers) do
+            refresh()
+        end
+    end)
+
+    panel:SetScript("OnShow", function()
+        for _, refresh in ipairs(refreshers) do
+            refresh()
+        end
+    end)
+
+    InterfaceOptions_AddCategory(panel)
+    optionsPanel = panel
+end
+
+local function CreateUI()
+    frame = CreateFrame("Frame", "AICompanionFrame", UIParent)
+    frame:SetWidth(db.width)
+    frame:SetHeight(db.height)
+    local pos = AICompanionDB and AICompanionDB.pos
+    if pos then
+        frame:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
+    else
+        frame:SetPoint("CENTER", UIParent, "CENTER", 300, 0)
+    end
+    frame:SetFrameStrata("MEDIUM")
+    frame:SetBackdrop({
+        bgFile = "Interface\\ChatFrame\\ChatFrameBackground",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true, tileSize = 16, edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    frame:SetBackdropColor(0, 0, 0, db.alpha / 100)
+    frame:SetScale(db.scale / 100)
+    frame:SetResizable(true)
+    frame:SetMinResize(300, 200)
+    frame:SetMaxResize(1000, 900)
+    frame:SetScript("OnSizeChanged", function()
+        needsResize = true
+    end)
+    frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
+    frame:EnableMouse(true)
+    frame:SetMovable(true)
+    frame:SetClampedToScreen(true)
+    frame:RegisterForDrag("LeftButton")
+    frame:SetScript("OnDragStart", frame.StartMoving)
+    frame:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        -- Not user-placed: our saved position is the only one, so the
+        -- client's layout cache can't fight it.
+        self:SetUserPlaced(false)
+        local point, _, relPoint, x, y = self:GetPoint(1)
+        if AICompanionDB then
+            AICompanionDB.pos = { point, relPoint, x, y }
+        end
+    end)
+    frame:Hide()
+    table.insert(UISpecialFrames, "AICompanionFrame")
+
+    local title = frame:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    title:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -10)
+    title:SetText("AI Companion")
+
+    local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
+
+    local clear = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    clear:SetWidth(50)
+    clear:SetHeight(18)
+    clear:SetPoint("RIGHT", close, "LEFT", 0, 0)
+    clear:SetText("Clear")
+    clear:SetScript("OnClick", function()
+        Reset()
+    end)
+
+    scroll = CreateFrame("ScrollFrame", "AICompanionScroll", frame, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -30)
+    scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -32, 42)
+
+    -- The template moves half a page per arrow click or wheel notch, which loses
+    -- your place in long answers; move a few lines instead.
+    local bar = AICompanionScrollScrollBar
+    local function ScrollBy(direction)
+        bar:SetValue(bar:GetValue() + direction * db.scrollStep)
+        PlaySound("UChatScrollButton")
+    end
+    AICompanionScrollScrollBarScrollUpButton:SetScript("OnClick", function() ScrollBy(-1) end)
+    AICompanionScrollScrollBarScrollDownButton:SetScript("OnClick", function() ScrollBy(1) end)
+    scroll:SetScript("OnMouseWheel", function(self, delta)
+        bar:SetValue(bar:GetValue() - delta * db.scrollStep)
+    end)
+    scroll:HookScript("OnVerticalScroll", function(self, offset)
+        needsLinkRefresh = true
+        -- The text moved under the cursor: the client sends no "left the link"
+        -- for that, so a tooltip would stay up over ordinary text.
+        lastScrollTime = GetTime()
+        if hoverOwner then
+            resumeHover = { owner = hoverOwner, link = hoverLink }
+            HideLinkTooltip()
+        end
+        -- Only the player's own scrolling decides whether to keep following new text.
+        if not layoutPending then
+            stickToEnd = self:GetVerticalScrollRange() - (offset or self:GetVerticalScroll()) < 12
+            UpdateJumpButton()
+        end
+    end)
+
+    jumpButton = CreateFrame("Button", nil, frame)
+    jumpButton:SetWidth(24)
+    jumpButton:SetHeight(24)
+    jumpButton:SetPoint("BOTTOMRIGHT", scroll, "BOTTOMRIGHT", -2, 2)
+    jumpButton:SetFrameLevel(scroll:GetFrameLevel() + 10)
+    jumpButton:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollEnd-Up")
+    jumpButton:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollEnd-Down")
+    jumpButton:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+    jumpButton:SetScript("OnClick", function()
+        stickToEnd = true
+        restoreOffset = nil
+        layoutPending = true
+        needsScroll = true
+        UpdateJumpButton()
+    end)
+    jumpButton:Hide()
+
+    -- Closing and reopening keeps the place: the end if the view was following
+    -- it, otherwise the spot that was being read. Nothing is laid out while the
+    -- panel is hidden, so the position is applied again after it opens.
+    frame:SetScript("OnHide", function()
+        if not stickToEnd then
+            restoreOffset = scroll:GetVerticalScroll()
+        end
+    end)
+    frame:SetScript("OnShow", function()
+        layoutPending = true
+        needsScroll = true
+    end)
+
+    child = CreateFrame("Frame", nil, scroll)
+    child:SetWidth(db.width - TEXT_MARGIN)
+    child:SetHeight(1)
+    scroll:SetScrollChild(child)
+
+    -- Invisible ruler used to measure how tall a block of text wraps to.
+    measure = child:CreateFontString(nil, "BACKGROUND", "ChatFontNormal")
+    measure:SetPoint("TOPLEFT", child, "TOPLEFT", 0, 0)
+    measure:SetJustifyH("LEFT")
+    measure:SetJustifyV("TOP")
+    measure:SetNonSpaceWrap(true)
+    measure:SetAlpha(0)
+    ApplyFont(measure)
+
+    -- Corner grip: drag to resize; the new size is kept.
+    local grip = CreateFrame("Button", nil, frame)
+    grip:SetWidth(16)
+    grip:SetHeight(16)
+    grip:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -2, 2)
+    grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+    grip:SetScript("OnMouseDown", function()
+        frame:StartSizing("BOTTOMRIGHT")
+    end)
+    grip:SetScript("OnMouseUp", function()
+        frame:StopMovingOrSizing()
+        frame:SetUserPlaced(false)
+        db.width = math.floor(frame:GetWidth() / 10 + 0.5) * 10
+        db.height = math.floor(frame:GetHeight() / 10 + 0.5) * 10
+        local point, _, relPoint, x, y = frame:GetPoint(1)
+        db.pos = { point, relPoint, x, y }
+        ApplySettings()
+    end)
+
+    button = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    button:SetWidth(56)
+    button:SetHeight(22)
+    button:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -10, 12)
+    button:SetText("Send")
+    button:SetScript("OnClick", function()
+        if state.activeId then
+            Stop()
+        else
+            Submit()
+        end
+    end)
+
+    input = CreateFrame("EditBox", "AICompanionInput", frame, "InputBoxTemplate")
+    input:SetAutoFocus(false)
+    input:SetHeight(20)
+    input:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 18, 13)
+    input:SetPoint("BOTTOMRIGHT", button, "BOTTOMLEFT", -6, 1)
+    input:SetMaxBytes(MAX_REQUEST_BYTES)
+    input:SetScript("OnEnterPressed", Submit)
+    input:SetScript("OnEscapePressed", input.ClearFocus)
+
+    frame:SetScript("OnUpdate", function()
+        if needsResize then
+            -- Follow the corner grip while it is being dragged.
+            needsResize = false
+            child:SetWidth(frame:GetWidth() - TEXT_MARGIN)
+            Relayout()
+        end
+        UpdatePendingTooltip()
+        ResumeLinkTooltip()
+        UpdateCompare()
+        if needsScroll then
+            needsScroll = false
+            settleFrames = 3
+        end
+        if settleFrames > 0 then
+            settleFrames = settleFrames - 1
+            scroll:UpdateScrollChildRect()
+            local range = scroll:GetVerticalScrollRange()
+            if stickToEnd then
+                scroll:SetVerticalScroll(range)
+            elseif restoreOffset then
+                scroll:SetVerticalScroll(math.min(restoreOffset, range))
+            end
+            if settleFrames == 0 then
+                layoutPending = false
+                restoreOffset = nil
+                needsLinkRefresh = true
+                UpdateJumpButton()
+            end
+        elseif needsLinkRefresh then
+            needsLinkRefresh = false
+            RefreshLinks()
+        end
+        local timeout = state.ready and RESPONSE_TIMEOUT or HANDSHAKE_TIMEOUT
+        if state.activeId and GetTime() - state.lastActivity > timeout then
+            FinishAnswer()
+            if state.ready then
+                Note("No response from the server.", COLOR_ERROR)
+            else
+                Note("The server does not have the AI companion module loaded.", COLOR_ERROR)
+            end
+        end
+    end)
+
+    if #state.entries == 0 then
+        Note("Ask anything about your character, quests, gear or talents. /ai options for font and size.")
+    else
+        Relayout()
+    end
+end
+
+----------------------------------------------------------------------
+-- Events and slash command
+----------------------------------------------------------------------
+
+local events = CreateFrame("Frame")
+events:RegisterEvent("PLAYER_LOGIN")
+events:RegisterEvent("PLAYER_LOGOUT")
+events:RegisterEvent("CHAT_MSG_ADDON")
+events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
+    if event == "PLAYER_LOGIN" then
+        AICompanionDB = AICompanionDB or {}
+        db = AICompanionDB
+        for key, value in pairs(DEFAULTS) do
+            if db[key] == nil then
+                db[key] = value
+            end
+        end
+        if db.keepTranscript and db.transcript then
+            -- What the links in the saved text need for their tooltips.
+            npcInfo = db.npcInfo or npcInfo
+            dungeonInfo = db.dungeonInfo or dungeonInfo
+            for _, saved in ipairs(db.transcript) do
+                table.insert(state.entries,
+                    { prefix = saved.prefix, text = saved.text, continued = saved.continued })
+            end
+            if db.atEnd == false and db.scrollOffset then
+                stickToEnd = false
+                restoreOffset = db.scrollOffset
+            end
+        end
+        CreateUI()
+        CreateOptions()
+        SendRaw("HELLO~" .. PROTOCOL)
+    elseif event == "PLAYER_LOGOUT" then
+        db.transcript, db.npcInfo, db.dungeonInfo = nil, nil, nil
+        if db.keepTranscript then
+            db.transcript = {}
+            for _, entry in ipairs(state.entries) do
+                if entry ~= statusEntry then
+                    table.insert(db.transcript,
+                        { prefix = entry.prefix, text = entry.text, continued = entry.continued })
+                end
+            end
+            db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
+            -- And the place in it.
+            db.atEnd = stickToEnd
+            db.scrollOffset = (frame and frame:IsShown()) and scroll:GetVerticalScroll() or restoreOffset
+        end
+    elseif prefix == PREFIX and sender == UnitName("player") then
+        OnServerMessage(message)
+    end
+end)
+
+-- Key binding (Key Bindings -> AI Companion); see Bindings.xml.
+BINDING_HEADER_AICOMPANION = "AI Companion"
+BINDING_NAME_AICOMPANION_TOGGLE = "Show or hide the AI Companion panel"
+
+function AICompanion_Toggle()
+    if not frame then
+        return
+    end
+    if frame:IsShown() then
+        frame:Hide()
+    else
+        frame:Show()
+        input:SetFocus()
+    end
+end
+
+-- Travel for other addons (our Zygor and LightHeaded patches call this on Alt-click).
+-- zone: zone name or area id; x, y: zone-map percent (0-100). The server picks the
+-- floor and brings party bots. Returns false when this server or character may not
+-- travel, so the caller can fall back to its own method.
+function AICompanion_CanTravel()
+    return state.ready and state.travel or false
+end
+
+function AICompanion_TravelZoneXY(zone, x, y)
+    x, y = tonumber(x), tonumber(y)
+    if not AICompanion_CanTravel() or not zone or zone == "" or not x or not y then
+        return false
+    end
+    zone = tostring(zone):gsub("~", "")
+    SendAddonMessage(PREFIX, ("GO~zonexy~%s~%.2f~%.2f"):format(zone, x, y), "WHISPER", UnitName("player"))
+    return true
+end
+
+-- kind: "npc" (creature entry: its nearest spawn, exact floor), "quest" (giver, or
+-- turn-in NPC once taken) or "dungeon" (LFG dungeon id: the entrance).
+function AICompanion_TravelTo(kind, id)
+    id = tonumber(id)
+    if not AICompanion_CanTravel() or not (kind == "npc" or kind == "quest" or kind == "dungeon")
+        or not id or id <= 0 then
+        return false
+    end
+    SendAddonMessage(PREFIX, "GO~" .. kind .. "~" .. id, "WHISPER", UnitName("player"))
+    return true
+end
+
+SLASH_AICOMPANION1 = "/ai"
+SLASH_AICOMPANION2 = "/aicompanion"
+SlashCmdList["AICOMPANION"] = function(text)
+    local command = text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if command == "" then
+        AICompanion_Toggle()
+    elseif command == "stop" then
+        Stop()
+    elseif command == "reset" then
+        Reset()
+    elseif command == "options" or command == "config" then
+        -- Called twice on purpose: the first call on this client often only opens the window.
+        InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+        InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+    elseif command == "debug" then
+        AICompanionDB.debug = not AICompanionDB.debug
+        frame:Show()
+        Note(AICompanionDB.debug and "Debug on: lookups and the model's notes to itself are shown."
+            or "Debug off.")
+    else
+        Ask(text)
+    end
+end
