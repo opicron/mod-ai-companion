@@ -69,6 +69,8 @@ Then type `/ai hello` in game.
 | `/ai options` | Font, size, opacity, scale. |
 | `/ai debug` | Show every lookup the model makes. |
 
+Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
+
 <details>
 <summary><b>What it can look up</b> (15 read-only tools)</summary>
 
@@ -118,6 +120,21 @@ AICompanion_TravelZoneXY(zone, x, y)    -- map percent, 0-100
 <summary><b>Guides: teach it your server</b></summary>
 
 Set `AICompanion.GuidesDir` to a folder and put one `.md` or `.txt` file per subject in it. The file name is the guide's name and its **first line** is its description. The model sees that list and reads the right guide before answering. See [`guides/example.md`](guides/example.md).
+
+</details>
+
+<details>
+<summary><b>Answer styles: how replies are written</b></summary>
+
+How an answer is laid out is a plain text file, not code. Point `AICompanion.StylesDir` at a folder, set `AICompanion.Style` to a file name without `.txt`, and edits apply to the next question.
+
+Three styles are included in [`styles/`](styles):
+
+- `table` – for a narrow panel (about 70 characters): one short sentence, then one line per entry, link first.
+- `columns` – the same idea with room for longer lines.
+- `terse` – as few words as possible.
+
+`table` came out best in a test of 124 questions for short, consistent, accurate answers.
 
 </details>
 

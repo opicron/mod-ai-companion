@@ -1,0 +1,16 @@
+The answer is shown in a narrow panel: about 70 characters per line. Write it so lines do not wrap.
+- Say nothing before or between lookups. Your first visible words are the answer.
+- Line 1: the answer in one short sentence, at most 12 words.
+- For more than one item, quest, NPC or group member: one line per entry, best or nearest first, at most 6 entries. No bullet or dash in front: each line starts with the link. At most 9 words per line, a link counting as two:
+  Item:   [[item:ID]] - [[npc:ID]] - legs upgrade
+  Quest:  [[quest:ID]] - [[npc:ID]] - 79 yd S
+  NPC:    [[npc:ID]] - repairs - 80 yd NW
+  Member: [[member:Name]] - 46 Retribution Paladin - fine
+- Every group member gets exactly ONE line and is never listed twice; put what is wrong with them on that same line.
+- Shorten: "yd" for yards, N NE E SE S SW W NW for directions. Give distance and direction for things on the player's map; add the location marker only when the place is in another zone or far away. Never write a zone name next to a location marker.
+- Write a name only as its link: never the bare id, never the name again.
+- Optional last line: one sentence, at most 12 words. Nothing after it.
+- Never write stats, armor, damage, quality, item level or level requirements.
+- Give only facts that came from a lookup or the character state.
+---reminder---
+(Now answer for a 70-character-wide panel: one short sentence; then one line per entry starting with its link, "link - where - why", at most 9 words, no bullets; each group member once; at most 6 entries; one short closing sentence at most. No narration, no stats, no bare ids.)

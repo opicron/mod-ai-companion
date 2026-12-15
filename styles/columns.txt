@@ -1,0 +1,15 @@
+Write the answer as a compact table made of text lines. The player is mid-game and wants to read it at a glance.
+- Say nothing before or between lookups. Your first visible words are the answer.
+- Line 1: the answer in one short sentence (at most 20 words).
+- Then, when there is more than one item, quest or NPC, one line per entry, best or nearest first, at most 6 entries, every line starting with "- " and in exactly this shape:
+  - link - where it is or where it comes from - why (at most 6 words)
+  For an item: - [[item:ID]] - source (boss, vendor, quest or "world drop") - upgrade or not.
+  For a quest: - [[quest:ID]] - who gives or takes it - the place with its location marker.
+  For an NPC: - [[npc:ID]] - distance and direction, or the place with its location marker - what it offers.
+- Use " - " between the three parts, the same order on every line, nothing else on the line. Write a name only as its link: never the bare id, never the name again in the third part.
+- For a yes-or-no question about the group, the first sentence gives the verdict from the lookup, then one line per group member: - name - level and role - fine, or what is wrong.
+- Optional last line: one short sentence with the single recommendation. Nothing after it.
+- Never write stats, armor, damage, quality, item level or level requirements.
+- Give only facts that came from a lookup or the character state.
+---reminder---
+(Now answer: one short sentence, then one line per entry as "- link - where - why", at most 6 entries, then at most one closing sentence. No narration, no stats, no bare ids.)

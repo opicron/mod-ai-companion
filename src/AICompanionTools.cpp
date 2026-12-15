@@ -2,6 +2,7 @@
 
 #include "AICompanionTools.h"
 
+#include "AICompanionSnapshot.h"
 #include "Bag.h"
 #include "CreatureData.h"
 #include "DBCStores.h"
@@ -792,6 +793,17 @@ std::string LookupNpc(std::string_view query)
     return out;
 }
 
+// Developer and script helpers that are spawned in the world but are not NPCs a player deals with.
+bool IsPlaceholderNpc(std::string const& name)
+{
+    std::string const lowered = ToLower(name);
+    for (char const* marker : { "[dnd]", "(dnd)", "[ph]", "[unused]", "[not used]", "dnd ", " trigger", " bunny" })
+        if (lowered.find(marker) != std::string::npos)
+            return true;
+
+    return false;
+}
+
 // "north-east" and so on, from the player to a point. In this game +x is north and +y is west.
 char const* CompassDirection(float dx, float dy)
 {
@@ -824,6 +836,19 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
 
         if (!role.empty() && ToLower(NpcRoles(creature->npcflag)).find(role) == std::string::npos)
             continue;
+
+        // Invisible helpers such as "[DND] TAR Pedestal" carry vendor and repair flags too.
+        if (IsPlaceholderNpc(creature->Name))
+            continue;
+
+        // "Class trainer" means one for this character, since a rogue trainer is no use to a priest,
+        // unless the question named a class: then the name words ("rogue") have done the selecting.
+        if (role == "class trainer" && name.empty())
+        {
+            Trainer::Trainer const* trainer = sObjectMgr->GetTrainer(data.id);
+            if (!trainer || !trainer->IsTrainerValidForPlayer(player))
+                continue;
+        }
 
         if (!name.empty() && !ContainsAllWords(ToLower(creature->Name + " " + creature->SubName), name))
             continue;
@@ -1171,8 +1196,13 @@ std::string InstanceMobLevels(uint32 mapId, uint32 difficulty)
     if (spawns == InstanceSpawns().end())
         return {};
 
+    // What a group fights in an instance is elite. Quest givers, prisoners, pets and scripted helpers
+    // are not, and their levels (often far off) would stretch the range into something meaningless.
+    // Instances without elites fall back to everything that can be fought.
     uint32 lowest = 255;
     uint32 highest = 0;
+    uint32 lowestElite = 255;
+    uint32 highestElite = 0;
     for (auto const& [entry, mask] : spawns->second)
     {
         CreatureTemplate const* creature = (mask & (1 << difficulty)) ? TemplateForDifficulty(entry, difficulty)
@@ -1184,6 +1214,17 @@ std::string InstanceMobLevels(uint32 mapId, uint32 difficulty)
 
         lowest = std::min<uint32>(lowest, creature->minlevel);
         highest = std::max<uint32>(highest, creature->maxlevel);
+        if (creature->rank == CREATURE_ELITE_ELITE || creature->rank == CREATURE_ELITE_RAREELITE)
+        {
+            lowestElite = std::min<uint32>(lowestElite, creature->minlevel);
+            highestElite = std::max<uint32>(highestElite, creature->maxlevel);
+        }
+    }
+
+    if (highestElite)
+    {
+        lowest = lowestElite;
+        highest = highestElite;
     }
 
     if (!highest)
@@ -1381,6 +1422,103 @@ std::string InstanceRequirements(Player* player, uint32 mapId, uint32 difficulty
     return out;
 }
 
+// Whether the player's group, as it is right now, fits a dungeon: one line per member, what is
+// missing, and a verdict. Worked out here because a model left to judge this tends to say "yes".
+std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
+{
+    uint32 const needed = dungeon.TypeID != 2 ? 5 : (dungeon.Difficulty == 0 || dungeon.Difficulty == 2) ? 10 : 25;
+
+    // The level to measure the group against: the strongest boss, else the level the place is tuned for.
+    uint32 bossLevel = 0;
+    if (DungeonEncounterList const* encounters =
+            sObjectMgr->GetDungeonEncounterList(dungeon.MapID, Difficulty(dungeon.Difficulty)))
+        for (DungeonEncounter const* encounter : *encounters)
+            if (encounter->creditType == ENCOUNTER_CREDIT_KILL_CREATURE)
+                if (CreatureTemplate const* boss = TemplateForDifficulty(encounter->creditEntry, dungeon.Difficulty))
+                    bossLevel = std::max<uint32>(bossLevel, boss->minlevel);
+
+    if (!bossLevel)
+        bossLevel = dungeon.TargetLevelMax ? dungeon.TargetLevelMax : dungeon.MaxLevel;
+
+    std::vector<GroupMember> members = GroupMembers(player);
+    if (members.empty())
+    {
+        // Alone: the player is the whole group.
+        GroupMember self;
+        self.Name = player->GetName();
+        self.Level = player->GetLevel();
+        self.Online = true;
+        self.IsSelf = true;
+        members.push_back(std::move(self));
+    }
+
+    std::string out = Acore::StringFormat("  group check (needs {} players with a tank and a healer; bosses are level "
+                                          "{}):\n", needed, bossLevel);
+    std::string tanks;
+    std::string maybeTanks;
+    std::string healers;
+    std::vector<std::string> problems;
+    uint32 offline = 0;
+    for (GroupMember const& member : members)
+    {
+        std::string role = member.Spec.empty() ? member.Role : member.Spec + ", " + member.Role;
+        if (!member.Online)
+        {
+            ++offline;
+            role = "offline, role unknown";
+        }
+        else if (role.empty())
+            role = member.IsSelf && members.size() == 1 ? "see the character state"
+                                                        : "no talents spent, role unknown";
+        else if (member.Role != "tank" && (member.Class == "Warrior" || member.Class == "Paladin"
+                                           || member.Class == "Druid" || member.Class == "Death Knight"))
+            role += "; not a tank spec";
+
+        std::string level = "level is fine";
+        if (member.Level + 2 < bossLevel)
+        {
+            level = Acore::StringFormat("{} levels below the bosses", bossLevel - member.Level);
+            problems.push_back(Acore::StringFormat("{} is {} levels below the bosses", member.Name,
+                bossLevel - member.Level));
+        }
+
+        out += Acore::StringFormat("    - {}: level {} {} ({}) - {}\n", member.Name, member.Level, member.Class, role,
+            level);
+        if (member.Role == "tank")
+            tanks += (tanks.empty() ? "" : ", ") + member.Name;
+        else if (member.Role == "tank or melee damage")
+            maybeTanks += (maybeTanks.empty() ? "" : ", ") + member.Name;
+        else if (member.Role == "healer")
+            healers += (healers.empty() ? "" : ", ") + member.Name;
+    }
+
+    if (members.size() < needed)
+        problems.insert(problems.begin(), Acore::StringFormat("only {} of {} players, {} more needed",
+            members.size(), needed, needed - members.size()));
+
+    if (offline)
+        problems.push_back(
+            Acore::StringFormat("{} member(s) offline, so their role and gear cannot be judged", offline));
+
+    if (tanks.empty())
+        problems.push_back(maybeTanks.empty() ? std::string("no tank")
+            : "no confirmed tank (" + maybeTanks + " could tank, depending on how they play)");
+
+    if (healers.empty())
+        problems.push_back("no healer");
+
+    out += Acore::StringFormat("    tank: {}; healer: {}\n", tanks.empty() ? "none confirmed" : tanks,
+        healers.empty() ? "none" : healers);
+    if (problems.empty())
+        return out + "    verdict: READY - full group, tank and healer present, levels fine\n";
+
+    out += "    verdict: NOT READY -";
+    for (std::size_t i = 0; i < problems.size(); ++i)
+        out += (i ? "; " : " ") + problems[i];
+
+    return out + "\n";
+}
+
 std::string LookupDungeon(Player* player, nlohmann::json const& arguments)
 {
     std::string const name = ToLower(Trim(StringArgument(arguments, "name")));
@@ -1436,6 +1574,7 @@ std::string LookupDungeon(Player* player, nlohmann::json const& arguments)
         if (!bosses.empty())
             out += "  bosses:\n" + bosses;
 
+        out += GroupCheck(player, *dungeon);
         std::string const requirements = InstanceRequirements(player, dungeon->MapID, dungeon->Difficulty);
         out += requirements.empty() ? "  entry requirements: none set on this server\n"
                                     : "  entry requirements:\n" + requirements;
@@ -2597,7 +2736,21 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
         usableOnly ? ", leaving out gear this character can never wear" : "",
         ItemScorer::Available() ? "" : " (not available on this server)");
 
-    uint32 const dungeonId = UIntArgument(arguments, "dungeon", 0);
+    // The dungeon is meant to be an id, but a model will pass a name; take the plain (non-heroic) match.
+    uint32 dungeonId = UIntArgument(arguments, "dungeon", 0);
+    std::string const dungeonName = ToLower(Trim(StringArgument(arguments, "dungeon")));
+    if (!dungeonId && dungeonName.size() >= 3)
+        for (uint32 i = 0; i < sLFGDungeonStore.GetNumRows() && !dungeonId; ++i)
+        {
+            LFGDungeonEntry const* candidate = sLFGDungeonStore.LookupEntry(i);
+            if (candidate && candidate->Name[LOCALE_enUS] && candidate->TypeID != 5 && DungeonTypeName(*candidate)
+                && ContainsAllWords(ToLower(candidate->Name[LOCALE_enUS]), dungeonName))
+                dungeonId = candidate->ID;
+        }
+
+    if (!dungeonName.empty() && !dungeonId)
+        return Acore::StringFormat("No dungeon matches \"{}\"; take the id from lookup_dungeon.", dungeonName);
+
     if (dungeonId)
     {
         LFGDungeonEntry const* dungeon = sLFGDungeonStore.LookupEntry(dungeonId);
@@ -2697,7 +2850,7 @@ std::string SpellLabel(uint32 spellId)
     return label;
 }
 
-std::string NpcOffers(Player* player, std::string_view query)
+std::string NpcOffers(Player* player, std::string_view query, uint32 fromLevel, uint32 toLevel)
 {
     std::string problem;
     CreatureTemplate const* creature = ResolveNpc(query, [](CreatureTemplate const& candidate)
@@ -2733,8 +2886,33 @@ std::string NpcOffers(Player* player, std::string_view query)
 
     if (Trainer::Trainer const* trainer = sObjectMgr->GetTrainer(creature->Entry))
     {
-        if (!trainer->IsTrainerValidForPlayer(player))
-            out += "As a trainer this NPC does not teach this character (wrong class, race or profession).\n";
+        // Another class's or profession's trainer, or a question about a level range: there is no
+        // "can learn now" to report, so list what is taught by the level it needs.
+        bool const forPlayer = trainer->IsTrainerValidForPlayer(player);
+        if (!forPlayer || fromLevel || toLevel)
+        {
+            uint32 const from = fromLevel ? fromLevel : 1;
+            uint32 const to = toLevel ? toLevel : 255;
+            std::vector<std::pair<uint32, std::string>> taught;
+            for (Trainer::Spell const& spell : trainer->GetSpells())
+                if (spell.ReqLevel >= from && spell.ReqLevel <= to)
+                    taught.emplace_back(spell.ReqLevel, Acore::StringFormat("- level {}: {} - {}{}\n", spell.ReqLevel,
+                        SpellLabel(spell.SpellId), Money(spell.MoneyCost),
+                        spell.ReqSkillRank ? Acore::StringFormat(", needs skill {}", spell.ReqSkillRank)
+                                           : std::string()));
+
+            std::sort(taught.begin(), taught.end());
+            out += Acore::StringFormat("{}Teaches {} spells that need level {} to {}:\n",
+                forPlayer ? "" : "This trainer does not teach this character (another class, race or profession). ",
+                taught.size(), from, to == 255 ? std::string("any") : std::to_string(to));
+            for (std::size_t i = 0; i < std::min<std::size_t>(taught.size(), 80); ++i)
+                out += taught[i].second;
+
+            if (taught.size() > 80)
+                out += Acore::StringFormat("- ({} more; narrow with from_level and to_level)\n", taught.size() - 80);
+
+            return out;
+        }
 
         std::string now;
         std::vector<std::pair<uint32, std::string>> later; // sorted by the level or skill needed
@@ -3025,11 +3203,11 @@ std::string const& ToolDefinitionsJson()
 {"type":"function","function":{"name":"lookup_item","description":"Look up any item in the game by name (or part of it) or by item id. Returns stats, type, level requirement, vendor price and how many the player owns.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot or type. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."}},"required":[]}}},
 {"type":"function","function":{"name":"item_sources","description":"Where an item comes from: vendors that sell it (with price and location), quests that reward it, creatures that drop it (with drop chance and zone), chests and containers, fishing, skinning, pickpocketing, and the profession spell that creates it. Use it for any 'where do I get' or 'how do I obtain' question.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Numeric item id (preferred, as in item:123) or the item's name."}},"required":["query"]}}},
-{"type":"function","function":{"name":"find_nearby","description":"NPCs closest to where the player is standing right now, with distance, compass direction, zone and map coordinates. Use it for every 'nearest', 'nearby', 'close by' or 'where can I ... around here' question (vendor, repair, trainer, innkeeper, flight master, bank). Never answer those from an earlier message or from memory.","parameters":{"type":"object","properties":{"role":{"type":"string","enum":["vendor","repairs","class trainer","profession trainer","flight master","innkeeper","banker","auctioneer","stable master","battlemaster","quest giver"],"description":"Service the NPC must offer."},"name":{"type":"string","description":"Optional words that must appear in the NPC's name or title, e.g. 'mining', 'reagent', 'priest'."}},"required":[]}}},
+{"type":"function","function":{"name":"find_nearby","description":"NPCs closest to where the player is standing right now, with distance, compass direction, zone and map coordinates. Use it for every 'nearest', 'nearby', 'close by' or 'where can I ... around here' question (vendor, repair, trainer, innkeeper, flight master, bank). Never answer those from an earlier message or from memory.","parameters":{"type":"object","properties":{"role":{"type":"string","enum":["vendor","repairs","class trainer","profession trainer","flight master","innkeeper","banker","auctioneer","stable master","battlemaster","quest giver"],"description":"Service the NPC must offer."},"name":{"type":"string","description":"Optional words that must appear in the NPC's name or title, e.g. 'mining', 'reagent', 'rogue'. With role 'class trainer' and no name, only trainers for the player's own class are listed; give a class here only when the player asked about another class. For a profession trainer give the profession, e.g. 'tailoring'."}},"required":[]}}},
 {"type":"function","function":{"name":"find_quests","description":"Quests the player can pick up right now: level, class, race, faction and earlier quests are all checked by the server, and quests already done or in the log are left out. Without zone it lists the nearest quest givers on the player's continent, closest first; with zone it lists that zone. Use it for 'what quests are there', 'what should I do next', 'where can I quest'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name (or area id) to search instead of the player's surroundings."},"include_low_level":{"type":"boolean","description":"Also list quests so far below the player's level that they give no experience."}},"required":[]}}},
-{"type":"function","function":{"name":"loot_table","description":"What a creature drops, or what every boss of a dungeon or raid drops, with drop chances. For gear it also says whether each item is an upgrade over what the character wears, scored for their class and spec. Use it for 'what does X drop' and 'what is worth getting in dungeon Y'. Give npc or dungeon, not both.","parameters":{"type":"object","properties":{"npc":{"type":"string","description":"Creature id (as in npc:123) or name."},"dungeon":{"type":"integer","description":"Dungeon id from lookup_dungeon (as in dungeon:123): lists the loot of each boss."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary"],"description":"Lowest item quality to list. Default uncommon."},"usable_by_player":{"type":"boolean","description":"Leave out armor and weapons this character can never use."}},"required":[]}}},
+{"type":"function","function":{"name":"loot_table","description":"What a creature drops, or what every boss of a dungeon or raid drops, with drop chances. For gear it also says whether each item is an upgrade over what the character wears, scored for their class and spec. Use it for 'what does X drop' and 'what is worth getting in dungeon Y'. Give npc or dungeon, not both.","parameters":{"type":"object","properties":{"npc":{"type":"string","description":"Creature id (as in npc:123) or name."},"dungeon":{"type":"string","description":"Dungeon id from lookup_dungeon (as in dungeon:123) or its name: lists the loot of each boss."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary"],"description":"Lowest item quality to list. Default uncommon."},"usable_by_player":{"type":"boolean","description":"Leave out armor and weapons this character can never use."}},"required":[]}}},
 {"type":"function","function":{"name":"compare_item","description":"Is this item an upgrade? Scores one item for this character's class and spec with the server's stat weights and compares it with what is worn in the same slot. Use it instead of judging stats yourself.","parameters":{"type":"object","properties":{"item":{"type":"string","description":"Item id, as in item:123."}},"required":["item"]}}},
-{"type":"function","function":{"name":"npc_offers","description":"What a specific vendor sells, with prices, and what a specific trainer can teach this character now and later, with costs. Find the NPC first with find_nearby or lookup_npc.","parameters":{"type":"object","properties":{"npc":{"type":"string","description":"NPC id (as in npc:123) or name."}},"required":["npc"]}}},
+{"type":"function","function":{"name":"npc_offers","description":"What a specific vendor sells, with prices, and what a specific trainer can teach this character now and later, with costs. Find the NPC first with find_nearby or lookup_npc.","parameters":{"type":"object","properties":{"npc":{"type":"string","description":"NPC id (as in npc:123) or name."},"from_level":{"type":"integer","description":"Trainers only: list what is taught from this character level on, instead of what this character can learn now. Use it when the player asks about a level or a level range."},"to_level":{"type":"integer","description":"Trainers only: upper end of that level range."}},"required":["npc"]}}},
 {"type":"function","function":{"name":"profession_info","description":"The character's professions. With a profession name: every known recipe with its skill-up colour, its reagents, how many can be made from what is in the bags, and recipes not yet learned that are within reach. Without a name: the list of professions and skill levels.","parameters":{"type":"object","properties":{"profession":{"type":"string","description":"Profession name, for example Tailoring or First Aid."},"show":{"type":"string","enum":["all","craftable","skillups"],"description":"craftable: only what can be made now. skillups: only recipes that can still give skill points."}},"required":[]}}},
 {"type":"function","function":{"name":"party_status","description":"Read-only status of the other group members, bots included: free bag slots, gear durability, money, and how each one's quest log differs from the player's (quests they lack, already finished, or have extra). Changes nothing.","parameters":{"type":"object","properties":{"member":{"type":"string","description":"Only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"gear: also list what each member wears. bags: also list what each member carries."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_dungeon","description":"Dungeons and raids from this server's live data: group size, Dungeon Finder level range, the levels of the enemies actually spawned inside, and the zone of the entrance. When four or fewer match it also lists the bosses with their levels and the entry requirements (level, keys, quests, item level). Use it for any question about whether the player or their group can do an instance, or which instances fit a level. Give a name, a level, or both; with neither it lists every dungeon and raid.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Dungeon or raid name, or part of it."},"level":{"type":"integer","description":"Only instances the Dungeon Finder allows at this character level."}},"required":[]}}},
@@ -3102,7 +3280,10 @@ char const* ToolInstructions()
            "If a search finds nothing, change the query once or twice, then answer with what you have and say "
            "what you could not find. "
            "The character state lists the player's group with each member's level, class, role and item "
-           "level; to judge whether the group can do an instance, compare it with lookup_dungeon. "
+           "level. Whether the group can do an instance is decided by the \"group check\" that lookup_dungeon "
+           "returns for a named dungeon: report its verdict, name every member with their role, and say what is "
+           "missing. Never answer \"yes\" when the verdict is NOT READY, and never judge the group by the "
+           "player alone. "
            "Places in tool results are followed by a marker such as [[loc:47:37.2:71.5]]. Whenever you say "
            "where something is, copy that marker exactly, right after the place name, instead of typing the "
            "coordinates; the game turns it into a clickable location. Never write a loc marker of your own. "
@@ -3118,7 +3299,8 @@ char const* ToolInstructions()
            "Whenever you mention a specific item, quest or NPC whose id you know from the character state or a "
            "tool result, write it as [[item:ID]], [[quest:ID]] or [[npc:ID]] in place of its name, for example "
            "\"talk to [[npc:7564]]\"; dungeons and raids from lookup_dungeon are written "
-           "[[dungeon:ID]]. The game shows that as a clickable link with the real name, so do not "
+           "[[dungeon:ID]], and a group member as [[member:Name]]. The game shows that as a clickable link "
+           "with the real name, so do not "
            "repeat the name next to it. Do this for the player's own equipped items too. Never invent an id; if "
            "you do not know it, look it up or use the plain name.";
 }
@@ -3207,7 +3389,8 @@ std::string ExecuteTool(Player* player, std::string const& name, std::string con
         return CompareItem(player, Trim(StringArgument(arguments, "item")));
 
     if (name == "npc_offers")
-        return NpcOffers(player, Trim(StringArgument(arguments, "npc")));
+        return NpcOffers(player, Trim(StringArgument(arguments, "npc")), UIntArgument(arguments, "from_level", 0),
+            UIntArgument(arguments, "to_level", 0));
 
     if (name == "lookup_dungeon")
         return LookupDungeon(player, arguments);
@@ -3245,6 +3428,20 @@ std::string ResolveLink(std::string_view marker)
         return {};
 
     std::string const kind = ToLower(Trim(marker.substr(0, colon)));
+    if (kind == "member")
+    {
+        // A character by name: the group members the model was shown.
+        GroupMember member;
+        if (!DescribeCharacter(std::string(Trim(marker.substr(colon + 1))), member))
+            return {};
+
+        return Acore::StringFormat("\\Lm{}^{}^{}^{}^{}^{}\\E", CleanName(member.Name, 20), member.Level,
+            CleanName(member.Class, 20),
+            CleanName(member.Spec.empty() ? std::string() : member.Spec + ", " + member.Role, 50),
+            member.Online ? Acore::StringFormat("{:.0f}", member.ItemLevel) : std::string(),
+            CleanName(!member.Online ? std::string("offline") : member.Dead ? "dead" : member.Zone, 50));
+    }
+
     if (kind == "loc")
     {
         // loc:<zone id>:<x>:<y>, as the tools write it after a place name.
@@ -3413,6 +3610,13 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
         }
 
         std::string const marker = linked.substr(i, close + 2 - i);
+
+        // Lookup results write "quest:123 Title"; a model that copies that leaves the bare id in front
+        // of the link the title became.
+        std::string const bare = marker.substr(2, marker.size() - 4) + " ";
+        if (out.size() >= bare.size() && out.compare(out.size() - bare.size(), bare.size(), bare) == 0)
+            out.erase(out.size() - bare.size());
+
         out += marker;
         i = close + 2;
         for (;;)

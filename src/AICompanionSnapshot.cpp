@@ -2,10 +2,12 @@
 
 #include "AICompanionSnapshot.h"
 
+#include "CharacterCache.h"
 #include "DBCStores.h"
 #include "Group.h"
 #include "Item.h"
 #include "ItemTemplate.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "QuestDef.h"
@@ -137,47 +139,112 @@ char const* RoleName(uint8 cls, uint8 tree)
     }
 }
 
-// One line per group member the server can see; the group is what "can we do this dungeon" is about.
-std::string DescribeGroup(Player* player, LocaleConstant locale)
+// One line per group member; the group is what "can we do this dungeon" is about.
+std::string DescribeGroup(Player* player)
 {
-    Group* group = player->GetGroup();
-    if (!group)
+    std::vector<GroupMember> const members = GroupMembers(player);
+    if (members.empty())
         return "Group: none, the player is alone\n";
 
-    std::string out = Acore::StringFormat("{} ({} members):\n", group->isRaidGroup() ? "Raid" : "Party",
-        group->GetMembersCount());
-    uint32 listed = 0;
-    for (GroupReference* reference = group->GetFirstMember(); reference; reference = reference->next())
+    std::string out = Acore::StringFormat("{} ({} members):\n", player->GetGroup()->isRaidGroup() ? "Raid" : "Party",
+        members.size());
+    for (GroupMember const& member : members)
     {
-        Player* member = reference->GetSource();
-        if (!member)
+        if (!member.Online)
+        {
+            out += Acore::StringFormat("- {}: level {} {}, OFFLINE (spec, role and gear are unknown until they log "
+                                       "in)\n", member.Name, member.Level, member.Class);
             continue;
+        }
 
-        ++listed;
-        uint8 const cls = member->getClass();
-        uint8 points[3] = { 0, 0, 0 };
-        member->GetTalentTreePoints(points);
-        uint8 const tree = member->GetMostPointsTalentTree();
-        std::string const spec = points[0] + points[1] + points[2] == 0 ? std::string("no talents spent")
-            : Acore::StringFormat("{} ({})", TalentTreeName(cls, tree), RoleName(cls, tree));
-
-        out += Acore::StringFormat("- {}{}: level {} {} {}, {}, average item level {:.0f}", member->GetName(),
-            member == player ? " (the player)" : "", member->GetLevel(), RaceName(member->getRace()),
-            ClassName(cls), spec, member->GetAverageItemLevel());
-        if (!member->IsAlive())
-            out += ", dead";
-
-        if (member != player && member->GetZoneId() != player->GetZoneId())
-            out += ", currently in " + AreaName(member->GetZoneId(), locale);
-
-        out += '\n';
+        out += Acore::StringFormat("- {}{}: level {} {}, {}, average item level {:.0f}{}{}\n", member.Name,
+            member.IsSelf ? " (the player)" : "", member.Level, member.Class,
+            member.Spec.empty() ? std::string("no talents spent")
+                                : Acore::StringFormat("{} ({})", member.Spec, member.Role),
+            member.ItemLevel, member.Dead ? ", dead" : "",
+            member.Zone.empty() ? std::string() : ", currently in " + member.Zone);
     }
-
-    if (listed < group->GetMembersCount())
-        out += Acore::StringFormat("- {} more member(s) offline\n", group->GetMembersCount() - listed);
 
     return out;
 }
+}
+
+namespace
+{
+// Fills in what only an online character can tell.
+void DescribeOnline(Player* member, GroupMember& info)
+{
+    uint8 const cls = member->getClass();
+    uint8 points[3] = { 0, 0, 0 };
+    member->GetTalentTreePoints(points);
+    if (points[0] + points[1] + points[2] != 0)
+    {
+        uint8 const tree = member->GetMostPointsTalentTree();
+        info.Spec = TalentTreeName(cls, tree);
+        info.Role = RoleName(cls, tree);
+    }
+
+    info.Class = ClassName(cls);
+    info.Level = member->GetLevel();
+    info.ItemLevel = member->GetAverageItemLevel();
+    info.Online = true;
+    info.Dead = !member->IsAlive();
+}
+
+// Offline: the character cache still knows class and level.
+bool DescribeOffline(ObjectGuid guid, GroupMember& info)
+{
+    CharacterCacheEntry const* cached = sCharacterCache->GetCharacterCacheByGuid(guid);
+    if (!cached)
+        return false;
+
+    info.Class = ClassName(cached->Class);
+    info.Level = cached->Level;
+    return true;
+}
+}
+
+std::vector<GroupMember> GroupMembers(Player* player)
+{
+    std::vector<GroupMember> out;
+    Group* group = player->GetGroup();
+    if (!group)
+        return out;
+
+    LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
+    for (Group::MemberSlot const& slot : group->GetMemberSlots())
+    {
+        GroupMember info;
+        info.Name = slot.name;
+        if (Player* member = ObjectAccessor::FindConnectedPlayer(slot.guid))
+        {
+            DescribeOnline(member, info);
+            info.IsSelf = member == player;
+            if (member != player && member->GetZoneId() != player->GetZoneId())
+                info.Zone = AreaName(member->GetZoneId(), locale);
+        }
+        else
+            DescribeOffline(slot.guid, info);
+
+        out.push_back(std::move(info));
+    }
+
+    return out;
+}
+
+bool DescribeCharacter(std::string const& name, GroupMember& out)
+{
+    out.Name = name;
+    if (Player* member = ObjectAccessor::FindPlayerByName(name, false))
+    {
+        out.Name = member->GetName();
+        DescribeOnline(member, out);
+        out.Zone = AreaName(member->GetZoneId(), LOCALE_enUS);
+        return true;
+    }
+
+    ObjectGuid const guid = sCharacterCache->GetCharacterGuidByName(name);
+    return guid && DescribeOffline(guid, out);
 }
 
 std::string BuildSnapshot(Player* player)
@@ -224,7 +291,7 @@ std::string BuildSnapshot(Player* player)
     uint32 const money = player->GetMoney();
     out += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);
 
-    out += DescribeGroup(player, locale);
+    out += DescribeGroup(player);
     out += "Equipped gear:\n";
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
     {

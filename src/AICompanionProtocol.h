@@ -39,6 +39,7 @@
 //   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
 //   \Ld<id>^<name>^<type>^<entrance>\E                   dungeon or raid
 //   \Lp<zone id>^<x>^<y>^<zone name>\E                   place on a zone map (x, y in percent)
+//   \Lm<name>^<level>^<class>^<spec, role>^<item level>^<status>\E   character (group member)
 // The addon turns these into hyperlinks. A link is never split across messages.
 //
 // The model asks for a link by writing [[item:ID]], [[quest:ID]], [[npc:ID]] or
