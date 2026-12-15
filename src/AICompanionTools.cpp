@@ -75,6 +75,9 @@ constexpr float FloorScanRange = 300.0f;    // floors are looked for this far ab
 constexpr float FloorScanStep = 40.0f;      // must stay below the core's 50 yard height search
 constexpr float FloorStepBelow = 3.0f;      // how far under a found surface the next search starts
 constexpr float FloorHeadroom = 4.0f;       // a surface this far above the reference height still counts as floor
+constexpr float FloorSearchStep = 5.0f;     // ring spacing when looking around a point that has no floor
+constexpr float FloorSearchBelow = 12.0f;   // how far below walking height a nearby surface may be
+constexpr uint32 FloorSearchDirections = 12;
 constexpr uint32 MaxFloorQueries = 80;
 constexpr std::size_t WorldDropCreatures = 100;
 constexpr std::size_t WorldDropExamples = 10;
@@ -1285,6 +1288,46 @@ std::string InstanceEntrance(uint32 mapId)
     }
 
     return {};
+}
+
+// Letters and digits only, lowercase: "Stormwind City" and "StormwindCity" compare equal.
+std::string Squash(std::string_view text)
+{
+    std::string out;
+    for (char c : text)
+        if (std::isalnum(static_cast<unsigned char>(c)))
+            out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    return out;
+}
+
+// The core's hand-placed teleport point for a zone, matched by name: "Stormwind City" is listed as
+// "Stormwind", "The Hinterlands" as "Hinterlands".
+GameTele const* ZoneArrivalPoint(std::string const& zoneName, uint32 mapId)
+{
+    std::string const full = Squash(zoneName);
+    std::string shortened = full;
+    if (shortened.compare(0, 3, "the") == 0)
+        shortened.erase(0, 3);
+
+    if (shortened.size() > 4 && shortened.compare(shortened.size() - 4, 4, "city") == 0)
+        shortened.erase(shortened.size() - 4);
+
+    GameTele const* fallback = nullptr;
+    for (auto const& [id, tele] : sObjectMgr->GetGameTeleMap())
+    {
+        if (tele.mapId != mapId)
+            continue;
+
+        std::string const name = Squash(tele.name);
+        if (name == full)
+            return &tele;
+
+        if (name == shortened)
+            fallback = &tele;
+    }
+
+    return fallback;
 }
 
 // The spot outside an instance where its portal is: where leaving the instance puts you, or
@@ -3538,6 +3581,26 @@ std::string ResolveLink(std::string_view marker)
         return Acore::StringFormat("\\Lp{}^{}^{}^{}\\E", zoneId, x, y, CleanName(zone->area_name[LOCALE_enUS], 60));
     }
 
+    if (kind == "dungeon")
+    {
+        // The model sometimes has only the name ("dungeon:Zul'Farrak"), from a result that named the
+        // place without its id. The plain version of the dungeon is meant, not the heroic one.
+        std::string_view const text = Trim(marker.substr(colon + 1));
+        if (!text.empty() && !std::isdigit(static_cast<unsigned char>(text.front())))
+        {
+            std::string const wanted = ToLower(text);
+            for (uint32 i = 0; i < sLFGDungeonStore.GetNumRows(); ++i)
+            {
+                LFGDungeonEntry const* candidate = sLFGDungeonStore.LookupEntry(i);
+                if (candidate && candidate->Name[LOCALE_enUS] && candidate->TypeID != 5
+                    && DungeonTypeName(*candidate) && ToLower(candidate->Name[LOCALE_enUS]) == wanted)
+                    return ResolveLink("dungeon:" + std::to_string(candidate->ID));
+            }
+
+            return {};
+        }
+    }
+
     std::string_view digits = Trim(marker.substr(colon + 1));
     std::size_t length = 0;
     while (length < digits.size() && std::isdigit(static_cast<unsigned char>(digits[length])))
@@ -3630,6 +3693,23 @@ void CollectLinkNames(std::string_view text, LinkNames& names)
         }
 }
 
+void CollectDungeonNames(LinkNames& names)
+{
+    // Plain dungeons first, so a name shared with its heroic version links to the plain one.
+    for (bool const heroic : { false, true })
+        for (uint32 i = 0; i < sLFGDungeonStore.GetNumRows(); ++i)
+        {
+            LFGDungeonEntry const* dungeon = sLFGDungeonStore.LookupEntry(i);
+            if (!dungeon || !dungeon->Name[LOCALE_enUS] || !DungeonTypeName(*dungeon)
+                || (dungeon->TypeID == 5) != heroic)
+                continue;
+
+            std::string name = dungeon->Name[LOCALE_enUS];
+            if (name.size() >= MinLinkNameBytes && name.find_first_of("[]\n") == std::string::npos)
+                names.emplace(std::move(name), "dungeon:" + std::to_string(dungeon->ID));
+        }
+}
+
 std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed)
 {
     consumed = final ? raw.size() : SafeCut(raw);
@@ -3682,9 +3762,25 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 
         std::string const marker = linked.substr(i, close + 2 - i);
 
+        // A marker written with a name where the id belongs ("[[item:Some Sword]]") that cannot be
+        // resolved would show as raw brackets; show the name instead.
+        std::string const body = marker.substr(2, marker.size() - 4);
+        std::size_t const colon = body.find(':');
+        if (colon != std::string::npos && colon + 1 < body.size()
+            && !std::isdigit(static_cast<unsigned char>(body[colon + 1])))
+        {
+            std::string const kind = ToLower(Trim(std::string_view(body).substr(0, colon)));
+            if ((kind == "item" || kind == "quest" || kind == "npc" || kind == "dungeon") && ResolveLink(body).empty())
+            {
+                out += std::string(Trim(std::string_view(body).substr(colon + 1)));
+                i = close + 2;
+                continue;
+            }
+        }
+
         // Lookup results write "quest:123 Title"; a model that copies that leaves the bare id in front
         // of the link the title became.
-        std::string const bare = marker.substr(2, marker.size() - 4) + " ";
+        std::string const bare = body + " ";
         if (out.size() >= bare.size() && out.compare(out.size() - bare.size(), bare.size(), bare) == 0)
             out.erase(out.size() - bare.size());
 
@@ -3797,6 +3893,24 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
     if (!map || map->Instanceable())
         return target;
 
+    // The exact middle of the map is what an addon sends for "this zone" without a real coordinate.
+    // The middle of a zone is as likely a mountain top or the inside of a wall as anything; the
+    // core's own teleport list (the one the .tele command uses) has a hand-placed arrival point for
+    // most zones and cities, so use that.
+    if (xPercent == 50.0f && yPercent == 50.0f)
+        if (GameTele const* arrival = ZoneArrivalPoint(zoneEntry->area_name[LOCALE_enUS], zoneEntry->mapid))
+        {
+            target.Found = true;
+            target.Map = arrival->mapId;
+            target.X = arrival->position_x;
+            target.Y = arrival->position_y;
+            target.Z = arrival->position_z;
+            target.Orientation = arrival->orientation;
+            target.Label = zoneEntry->area_name[LOCALE_enUS];
+            target.Debug = "zone without coordinates: teleport list entry \"" + arrival->name + "\"";
+            return target;
+        }
+
     float x = xPercent;
     float y = yPercent;
     Zone2MapCoordinates(x, y, zoneEntry->ID);
@@ -3805,6 +3919,8 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
 
     // The nearest spawn tells which of the stacked floors is the one people walk on.
     float hint = INVALID_HEIGHT;
+    float hintX = 0.0f;
+    float hintY = 0.0f;
     float nearest = TravelSnapDistance * TravelSnapDistance;
     for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
     {
@@ -3816,6 +3932,8 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
         {
             nearest = distance;
             hint = data.posZ;
+            hintX = data.posX;
+            hintY = data.posY;
         }
     }
 
@@ -3846,19 +3964,59 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
     // and a city floor over the terrain far below, but not a roof.
     float const limit = std::max(hint, ground) + FloorHeadroom;
     float z = ground;
+    bool onFloor = false;
     for (float const floor : floors)
         if (floor <= limit)
         {
             z = floor;
+            onFloor = true;
             break;
         }
-
-    z = std::max(z, map->GetWaterLevel(x, y));
 
     target.Debug = Acore::StringFormat("ground {:.1f}, nearest spawn z {}, surfaces", ground,
         hint > INVALID_HEIGHT ? Acore::StringFormat("{:.1f}", hint) : std::string("none"));
     for (float const floor : floors)
         target.Debug += Acore::StringFormat(" {:.1f}", floor);
+
+    // No floor at this exact point although people walk well above the terrain here: the point is
+    // inside a wall or under a roof of a raised city (the middle of the Stormwind map is one), and
+    // the terrain lies underneath the city. Look around it, nearest first, for a surface at the
+    // height people walk at; only if there is none stand where the nearest spawn stands.
+    if (!onFloor && hint > ground + FloorHeadroom)
+    {
+        bool moved = false;
+        for (float radius = FloorSearchStep; radius <= TravelSnapDistance && !moved; radius += FloorSearchStep)
+            for (uint32 step = 0; step < FloorSearchDirections && !moved; ++step)
+            {
+                float const angle = 2.0f * static_cast<float>(M_PI) * step / FloorSearchDirections;
+                float const nearX = x + radius * std::cos(angle);
+                float const nearY = y + radius * std::sin(angle);
+
+                // The first surface below "a little above walking height"; it counts when it is close
+                // to that height and is not just the terrain far beneath.
+                float const floor = map->GetHeight(PHASEMASK_NORMAL, nearX, nearY, hint + FloorHeadroom, true,
+                    DEFAULT_HEIGHT_SEARCH);
+                if (floor > hint - FloorSearchBelow && floor <= hint + FloorHeadroom)
+                {
+                    target.Debug += Acore::StringFormat("; no floor at the point, moved {:.0f} yd to one at {:.1f}",
+                        radius, floor);
+                    x = nearX;
+                    y = nearY;
+                    z = floor;
+                    moved = true;
+                }
+            }
+
+        if (!moved)
+        {
+            x = hintX;
+            y = hintY;
+            z = hint;
+            target.Debug += "; no floor at or around the point, moved to the nearest spawn";
+        }
+    }
+    else
+        z = std::max(z, map->GetWaterLevel(x, y));
 
     target.Found = true;
     target.Map = zoneEntry->mapid;

@@ -63,10 +63,14 @@ using LinkNames = std::map<std::string, std::string>;
 // character state or a tool result). The first id seen for a name keeps it.
 void CollectLinkNames(std::string_view text, LinkNames& names);
 
+// Adds every dungeon and raid name, so a dungeon mentioned by name becomes a link even when no
+// lookup has given the model its id (an item source says "Zul'Farrak", not "dungeon:24").
+void CollectDungeonNames(LinkNames& names);
+
 // Prepares streamed model text for sending: plain mentions of known names become
 // [[kind:id]] markers and a link written next to its own name is reduced to one
 // link. Unless `final`, stops at the last line or sentence end; `consumed` is how
-// much of `raw` the result covers. Safe from any thread.
+// much of `raw` the result covers. Reads the world data to check markers: world thread only.
 std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed);
 
 // Where a travel link leads.

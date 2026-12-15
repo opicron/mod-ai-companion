@@ -216,6 +216,8 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
     std::string const snapshot = BuildSnapshot(player);
     CollectLinkNames(snapshot, session.Links);
 
+    CollectDungeonNames(session.Links);
+
     // Group members too: their link shows level, class, spec and gear on hover.
     for (GroupMember const& member : GroupMembers(player))
         session.Links.emplace(member.Name, "member:" + member.Name);
