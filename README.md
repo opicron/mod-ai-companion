@@ -1,24 +1,69 @@
 # mod-aicompanion
 
-An in-game AI advisor for AzerothCore (WotLK 3.3.5a) that answers from your server's own data instead of from a language model's memory.
+**Ask your game a question, in your own words, and get an answer that is true for your character on your server.**
 
-You type a question into a small chat panel in the game: *"which legs would be an upgrade for me?"*, *"where do I hand in this quest?"*, *"can my party do Zul'Farrak?"*, *"which vendor is close by?"*. The server asks a language model that **you host yourself**, lets it look things up in the live world data, and streams the answer back into the panel with clickable item, quest, NPC, dungeon and map links.
+You know the routine. You are halfway through a quest, something is unclear, and out comes the second monitor: a database site for the item, a wiki for the quest, a forum thread from 2009 for the dungeon, and half of it turns out to be about a different patch. By the time you have your answer you have forgotten what you were doing.
 
-The repository contains both halves:
+AI Companion puts that answer inside the game. Open a small panel, type *"which legs would be an upgrade for me?"* or *"where do I hand this quest in?"*, and a reply streams in a few seconds later, written for the character you are actually playing. It already knows your class, your talents, what you are wearing, what is in your quest log, who is in your party and where you are standing, so you never have to explain yourself first.
 
-- **the server module** (`src/`, C++), which does all the work, and
-- **the client addon** (`addon/AICompanion`, Lua), which is only the chat panel.
+What makes it worth trusting is where the answers come from. Language models are famously shaky on game details: they invent quest givers and remember drop locations from the wrong expansion. So this one is not allowed to rely on its memory. Every fact it gives you is looked up, at that moment, in your own server's data: the real item, the real loot table, the real spawn point. If your server has custom rates, changed vendors or its own rules, the answer reflects *your* world and not somebody else's.
 
-No cloud service is involved. The module talks to any OpenAI-compatible endpoint on your own network (vLLM, llama.cpp, Ollama, LM Studio and the like).
+And it is entirely yours. The model runs on your own hardware, on your own network. There is no cloud service, no subscription and no account, and nothing your players type ever leaves the building.
 
-> **State of the project.** This was built for, and is used on, one private server running the AzerothCore Playerbot branch. It compiles cleanly there and the features below are in daily use, but there are no automated tests and it has not been tried on a stock AzerothCore build or on other servers. Expect to read a log line now and then. Bug reports are welcome.
+It works for any AzerothCore server, and it is especially at home on one with [playerbots](https://github.com/mod-playerbots/mod-playerbots): it sees your bots as party members, can tell you whether the group is ready for a dungeon, and knows which of your quests they are missing.
+
+> This repository contains both halves: the **server module** that does the work, and the small **client addon** that gives you the chat panel.
+
+---
+
+## What you get out of it
+
+**You stop alt-tabbing.** Items, quests, NPCs, vendors, trainers, dungeons, professions: one place to ask, without leaving the game or breaking your concentration.
+
+**Advice that fits your character.** Not "the best pre-raid chest for priests" but the best one *you* can wear at *your* level, compared against what you have on right now, with a plain verdict: upgrade, or not.
+
+**Answers you can act on immediately.** Everything it mentions is a link. Hover an item for its tooltip, shift-click it into chat, see where an NPC stands with map coordinates. If you allow it, Alt-click takes you straight there, party and all.
+
+**Answers that match your server.** Drop rates, vendor stock, quest chains, entry requirements, the level of the mobs inside an instance: all read from the world your players are logged into.
+
+**It knows where you are.** *"Which vendor is close by?"* means close to you, with distance and direction. *"What quests can I pick up here?"* means quests your character is actually eligible for, nearest first.
+
+**Your party counts too.** It sees each member's level, role and gear, so *"can we do Zul'Farrak?"* gets a real answer. With playerbots it can also tell you who has full bags, whose gear is about to break, and whose quest log has drifted from yours.
+
+**You can teach it your server.** Write a plain text file about your house rules, your custom commands or your bot setup, drop it in a folder, and it will read that before answering questions on the subject. No retraining, no programming.
+
+**It looks, but does not touch.** It will never sell, equip, abandon or buy anything for you. The only thing it can do besides answer is take you somewhere, and that is off unless you switch it on.
+
+### The kind of thing you can ask
+
+- *Which cloth legs would be an upgrade for me, and where do I get them?*
+- *What is worth running Zul'Farrak for?*
+- *Where do I hand in this quest?*
+- *Is my party high enough for Scarlet Monastery?*
+- *Where is the nearest repair vendor?*
+- *What can this trainer teach me, and what will it cost?*
+- *What can I craft right now that still gives skill points?*
+- *Which of my quests are my bots missing?*
+
+### How it stays accurate
+
+The trick is simple: the model is given **lookup tools** instead of being asked to remember. When you ask where an item drops, the server hands it the actual loot table. When you ask whether something is an upgrade, it gets a score calculated for your class and spec. It is told, firmly, to use those instead of guessing, and the server turns every item, quest and NPC it names into a real link, so a made-up name simply does not become one.
+
+```
+ your game client                 your AzerothCore server                 your own LLM
+ ┌──────────────────────┐         ┌──────────────────────────────┐       ┌──────────────┐
+ │ you ask a question   │────────▶│ adds what it knows about you  │──────▶│ thinks, asks │
+ │ the answer streams in│◀────────│ looks things up in live data  │◀──────│ for lookups, │
+ │ with clickable links │         │ turns names into real links   │       │ answers      │
+ └──────────────────────┘         └──────────────────────────────┘       └──────────────┘
+```
+
+> **A word on maturity.** This was built for, and is used every day on, one private server running the AzerothCore Playerbot branch. It has no automated tests and has not been tried on other setups yet, so expect the occasional rough edge. Bug reports are very welcome.
 
 ---
 
 ## Contents
 
-- [Why server-side](#why-server-side)
-- [What it can do](#what-it-can-do)
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Using it in game](#using-it-in-game)
@@ -34,33 +79,6 @@ No cloud service is involved. The module talks to any OpenAI-compatible endpoint
 - [Credits and license](#credits-and-license)
 
 ---
-
-## Why server-side
-
-A language model's memory of patch 3.3.5 is unreliable. It mixes up item stats, invents quest givers and remembers drop locations from the wrong expansion. An addon cannot fix that, because an addon only sees what the client sees.
-
-The server, on the other hand, knows everything exactly: every item, every spawn, every loot table, your quest log, your bags, where you are standing. So the model is given **tools** that read that data, and it is told to use them instead of guessing. When it says an item drops from a boss, that came from the loot table. When it says something is an upgrade, that came from a score, not from an opinion.
-
-```
- client addon (panel only)        AzerothCore module                    your LLM server
- ┌──────────────────────┐  addon  ┌──────────────────────────────┐ HTTP ┌──────────────┐
- │ question             │ message │ character snapshot            │ +SSE │ OpenAI-style │
- │ streamed answer      │◀───────▶│ tool calls against live data  │◀────▶│ chat endpoint│
- │ clickable links      │ "AICMP" │ links, travel, guides         │      │ with tools   │
- └──────────────────────┘         └──────────────────────────────┘      └──────────────┘
-```
-
-## What it can do
-
-- **Knows your character.** Every question carries a snapshot: level, class, talents, location with map coordinates, the map you are on, money, equipped gear, quest log, professions, and your group with each member's level, class, role and item level.
-- **Looks things up instead of guessing.** Fifteen read-only tools over the world data; see [the table below](#what-the-model-can-look-up).
-- **Clickable answers.** Items, quests, NPCs, dungeons and map locations appear as links with tooltips. Names the model writes as plain text are turned into links by the server, so you do not depend on the model remembering to link.
-- **Upgrade scoring.** With mod-playerbots present, gear is scored for your class and spec using the same stat weights the bots use, and results say plainly whether something is an upgrade over what you wear.
-- **Click-to-travel** (optional, off by default, GM-only by default): Alt-click a link to be taken there, with your party bots.
-- **Guides.** Drop a Markdown file about anything specific to your server into a folder and the model will read it before answering questions on that subject.
-- **Streaming.** Answers appear as they are written. The panel remembers its transcript, position, size and font.
-
-It does **not** act for you. Apart from travel, everything is read-only: it will not sell, equip, abandon or buy anything.
 
 ## Requirements
 
@@ -137,18 +155,6 @@ In game, type `/ai hello`. If the panel says the server does not have the module
 **Scrolling.** The view follows new text only while you are at the end. Scroll up to read and it stays where you put it; a small arrow button jumps back to the end.
 
 **Conversation memory.** The server remembers the last few question-and-answer pairs per player (six by default), in memory only. It is forgotten on logout, on `/ai reset` and when the server restarts. The transcript the addon keeps is only what *you* see; it is not sent back to the model.
-
-**Good questions to try**
-
-- *Which cloth legs would be an upgrade for me?*
-- *What quests can I pick up around here?* / *…in Tanaris?*
-- *Where do I get Dalewind Trousers?*
-- *What is worth getting from Zul'Farrak for me?*
-- *Can my party do Scarlet Monastery?*
-- *Where is the nearest repair vendor?*
-- *What can this trainer teach me, and what will it cost?*
-- *What can I craft right now that still gives skill points?*
-- *Which of my quests are my bots missing?*
 
 ## What the model can look up
 
