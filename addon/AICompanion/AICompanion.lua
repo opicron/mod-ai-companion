@@ -51,7 +51,7 @@ local function ApplyFont(target)
     target:SetFont((FONTS[db.font] or FONTS[1]).path, db.fontSize)
 end
 local ENTRY_GAP = 8            -- pixels between transcript entries
-local BLANK_LINE_HEIGHT = 8    -- pixels an empty line in an answer takes
+local BLANK_LINE_HEIGHT = 3    -- pixels a run of empty lines in an answer takes
 
 local COLOR_YOU = "|cff7fbfff"
 local COLOR_AI = "|cffffd100"
@@ -520,10 +520,16 @@ local function Relayout()
         if used > 0 and not entry.continued then
             total = total + ENTRY_GAP
         end
+        local afterBlank = false
         for line in (text .. "\n"):gmatch("(.-)\n") do
             if line:match("^%s*$") then
-                total = total + BLANK_LINE_HEIGHT
+                -- Several empty lines in a row take no more room than one.
+                if not afterBlank then
+                    afterBlank = true
+                    total = total + BLANK_LINE_HEIGHT
+                end
             else
+                afterBlank = false
                 used = used + 1
                 local block = blocks[used]
                 if not block then
