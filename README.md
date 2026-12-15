@@ -73,7 +73,7 @@ Then type `/ai hello` in game.
 | `/ai <question>` | Ask. Or just type in the panel. |
 | `/ai stop` | Interrupt the answer. |
 | `/ai reset` | Clear the panel and the conversation. |
-| `/ai options` | Font, size, opacity, scale. |
+| `/ai options` | Font, size, opacity, scale. Also the *Options* button in the panel. |
 | `/ai debug` | Show every lookup the model makes. |
 
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.

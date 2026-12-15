@@ -29,8 +29,8 @@ local HANDSHAKE_TIMEOUT = 5    -- same, when the server never answered HELLO
 local DEFAULTS = {
     width = 440,
     height = 380,
-    font = 1,          -- index into FONTS
-    fontSize = 14,
+    font = 2,          -- index into FONTS: Friz Quadrata
+    fontSize = 12,
     alpha = 85,        -- background opacity
     scale = 100,
     scrollStep = 40,   -- pixels per scrollbar arrow click or wheel notch
@@ -886,6 +886,12 @@ end
 
 local optionsPanel
 
+local function OpenOptions()
+    -- Called twice on purpose: the first call on this client often only opens the window.
+    InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+    InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+end
+
 local function CreateOptions()
     local panel = CreateFrame("Frame", "AICompanionOptions", UIParent)
     panel.name = "AI Companion"
@@ -1062,6 +1068,13 @@ local function CreateUI()
     clear:SetScript("OnClick", function()
         Reset()
     end)
+
+    local options = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    options:SetWidth(62)
+    options:SetHeight(18)
+    options:SetPoint("RIGHT", clear, "LEFT", -2, 0)
+    options:SetText("Options")
+    options:SetScript("OnClick", OpenOptions)
 
     scroll = CreateFrame("ScrollFrame", "AICompanionScroll", frame, "UIPanelScrollFrameTemplate")
     scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -30)
@@ -1249,6 +1262,14 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
     if event == "PLAYER_LOGIN" then
         AICompanionDB = AICompanionDB or {}
         db = AICompanionDB
+        -- The default font changed from Arial Narrow 14 to Friz Quadrata 12. Settings saved with
+        -- the old default are moved over once; a font the player picked on purpose is kept.
+        if not db.fontDefaultsVersion then
+            if db.font == 1 and db.fontSize == 14 then
+                db.font, db.fontSize = nil, nil
+            end
+            db.fontDefaultsVersion = 2
+        end
         for key, value in pairs(DEFAULTS) do
             if db[key] == nil then
                 db[key] = value
@@ -1360,9 +1381,7 @@ SlashCmdList["AICOMPANION"] = function(text)
     elseif command == "reset" then
         Reset()
     elseif command == "options" or command == "config" then
-        -- Called twice on purpose: the first call on this client often only opens the window.
-        InterfaceOptionsFrame_OpenToCategory(optionsPanel)
-        InterfaceOptionsFrame_OpenToCategory(optionsPanel)
+        OpenOptions()
     elseif command == "debug" then
         AICompanionDB.debug = not AICompanionDB.debug
         frame:Show()

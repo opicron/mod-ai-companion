@@ -880,13 +880,30 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
 
     std::string out = Acore::StringFormat("Nearest to the player's current position ({} found, closest first):\n",
         sorted.size());
-    for (std::size_t i = 0; i < std::min(sorted.size(), MaxNearbyListed); ++i)
+    // The other faction's cities and home zones hold NPCs that are friendly on paper (a generic
+    // "Priest Trainer" in Undercity) but cannot be reached; leave those places out.
+    uint32 const hostileTeam = player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY;
+    std::size_t listed = 0;
+    std::size_t hostile = 0;
+    for (std::size_t i = 0; i < sorted.size() && listed < MaxNearbyListed; ++i)
     {
         CreatureData const& data = *sorted[i].second;
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
         uint32 zoneId = 0;
         uint32 areaId = 0;
         sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, data.mapid, data.posX, data.posY, data.posZ);
+        AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId);
+        AreaTableEntry const* subzone = sAreaTableStore.LookupEntry(areaId);
+        if ((zone && zone->team == hostileTeam) || (subzone && subzone->team == hostileTeam))
+        {
+            // Bounded: a search that only matches the enemy capital should not walk the whole map.
+            if (++hostile > MaxNearbyListed * 4)
+                break;
+
+            continue;
+        }
+
+        ++listed;
         std::string place = AreaName(zoneId);
         std::string const area = AreaName(areaId);
         if (!area.empty() && area != place)
@@ -901,6 +918,9 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
             DisplayRow(Acore::StringFormat("[[npc:{}]] ({}) - {:.0f} yards {} -{}", data.id,
                 NpcRoles(creature->npcflag), sorted[i].first, direction, coordinates)));
     }
+
+    if (!listed)
+        out += "- none outside the other faction's territory\n";
 
     return out;
 }
