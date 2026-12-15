@@ -12,5 +12,15 @@ if(TARGET modules)
         target_link_libraries(modules PRIVATE ws2_32 crypt32)
     endif()
 
+    # HTTPS for hosted model providers. The core already needs OpenSSL, so this is normally found.
+    find_package(OpenSSL QUIET COMPONENTS Crypto SSL)
+    if(OpenSSL_FOUND)
+        target_compile_definitions(modules PRIVATE AICOMPANION_HTTPS)
+        target_link_libraries(modules PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        message(STATUS "[mod-ai-companion] HTTPS enabled")
+    else()
+        message(STATUS "[mod-ai-companion] OpenSSL not found: only http:// endpoints will work")
+    endif()
+
     message(STATUS "[mod-ai-companion] configured")
 endif()

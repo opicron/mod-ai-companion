@@ -15,13 +15,23 @@
 AICompanion.Enable = 1
 
 # AICompanion.Url
-#     Description: Full URL of the OpenAI-compatible chat completions endpoint
+#     Description: Full URL of an OpenAI-compatible chat completions
+#                  endpoint: a hosted provider, or a server you run yourself
 #                  (vLLM, llama.cpp server, Ollama, LM Studio, ...). The model
-#                  must support tool calling and streaming. Only http:// is
-#                  supported; any other scheme makes every request fail with
-#                  an error shown to the player.
+#                  must support tool calling and streaming. http:// and
+#                  https:// are accepted; https needs the server to be built
+#                  with OpenSSL (CMake prints "[mod-ai-companion] HTTPS
+#                  enabled"). Anything else makes every request fail with an
+#                  error shown to the player.
 #     Default:     http://127.0.0.1:8000/v1/chat/completions
 AICompanion.Url = http://127.0.0.1:8000/v1/chat/completions
+
+# AICompanion.ApiKey
+#     Description: API key for the endpoint, sent as "Authorization: Bearer
+#                  <key>". Leave empty for servers that need none. It is
+#                  never logged or sent to players.
+#     Default:     ""
+AICompanion.ApiKey = ""
 
 # AICompanion.Model
 #     Description: Model name sent in the request, exactly as your endpoint
@@ -100,6 +110,38 @@ AICompanion.SystemPrompt = You are an in-game advisor for World of Warcraft: Wra
 #                  as an error and no guides are offered.
 #     Default:     "" (no guides)
 AICompanion.GuidesDir = ""
+
+# AICompanion.StylesDir
+#     Description: Directory of answer styles, one text file per style
+#                  (<name>.txt). A style replaces the built-in rules on how an
+#                  answer is written (length, lists, what to leave out); the
+#                  rules on using lookups and links always stay. A line
+#                  "---reminder---" splits the file: the part above goes at
+#                  the end of the system prompt, the part below is repeated
+#                  after every lookup result. A first line "#rows" makes the
+#                  list lookups add a ready-made display row to each entry.
+#                  Files are read when a question arrives, so edits apply at
+#                  once. A style that cannot be read falls back to the
+#                  built-in one.
+#     Default:     "" (built-in style only)
+AICompanion.StylesDir = ""
+
+# AICompanion.Style
+#     Description: Name of the style used for players' questions, without
+#                  the .txt. Letters, digits, "-" and "_" only.
+#     Default:     "" (built-in style)
+AICompanion.Style = ""
+
+# AICompanion.EvalFile
+#     Description: File that questions asked with the console command
+#                  ".aicompanion ask <character> <style> <question>" are
+#                  recorded to, one JSON object per line: the lookups with
+#                  their full results, the reply as written and as shown,
+#                  and the time taken. Only console questions are recorded,
+#                  never players' own. An unwritable path is logged as an
+#                  error and nothing is recorded.
+#     Default:     "" (not recorded)
+AICompanion.EvalFile = ""
 
 # AICompanion.Travel.Enable
 #     Description: Let players Alt-click an NPC, quest or dungeon link in the

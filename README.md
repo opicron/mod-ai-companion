@@ -6,7 +6,7 @@ No more second monitor full of database sites and forum threads about the wrong 
 
 The answers are not a language model's guesswork. Every fact is looked up, at that moment, in your own server's data: the real item, the real loot table, the real spawn point.
 
-And it is all yours: the model runs on your own hardware. No cloud, no subscription, nothing leaves your network.
+It works with the language model you choose: a hosted provider with an API key, or one you run yourself. Any OpenAI-compatible endpoint will do.
 
 ![The companion answering a dungeon question with item, NPC and dungeon links](screenshots/dungeon-and-loot.jpg)
 
@@ -38,7 +38,7 @@ And it is all yours: the model runs on your own hardware. No cloud, no subscript
 **You need**
 
 - AzerothCore 3.3.5a (built against the [Playerbot branch](https://github.com/mod-playerbots/azerothcore-wotlk)).
-- A self-hosted, OpenAI-compatible model server with **tool calling** and streaming (vLLM, llama.cpp, Ollama, LM Studio…), reachable over `http://`.
+- An OpenAI-compatible chat endpoint with **tool calling** and streaming: a hosted provider, or your own server (vLLM, llama.cpp, Ollama, LM Studio…). `http://` and `https://` both work.
 - A 3.3.5a client for the addon.
 
 **Install**
@@ -50,8 +50,9 @@ And it is all yours: the model runs on your own hardware. No cloud, no subscript
    ```
 2. Copy `conf/mod_ai_companion.conf.dist` to `mod_ai_companion.conf` next to your other module configs and set your endpoint:
    ```ini
-   AICompanion.Url   = http://127.0.0.1:8000/v1/chat/completions
-   AICompanion.Model = your-model-name
+   AICompanion.Url    = https://your-provider.example/v1/chat/completions
+   AICompanion.Model  = your-model-name
+   AICompanion.ApiKey = your-key        # leave empty for a local server
    ```
 3. Copy `addon/AICompanion` into the client's `Interface/AddOns`.
 
@@ -126,8 +127,9 @@ Set `AICompanion.GuidesDir` to a folder and put one `.md` or `.txt` file per sub
 | Option | Default | Meaning |
 |---|---|---|
 | `AICompanion.Enable` | `1` | Master switch. |
-| `AICompanion.Url` | `http://127.0.0.1:8000/v1/chat/completions` | Your model endpoint (`http://` only). |
+| `AICompanion.Url` | `http://127.0.0.1:8000/v1/chat/completions` | Your model endpoint (`http://` or `https://`). |
 | `AICompanion.Model` | `local-model` | Model name as your endpoint lists it. |
+| `AICompanion.ApiKey` | empty | API key, sent as a Bearer token. |
 | `AICompanion.MaxTokens` | `700` | Longest reply. |
 | `AICompanion.Temperature` | `0.5` | Sampling temperature. |
 | `AICompanion.TimeoutSeconds` | `30` | Give up on the model after this long. |
@@ -138,6 +140,9 @@ Set `AICompanion.GuidesDir` to a folder and put one `.md` or `.txt` file per sub
 | `AICompanion.MaxRequestChars` | `1000` | Longest question. |
 | `AICompanion.SystemPrompt` | see file | The instructions for the model. |
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
+| `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
+| `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
+| `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |
 | `AICompanion.Debug` | `0` | Log questions, lookups and replies. |
@@ -150,7 +155,7 @@ The `.conf.dist` file documents each one in full.
 <summary><b>Troubleshooting</b></summary>
 
 - **"The server does not have the AI companion module loaded."** Check for the two `mod-ai-companion` lines in the worldserver log at startup.
-- **"LLM unreachable".** Test the URL from the machine or container the worldserver runs in. Inside Docker, `127.0.0.1` is the container itself.
+- **"LLM unreachable".** Test the URL from the machine or container the worldserver runs in. Inside Docker, `127.0.0.1` is the container itself. For `https://`, CMake must have printed `[mod-ai-companion] HTTPS enabled`.
 - **It answers but never looks anything up.** Your model or server has no tool calling, or needs it switched on. `/ai debug` shows each lookup; none means none were made.
 - **Links show as nothing.** The addon is older than the module; copy it again and restart the game.
 - **To see exactly what happened**, set `AICompanion.Debug = 1` and read the server log.
@@ -159,7 +164,7 @@ The `.conf.dist` file documents each one in full.
 
 ## Good to know
 
-- **Privacy.** Questions and a snapshot of the asking character go to *your* model endpoint and nowhere else.
+- **Privacy.** Questions and a snapshot of the asking character go to the model endpoint you configure, and nowhere else. Run the model yourself if that must stay on your network.
 - **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring and bots that travel with you. Without it, everything else still works.
 - **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
 - **Young project.** Built for and used daily on one private server. No automated tests yet, so expect a rough edge or two. Bug reports are welcome.

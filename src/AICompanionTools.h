@@ -35,6 +35,23 @@ void LoadGuides(std::string const& directory);
 // Prompt text listing the loaded guides, empty when there are none. World thread only.
 std::string GuideIndex();
 
+// How answers are to be written. `Rules` goes at the end of the system prompt, `Reminder` after
+// every lookup result; `Rows` asks the list lookups for ready-made display rows.
+struct AnswerStyle
+{
+    std::string Name;
+    std::string Rules;
+    std::string Reminder;
+    bool        Rows = false;
+};
+
+// The style called `name` from `directory` (see AICompanion.StylesDir), or the built-in style when
+// the name is empty or the file cannot be used. Reads the file each time. World thread only.
+AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
+
+// Makes the list lookups add (or stop adding) a display row to each entry. World thread only.
+void SetDisplayRows(bool enabled);
+
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson);

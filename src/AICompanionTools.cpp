@@ -51,6 +51,7 @@ namespace AICompanion
 namespace
 {
 constexpr std::size_t MaxScoredItems = 3000;
+constexpr uint32 NoRequirementItemLevelMargin = 12; // item levels above the character level still in reach
 constexpr std::size_t MaxQuestsListed = 40;
 constexpr std::size_t MaxLootListed = 60;
 constexpr std::size_t MaxBossLootListed = 25;
@@ -77,6 +78,15 @@ constexpr std::size_t WorldDropCreatures = 100;
 constexpr std::size_t WorldDropExamples = 10;
 constexpr std::size_t MaxSpawnsListed = 3;
 constexpr std::size_t MaxQuestTextBytes = 500;
+
+// Set per request by the session code: list lookups then end each entry with a row already laid
+// out the way it should be shown, for styles that tell the model to copy rows instead of writing them.
+bool DisplayRows = false;
+
+std::string DisplayRow(std::string const& row)
+{
+    return DisplayRows ? " || show as: " + row : std::string();
+}
 
 std::string ToLower(std::string_view text)
 {
@@ -856,11 +866,14 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
         if (!area.empty() && area != place)
             place += " (" + area + ")";
 
-        out += Acore::StringFormat("- npc:{} {}{} ({}), {:.0f} yards {}, {}{}\n", data.id, creature->Name,
+        char const* const direction =
+            CompassDirection(data.posX - player->GetPositionX(), data.posY - player->GetPositionY());
+        std::string const coordinates = ZoneCoordinates(zoneId, data.posX, data.posY);
+        out += Acore::StringFormat("- npc:{} {}{} ({}), {:.0f} yards {}, {}{}{}\n", data.id, creature->Name,
             creature->SubName.empty() ? "" : " <" + creature->SubName + ">", NpcRoles(creature->npcflag),
-            sorted[i].first,
-            CompassDirection(data.posX - player->GetPositionX(), data.posY - player->GetPositionY()), place,
-            ZoneCoordinates(zoneId, data.posX, data.posY));
+            sorted[i].first, direction, place, coordinates,
+            DisplayRow(Acore::StringFormat("[[npc:{}]] ({}) - {:.0f} yards {} -{}", data.id,
+                NpcRoles(creature->npcflag), sorted[i].first, direction, coordinates)));
     }
 
     return out;
@@ -1593,6 +1606,27 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
         worstScore, ItemRef(worst->GetEntry()), random);
 }
 
+// The few words of an UpgradeNote that belong in a display row.
+char const* ShortVerdict(std::string const& note)
+{
+    if (note.find("UPGRADE") != std::string::npos)
+        return "upgrade";
+
+    if (note.find("not an upgrade") != std::string::npos)
+        return "not an upgrade";
+
+    if (note.find("empty") != std::string::npos)
+        return "fills an empty slot";
+
+    if (note.find("level too low") != std::string::npos)
+        return "for later, level too low now";
+
+    if (note.find("cannot use") != std::string::npos)
+        return "cannot be used";
+
+    return note.find("wears") != std::string::npos ? "already worn" : "";
+}
+
 // One list line: the brief, then whatever distinguishes the item from its neighbours.
 std::string ItemRow(ItemTemplate const& proto)
 {
@@ -1641,6 +1675,11 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
     {
         if (proto.RequiredLevel < minLevel || proto.RequiredLevel > maxLevel || proto.Quality < minQuality)
+            continue;
+
+        // Many quest rewards carry no level requirement, yet come from quests far above the player.
+        // Item level tracks the content an item is from, so use it to leave those out.
+        if (usableOnly && !proto.RequiredLevel && proto.ItemLevel > maxLevel + NoRequirementItemLevelMargin)
             continue;
 
         if (!category.empty() && category != Normalize(CategoryName(proto.Class)))
@@ -1720,13 +1759,11 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     for (std::size_t i = 0; i < std::min(found.size(), MaxFoundItems); ++i)
     {
         std::string row = ItemRow(*found[i]);
-        if (scored)
-        {
-            row.pop_back();
-            row += UpgradeNote(player, scorer, *found[i]) + "\n";
-        }
-
-        out += row;
+        row.pop_back();
+        std::string const note = scored ? UpgradeNote(player, scorer, *found[i]) : std::string();
+        char const* const verdict = ShortVerdict(note);
+        out += row + note + DisplayRow(Acore::StringFormat("[[item:{}]]{}{}", found[i]->ItemId, *verdict ? " - " : "",
+            verdict)) + "\n";
     }
 
     return out;
@@ -2463,9 +2500,12 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
             giver = "the object \"" + (object ? object->name : std::string("unknown")) + "\"";
         }
 
-        out += Acore::StringFormat("- quest:{} {} (level {}{}) from {}{}, {}\n", sorted[i].first,
+        std::string const place = PlaceText(offer.Where);
+        out += Acore::StringFormat("- quest:{} {} (level {}{}) from {}{}, {}{}\n", sorted[i].first,
             quest->GetTitle(), player->GetQuestLevel(quest), QuestTags(*quest), giver,
-            DistanceText(player, offer.Where), PlaceText(offer.Where));
+            DistanceText(player, offer.Where), place,
+            DisplayRow(Acore::StringFormat("[[quest:{}]] - {} - {}", sorted[i].first,
+                offer.Object ? giver : Acore::StringFormat("[[npc:{}]]", offer.Giver), place)));
     }
 
     return out;
@@ -2524,8 +2564,15 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
 
     std::string out;
     for (std::size_t i = 0; i < std::min(items.size(), limit); ++i)
-        out += Acore::StringFormat("  - {} - {}{}\n", ItemBrief(*items[i].first), ChanceText(items[i].second),
-            UpgradeNote(player, scorer, *items[i].first));
+    {
+        std::string const note = UpgradeNote(player, scorer, *items[i].first);
+        char const* const verdict = ShortVerdict(note);
+        std::string const chance = ChanceText(items[i].second);
+        out += Acore::StringFormat("  - {} - {}{}{}\n", ItemBrief(*items[i].first), chance, note,
+            DisplayRow(Acore::StringFormat("[[item:{}]] - {}{}{}", items[i].first->ItemId, chance,
+                *verdict ? " - " : "", verdict)));
+    }
+
 
     if (items.size() > limit)
         out += Acore::StringFormat("  - ({} more not listed; raise min_quality to narrow)\n", items.size() - limit);
@@ -3066,9 +3113,6 @@ char const* ToolInstructions()
            "\"Nearby\", \"close by\", \"nearest\" and \"around here\" always refer to the player's current "
            "location given in the character state, never to a place from an earlier message; answer them with "
            "find_nearby. "
-           "The player sees everything you write as you write it. Before a lookup write nothing, or at most "
-           "five words such as \"Checking sources.\"; never explain your plan, and never start or draft the "
-           "answer until all your lookups are done. Write the answer once, at the end. "
            "Never state from memory where an item drops, who sells it or which quest rewards it: call "
            "item_sources with the item id and report what it returns. "
            "Whenever you mention a specific item, quest or NPC whose id you know from the character state or a "
@@ -3076,12 +3120,63 @@ char const* ToolInstructions()
            "\"talk to [[npc:7564]]\"; dungeons and raids from lookup_dungeon are written "
            "[[dungeon:ID]]. The game shows that as a clickable link with the real name, so do not "
            "repeat the name next to it. Do this for the player's own equipped items too. Never invent an id; if "
-           "you do not know it, look it up or use the plain name. "
-           "The player can hover an item link to see its tooltip, so do not list what the tooltip already shows: "
-           "item level, required level, quality, stats, armor or damage. Item level in the data is for your own "
-           "comparisons only; never quote it. Mention a level only when it decides the advice, for example that "
-           "the player cannot equip an item yet, and then give the required level, never the item level. "
-           "Say why an item is worth getting instead.";
+           "you do not know it, look it up or use the plain name.";
+}
+
+AnswerStyle LoadStyle(std::string const& directory, std::string const& name)
+{
+    AnswerStyle style;
+    style.Name = "built-in";
+    style.Rules =
+        "The player sees everything you write as you write it. Before a lookup write nothing, or at most five "
+        "words such as \"Checking sources.\"; never explain your plan, and never start or draft the answer until "
+        "all your lookups are done. Write the answer once, at the end. "
+        "The player can hover an item link to see its tooltip, so do not list what the tooltip already shows: "
+        "item level, required level, quality, stats, armor or damage. Item level in the data is for your own "
+        "comparisons only; never quote it. Mention a level only when it decides the advice, for example that "
+        "the player cannot equip an item yet, and then give the required level, never the item level. "
+        "Say why an item is worth getting instead.";
+    style.Reminder =
+        "(Reminder for your answer: refer to items, quests and NPCs as [[item:ID]], [[quest:ID]], [[npc:ID]] "
+        "only. The link's tooltip already shows stats, armor, quality, item level and level requirement, so do "
+        "not write any of those; say only why it fits and where it comes from.)";
+
+    bool const plainName = !name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char c)
+    {
+        return std::isalnum(c) || c == '-' || c == '_';
+    });
+    if (directory.empty() || !plainName)
+        return style;
+
+    std::ifstream stream(directory + "/" + name + ".txt", std::ios::binary);
+    std::string text(MaxGuideBytes, '\0');
+    stream.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(stream.gcount()));
+    if (Trim(text).empty())
+    {
+        LOG_ERROR("module.aicompanion", "mod-ai-companion: style \"{}\" cannot be read from {}; using the built-in "
+            "style", name, directory);
+        return style;
+    }
+
+    constexpr std::string_view rowsMark = "#rows";
+    constexpr std::string_view reminderMark = "---reminder---";
+    std::string_view rest = text;
+    style.Rows = Trim(rest).substr(0, rowsMark.size()) == rowsMark;
+    if (style.Rows)
+        rest = Trim(rest).substr(rowsMark.size());
+
+    std::size_t const split = rest.find(reminderMark);
+    style.Name = name;
+    style.Rules = std::string(Trim(rest.substr(0, split)));
+    style.Reminder = split == std::string_view::npos ? std::string()
+                                                     : std::string(Trim(rest.substr(split + reminderMark.size())));
+    return style;
+}
+
+void SetDisplayRows(bool enabled)
+{
+    DisplayRows = enabled;
 }
 
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson)

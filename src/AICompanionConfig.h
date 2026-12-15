@@ -13,6 +13,7 @@ struct Config
     bool        enabled = true;
     std::string url;
     std::string model;
+    std::string apiKey;
     uint32_t    maxTokens = 700;
     float       temperature = 0.5f;
     uint32_t    timeoutSeconds = 30;
@@ -24,6 +25,9 @@ struct Config
     uint32_t    maxRequestChars = 1000;
     std::string systemPrompt;
     std::string guidesDir;
+    std::string stylesDir;
+    std::string style;
+    std::string evalFile;
     bool        travelEnabled = false;
     uint32_t    travelMinSecurity = 2;
     bool        debug = false;

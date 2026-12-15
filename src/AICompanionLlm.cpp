@@ -6,6 +6,9 @@
 // all modules link into one target. Renaming the namespace keeps the copies
 // apart.
 #define httplib aicompanion_httplib
+#ifdef AICOMPANION_HTTPS
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#endif
 #include "httplib.h"
 
 #include <algorithm>
@@ -22,6 +25,7 @@ namespace
 struct ParsedUrl
 {
     bool        Valid = false;
+    bool        Secure = false;
     std::string Host;
     int         Port = 80;
     std::string Path = "/";
@@ -30,11 +34,16 @@ struct ParsedUrl
 ParsedUrl ParseHttpUrl(std::string const& url)
 {
     ParsedUrl out;
-    constexpr std::string_view scheme = "http://";
-    if (url.compare(0, scheme.size(), scheme) != 0)
+    constexpr std::string_view plain = "http://";
+    constexpr std::string_view secure = "https://";
+    out.Secure = url.compare(0, secure.size(), secure) == 0;
+    if (!out.Secure && url.compare(0, plain.size(), plain) != 0)
         return out;
 
-    std::size_t const hostStart = scheme.size();
+    if (out.Secure)
+        out.Port = 443;
+
+    std::size_t const hostStart = out.Secure ? secure.size() : plain.size();
     std::size_t const pathStart = url.find('/', hostStart);
     std::string authority = url.substr(hostStart, pathStart == std::string::npos ? std::string::npos
                                                                                : pathStart - hostStart);
@@ -187,17 +196,28 @@ StreamResult StreamChat(Config const& config, std::string const& body, StreamSin
     ParsedUrl const url = ParseHttpUrl(config.url);
     if (!url.Valid)
     {
-        out.Error = "bad AICompanion.Url (only http:// is supported)";
+        out.Error = "bad AICompanion.Url (it must start with http:// or https://)";
         return out;
     }
 
-    httplib::Client client(url.Host, url.Port);
+#ifndef AICOMPANION_HTTPS
+    if (url.Secure)
+    {
+        out.Error = "AICompanion.Url is https:// but the server was built without OpenSSL support";
+        return out;
+    }
+#endif
+
+    httplib::Client client((url.Secure ? "https://" : "http://") + url.Host + ":" + std::to_string(url.Port));
     client.set_connection_timeout(std::min<time_t>(config.timeoutSeconds, 10));
     client.set_read_timeout(config.timeoutSeconds);
     client.set_write_timeout(config.timeoutSeconds);
 
     SseReader reader(sink);
-    httplib::Headers const headers = { { "Accept", "text/event-stream" } };
+    httplib::Headers headers = { { "Accept", "text/event-stream" } };
+    if (!config.apiKey.empty())
+        headers.emplace("Authorization", "Bearer " + config.apiKey);
+
     httplib::Result const result = client.Post(url.Path, headers, body, "application/json",
         [&](char const* data, std::size_t length)
         {

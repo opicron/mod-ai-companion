@@ -12,6 +12,7 @@
 
 #include "Define.h"
 
+#include <string>
 #include <string_view>
 
 class Player;
@@ -26,6 +27,14 @@ void HandleMessage(Player* player, std::string_view payload);
 
 // Drops the player's conversation and aborts a running request. World thread only.
 void OnLogout(Player* player);
+
+// Asks a question on behalf of an online character, from the server console or SOAP, and records the
+// outcome in AICompanion.EvalFile. `style` names an answer style ("default" for the configured one).
+// Returns a line for the caller; the answer itself arrives later. World thread only.
+std::string AskFromConsole(Player* player, std::string const& style, std::string const& question);
+
+// Forgets the character's conversation, as "/ai reset" does. World thread only.
+void ResetFromConsole(Player* player);
 
 // Pushes streamed text to clients. World thread only.
 void Update(uint32 diff);

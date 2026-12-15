@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -77,6 +78,16 @@ struct Job
     std::vector<ToolCall>   ToolCalls;
     bool                    ToolsPending = false;
     std::condition_variable ToolSignal;
+
+    // Fixed when the job is created; the worker only reads it.
+    AnswerStyle Style;
+
+    // For questions asked from the console: what is written to the evaluation file. Lookups and
+    // Rounds are filled in on the world thread only.
+    bool              Eval = false;
+    Clock::time_point Started{};
+    nlohmann::json    Lookups = nlohmann::json::array();
+    uint32            Rounds = 0;
 };
 
 struct ChatTurn
@@ -168,12 +179,15 @@ std::string_view NextField(std::string_view& rest)
 }
 
 nlohmann::json BuildMessages(Config const& config, Session const& session, std::string const& snapshot,
-    std::string const& question)
+    std::string const& question, std::string const& styleRules)
 {
+    // The style goes last: what stands closest to the question is what this kind of model follows best.
     nlohmann::json messages = nlohmann::json::array();
     messages.push_back({ { "role", "system" },
                          { "content", config.systemPrompt + "\n\n" + ToolInstructions() + GuideIndex()
-                                          + "\n\nCharacter state:\n" + snapshot } });
+                                          + "\n\nCharacter state:\n" + snapshot
+                                          + (styleRules.empty() ? std::string()
+                                                 : "\n\nHow to write your answer:\n" + styleRules) } });
     for (ChatTurn const& turn : session.History)
     {
         messages.push_back({ { "role", "user" }, { "content", turn.Question } });
@@ -184,15 +198,19 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
     return messages;
 }
 
-void Submit(Player* player, Session& session, Config const& config, std::string const& id)
+void Submit(Player* player, Session& session, Config const& config, std::string const& id,
+    std::string const& styleName, bool eval)
 {
     auto job = std::make_shared<Job>();
     job->Id = id;
     job->UserText = std::move(session.PartialText);
+    job->Style = LoadStyle(config.stylesDir, styleName);
+    job->Eval = eval;
+    job->Started = Clock::now();
     ClearPartial(session);
     std::string const snapshot = BuildSnapshot(player);
     CollectLinkNames(snapshot, session.Links);
-    job->Messages = BuildMessages(config, session, snapshot, job->UserText);
+    job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
 
     {
         std::lock_guard<std::mutex> guard(QueueMutex);
@@ -277,7 +295,7 @@ void HandleRequest(Player* player, Session& session, Config const& config, std::
         return;
     }
 
-    Submit(player, session, config, std::string(id));
+    Submit(player, session, config, std::string(id), config.style, false);
 }
 
 void Finish(Job& job, std::string error)
@@ -370,10 +388,9 @@ void RunJob(Job& job)
             job.Messages.push_back({ { "role", "tool" }, { "tool_call_id", call.Id }, { "content", call.Result } });
 
         // Results are full of stats, and the model copies them into its answer unless told right here.
-        job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>()
-            + "\n\n(Reminder for your answer: refer to items, quests and NPCs as [[item:ID]], [[quest:ID]], "
-              "[[npc:ID]] only. The link's tooltip already shows stats, armor, quality, item level and level "
-              "requirement, so do not write any of those; say only why it fits and where it comes from.)";
+        if (!job.Style.Reminder.empty())
+            job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + "\n\n"
+                + job.Style.Reminder;
 
         // Text written before a lookup and the text after it would otherwise run together.
         if (!result.Content.empty() && result.Content.back() != '\n')
@@ -428,6 +445,8 @@ void ServeTools(Player* player, Session& session, Job& job)
     }
 
     LinkNames& links = session.Links;
+    ++job.Rounds;
+    SetDisplayRows(job.Style.Rows);
     for (ToolCall& call : calls)
     {
         std::size_t offset = 0;
@@ -437,7 +456,13 @@ void ServeTools(Player* player, Session& session, Job& job)
         CollectLinkNames(call.Result, links);
         if (call.Result.size() > MaxToolResultBytes)
             call.Result.resize(MaxToolResultBytes);
+
+        if (job.Eval)
+            job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
+                                    { "result", call.Result } });
     }
+
+    SetDisplayRows(false);
 
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
@@ -522,6 +547,34 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
     return offset;
 }
 
+// One line of JSON per console question, for comparing answer styles afterwards.
+void WriteEvalRecord(Config const& config, Player* player, Job const& job, Session const& session,
+    std::string const& error)
+{
+    if (config.evalFile.empty())
+        return;
+
+    // What the player would see: the reply with every known name turned into a link marker.
+    std::size_t consumed = 0;
+    nlohmann::json const record = {
+        { "character", player->GetName() },
+        { "style", job.Style.Name },
+        { "question", job.UserText },
+        { "lookups", job.Lookups },
+        { "rounds", job.Rounds },
+        { "reply_raw", session.Reply },
+        { "reply_shown", Linkify(session.Reply, session.Links, true, consumed) },
+        { "seconds", std::chrono::duration<double>(Clock::now() - job.Started).count() },
+        { "error", error }
+    };
+
+    std::ofstream file(config.evalFile, std::ios::app);
+    file << record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
+    if (!file)
+        LOG_ERROR("module.aicompanion", "mod-ai-companion: cannot write AICompanion.EvalFile \"{}\"",
+            config.evalFile);
+}
+
 // Sends what the worker produced since the last flush. Returns false when the session should be dropped.
 bool Flush(ObjectGuid guid, Session& session, Config const& config)
 {
@@ -555,6 +608,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done));
     if (!done || !session.Outbox.empty())
         return true;
+
+    if (job.Eval)
+        WriteEvalRecord(config, player, job, session, error);
 
     if (!error.empty())
     {
@@ -755,6 +811,39 @@ void HandleMessage(Player* player, std::string_view payload)
         Abort(session);
         Send(player, "END~" + id);
     }
+}
+
+std::string AskFromConsole(Player* player, std::string const& style, std::string const& question)
+{
+    Config const config = GetConfig();
+    if (!config.enabled)
+        return "The companion is switched off (AICompanion.Enable).";
+
+    std::lock_guard<std::mutex> guard(SessionMutex);
+    Session& session = Sessions[player->GetGUID()];
+    if (session.Active)
+        return "Still answering the previous question for that character.";
+
+    // An id the addon never issued, so a client that is logged in ignores the stream.
+    static uint32 counter = 0;
+    ClearPartial(session);
+    session.PartialText = question;
+    Submit(player, session, config, "e" + std::to_string(++counter % 100000), style == "default" ? config.style : style,
+        true);
+    return session.Active ? "Queued." : "The request queue is full.";
+}
+
+void ResetFromConsole(Player* player)
+{
+    std::lock_guard<std::mutex> guard(SessionMutex);
+    auto const found = Sessions.find(player->GetGUID());
+    if (found == Sessions.end())
+        return;
+
+    Abort(found->second);
+    ClearPartial(found->second);
+    found->second.History.clear();
+    found->second.Links.clear();
 }
 
 void OnLogout(Player* player)

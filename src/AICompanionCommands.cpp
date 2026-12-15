@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+// Console commands for testing the companion without a game client:
+//   .aicompanion ask <character> <style> <question...>
+//   .aicompanion reset <character>
+// Usable from the worldserver console and over SOAP.
+
+#include "AICompanionSession.h"
+#include "Chat.h"
+#include "ChatCommand.h"
+#include "CommandScript.h"
+#include "ObjectAccessor.h"
+#include "Player.h"
+
+#include <string>
+
+using namespace Acore::ChatCommands;
+
+namespace
+{
+class AICompanionCommandScript final : public CommandScript
+{
+public:
+    AICompanionCommandScript() : CommandScript("AICompanionCommandScript") { }
+
+    ChatCommandTable GetCommands() const override
+    {
+        static ChatCommandTable companionTable =
+        {
+            { "ask",   HandleAsk,   SEC_ADMINISTRATOR, Console::Yes },
+            { "reset", HandleReset, SEC_ADMINISTRATOR, Console::Yes }
+        };
+
+        static ChatCommandTable commandTable =
+        {
+            { "aicompanion", companionTable }
+        };
+
+        return commandTable;
+    }
+
+    static bool HandleAsk(ChatHandler* handler, std::string character, std::string style, Tail question)
+    {
+        Player* player = ObjectAccessor::FindPlayerByName(character);
+        if (!player)
+        {
+            handler->SendErrorMessage("{} is not online.", character);
+            return false;
+        }
+
+        if (question.empty())
+        {
+            handler->SendErrorMessage("Usage: .aicompanion ask <character> <style> <question>");
+            return false;
+        }
+
+        handler->SendSysMessage(AICompanion::AskFromConsole(player, style, std::string(question)));
+        return true;
+    }
+
+    static bool HandleReset(ChatHandler* handler, std::string character)
+    {
+        Player* player = ObjectAccessor::FindPlayerByName(character);
+        if (!player)
+        {
+            handler->SendErrorMessage("{} is not online.", character);
+            return false;
+        }
+
+        AICompanion::ResetFromConsole(player);
+        handler->SendSysMessage("Conversation cleared.");
+        return true;
+    }
+};
+}
+
+void AddSC_ai_companion_commands()
+{
+    new AICompanionCommandScript();
+}

@@ -31,6 +31,7 @@ void LoadConfig()
     c.url             = sConfigMgr->GetOption<std::string>("AICompanion.Url",
                             "http://127.0.0.1:8000/v1/chat/completions");
     c.model           = sConfigMgr->GetOption<std::string>("AICompanion.Model", "local-model");
+    c.apiKey          = sConfigMgr->GetOption<std::string>("AICompanion.ApiKey", "");
     c.maxTokens       = sConfigMgr->GetOption<uint32>("AICompanion.MaxTokens", 700);
     c.temperature     = sConfigMgr->GetOption<float>("AICompanion.Temperature", 0.5f);
     c.timeoutSeconds  = sConfigMgr->GetOption<uint32>("AICompanion.TimeoutSeconds", 30);
@@ -42,6 +43,9 @@ void LoadConfig()
     c.maxRequestChars = sConfigMgr->GetOption<uint32>("AICompanion.MaxRequestChars", 1000);
     c.systemPrompt    = sConfigMgr->GetOption<std::string>("AICompanion.SystemPrompt", DefaultSystemPrompt);
     c.guidesDir       = sConfigMgr->GetOption<std::string>("AICompanion.GuidesDir", "");
+    c.stylesDir       = sConfigMgr->GetOption<std::string>("AICompanion.StylesDir", "");
+    c.style           = sConfigMgr->GetOption<std::string>("AICompanion.Style", "");
+    c.evalFile        = sConfigMgr->GetOption<std::string>("AICompanion.EvalFile", "");
     c.travelEnabled   = sConfigMgr->GetOption<bool>("AICompanion.Travel.Enable", false);
     c.travelMinSecurity = sConfigMgr->GetOption<uint32>("AICompanion.Travel.MinSecurity", 2);
     c.debug           = sConfigMgr->GetOption<bool>("AICompanion.Debug", false);
