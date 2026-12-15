@@ -8,7 +8,7 @@ The answers are not a language model's guesswork. Every fact is looked up, at th
 
 It works with the language model you choose: a hosted provider with an API key, or one you run yourself. Any OpenAI-compatible endpoint will do.
 
-![The companion answering a dungeon question with item, NPC and dungeon links](screenshots/dungeon-and-loot.jpg)
+![Hovering a boss link in an answer about dungeon loot](screenshots/tooltip.jpg)
 
 ## What you get
 
@@ -20,18 +20,25 @@ It works with the language model you choose: a hosted provider with an API key, 
 - **Teach it your server.** Drop a text file about your rules or commands in a folder and it reads it.
 - **It looks, but does not touch.** It never sells, equips or abandons anything.
 
+## Examples
+
+Answers are short on purpose: one sentence, then one line per item, quest, NPC or party member, each starting with a link you can hover or click.
+
 | | |
 |---|---|
-| ![Nearest vendor and quest turn-ins](screenshots/nearby-and-quests.jpg) | ![Available quests nearby](screenshots/available-quests.jpg) |
+| **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear](screenshots/dungeon-loot.jpg) | **"Which legs would be an upgrade, and where do I get them?"**<br>![Gear upgrades with their sources](screenshots/gear-upgrade.jpg) |
+| **"What quests can I pick up around here?"**<br>![Available quests with giver, distance and direction](screenshots/quests-nearby.jpg) | **"Where are the nearest repair vendor, innkeeper and flight master?"**<br>![Nearest services with distance and direction](screenshots/nearest-services.jpg) |
+| **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's talents and the role it is set to](screenshots/bot-setup.jpg) |
 
-**Things to ask**
+More things to ask:
 
-- *Which legs would be an upgrade for me, and where do I get them?*
-- *What quests can I pick up around here?*
-- *Where do I hand in this quest?*
-- *What can this trainer teach me, and what will it cost?*
+- *Where do I hand in my finished quests?*
+- *Where does Dalewind Trousers drop?*
+- *What does this vendor sell?*
+- *What can the mining trainer teach me at 50 to 60?*
 - *What can I craft right now that still gives skill points?*
 - *Which of my quests are my bots missing?*
+- *How do I make my bots sell what they don't need?* (answered from a guide you write)
 
 ## Quick start
 
