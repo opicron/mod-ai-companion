@@ -18,13 +18,19 @@ struct GroupMember
     std::string Name;
     std::string Class;
     std::string Spec;   // talent tree with most points; empty when offline or no talents spent
-    std::string Role;   // "tank", "healer", "melee damage", "ranged damage", "tank or melee damage"; empty if unknown
+    std::string Role;   // what they do in a group: "tank", "healer", "melee damage", "ranged damage",
+                        // "tank or melee damage"; empty if unknown. For a bot this is its mode.
+    std::string TalentRole;      // the same, judged from talents alone
+    std::string BotRole;         // a playerbot's mode: tank, healer or damage; empty for players
+    std::string CombatModes;     // a playerbot's active combat strategies, comma separated
+    std::string NonCombatModes;  // and its out-of-combat ones
     std::string Zone;   // only when in another zone than the player
     uint8_t     Level = 0;
     float       ItemLevel = 0.0f;
     bool        Online = false;
     bool        IsSelf = false;
     bool        Dead = false;
+    bool        Bot = false;
 };
 
 // Everyone in the player's group; empty when the player is alone. World thread only.

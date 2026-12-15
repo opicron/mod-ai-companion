@@ -10,7 +10,7 @@
 // A message is at most 255 bytes including the envelope.
 //
 //   client -> server                      server -> client
-//   HELLO~<protocol>                      READY~<protocol>[~travel] | OFF~<reason>
+//   HELLO~<protocol>                      READY~<protocol>[~travel][~history] | OFF~<reason>
 //   REQ~<id>~<i>/<n>~<text chunk>         D~<id>~<escaped text>
 //   CANCEL~<id>                           END~<id>
 //   RESET                                 ERR~<id>~<reason>
@@ -22,7 +22,8 @@
 // a point on a zone map (zone = area id or English name, x and y = map
 // percentages); the
 // answer is a NOTE, which the addon prints as a line of its own. READY carries
-// "travel" when the player may use GO.
+// "travel" when the player may use GO, and "history" when the server still remembers this
+// login's conversation.
 //
 // One T per lookup the model makes, escaped like D text and cut short if long;
 // the addon shows it as progress.

@@ -4,6 +4,7 @@
 
 #include "AICompanionSnapshot.h"
 #include "Bag.h"
+#include "Config.h"
 #include "CreatureData.h"
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
@@ -1458,21 +1459,34 @@ std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
     std::string maybeTanks;
     std::string healers;
     std::vector<std::string> problems;
+    std::vector<std::string> notes; // worth saying, but not a reason to call the group unready
     uint32 offline = 0;
     for (GroupMember const& member : members)
     {
-        std::string role = member.Spec.empty() ? member.Role : member.Spec + ", " + member.Role;
+        // Talents and, for a bot, the mode it is in: the mode is what it does, the talents how well.
+        std::string role = member.Spec.empty() ? std::string("no talents spent")
+            : "talents: " + member.Spec + ", " + member.TalentRole;
+        if (member.Bot)
+            role += "; bot mode: " + member.BotRole;
+
+        bool const tankTalents = member.TalentRole == "tank" || member.TalentRole == "tank or melee damage";
         if (!member.Online)
         {
             ++offline;
             role = "offline, role unknown";
         }
-        else if (role.empty())
+        else if (member.Role.empty())
             role = member.IsSelf && members.size() == 1 ? "see the character state"
                                                         : "no talents spent, role unknown";
-        else if (member.Role != "tank" && (member.Class == "Warrior" || member.Class == "Paladin"
-                                           || member.Class == "Druid" || member.Class == "Death Knight"))
-            role += "; not a tank spec";
+        else if (member.Bot && member.BotRole == "tank" && !tankTalents)
+            notes.push_back(member.Name + " is in tank mode with " + member.Spec + " talents: it will tank, but a "
+                "tank spec holds up better");
+        else if (member.Bot && member.BotRole != "tank" && member.TalentRole == "tank")
+            notes.push_back(member.Name + " has tank talents but is not in tank mode");
+        else if (member.Bot && member.BotRole == "healer" && member.TalentRole != "healer")
+            notes.push_back(member.Name + " is in healer mode with " + member.Spec + " talents");
+        else if (member.Bot && member.BotRole != "healer" && member.TalentRole == "healer")
+            notes.push_back(member.Name + " has healer talents but is not in healer mode");
 
         std::string level = "level is fine";
         if (member.Level + 2 < bossLevel)
@@ -1509,6 +1523,9 @@ std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
 
     out += Acore::StringFormat("    tank: {}; healer: {}\n", tanks.empty() ? "none confirmed" : tanks,
         healers.empty() ? "none" : healers);
+    for (std::string const& note : notes)
+        out += "    note: " + note + "\n";
+
     if (problems.empty())
         return out + "    verdict: READY - full group, tank and healer present, levels fine\n";
 
@@ -3157,6 +3174,33 @@ std::string PartyStatus(Player* player, nlohmann::json const& arguments)
             IsBot(member) ? "bot" : "player", member->GetLevel(), member->IsAlive() ? "" : ", dead",
             member->GetFreeInventorySpace(), wear, Money(member->GetMoney()));
 
+        GroupMember described;
+        if (DescribeCharacter(member->GetName(), described) && described.Bot)
+            out += Acore::StringFormat("  talents: {} ({}); bot mode: {}\n  combat strategies: {}\n  out-of-combat "
+                                       "strategies: {}\n", described.Spec.empty() ? "none spent" : described.Spec,
+                described.TalentRole.empty() ? "role unknown" : described.TalentRole, described.BotRole,
+                described.CombatModes, described.NonCombatModes);
+
+        // mod-playerbots names its ready-made talent builds in its config; the bot only accepts the
+        // exact name, so list them rather than let the model guess "protection".
+        if (described.Bot)
+        {
+            std::string specs;
+            for (uint32 number = 0; number < 20; ++number)
+            {
+                std::string const name = sConfigMgr->GetOption<std::string>(Acore::StringFormat(
+                    "Playerbots.PremadeSpecName.{}.{}", member->getClass(), number), "", false);
+                if (name.empty())
+                    break;
+
+                specs += (specs.empty() ? "" : ", ") + name;
+            }
+
+            if (!specs.empty())
+                out += "  to change its talents the player whispers it: talents spec <name>, with <name> exactly one "
+                       "of: " + specs + " (there is no reset command; the new build replaces the old)\n";
+        }
+
         std::vector<uint32> missing;
         std::vector<uint32> done;
         std::vector<uint32> extra;
@@ -3209,7 +3253,7 @@ std::string const& ToolDefinitionsJson()
 {"type":"function","function":{"name":"compare_item","description":"Is this item an upgrade? Scores one item for this character's class and spec with the server's stat weights and compares it with what is worn in the same slot. Use it instead of judging stats yourself.","parameters":{"type":"object","properties":{"item":{"type":"string","description":"Item id, as in item:123."}},"required":["item"]}}},
 {"type":"function","function":{"name":"npc_offers","description":"What a specific vendor sells, with prices, and what a specific trainer can teach this character now and later, with costs. Find the NPC first with find_nearby or lookup_npc.","parameters":{"type":"object","properties":{"npc":{"type":"string","description":"NPC id (as in npc:123) or name."},"from_level":{"type":"integer","description":"Trainers only: list what is taught from this character level on, instead of what this character can learn now. Use it when the player asks about a level or a level range."},"to_level":{"type":"integer","description":"Trainers only: upper end of that level range."}},"required":["npc"]}}},
 {"type":"function","function":{"name":"profession_info","description":"The character's professions. With a profession name: every known recipe with its skill-up colour, its reagents, how many can be made from what is in the bags, and recipes not yet learned that are within reach. Without a name: the list of professions and skill levels.","parameters":{"type":"object","properties":{"profession":{"type":"string","description":"Profession name, for example Tailoring or First Aid."},"show":{"type":"string","enum":["all","craftable","skillups"],"description":"craftable: only what can be made now. skillups: only recipes that can still give skill points."}},"required":[]}}},
-{"type":"function","function":{"name":"party_status","description":"Read-only status of the other group members, bots included: free bag slots, gear durability, money, and how each one's quest log differs from the player's (quests they lack, already finished, or have extra). Changes nothing.","parameters":{"type":"object","properties":{"member":{"type":"string","description":"Only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"gear: also list what each member wears. bags: also list what each member carries."}},"required":[]}}},
+{"type":"function","function":{"name":"party_status","description":"Read-only status of the other group members, bots included: free bag slots, gear durability, money, how each one's quest log differs from the player's, and for a bot its talents, the mode it is in (tank, healer or damage) and its active strategies. Changes nothing.","parameters":{"type":"object","properties":{"member":{"type":"string","description":"Only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"gear: also list what each member wears. bags: also list what each member carries."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_dungeon","description":"Dungeons and raids from this server's live data: group size, Dungeon Finder level range, the levels of the enemies actually spawned inside, and the zone of the entrance. When four or fewer match it also lists the bosses with their levels and the entry requirements (level, keys, quests, item level). Use it for any question about whether the player or their group can do an instance, or which instances fit a level. Give a name, a level, or both; with neither it lists every dungeon and raid.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Dungeon or raid name, or part of it."},"level":{"type":"integer","description":"Only instances the Dungeon Finder allows at this character level."}},"required":[]}}},
 {"type":"function","function":{"name":"read_guide","description":"Open one of the server's guides (listed in the system prompt) and return its full text. Read the matching guide before answering any question on its subject.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Guide name exactly as listed, for example playerbots."}},"required":["name"]}}},
 {"type":"function","function":{"name":"lookup_quest","description":"Look up a quest by title (or part of it) or by quest id. Returns level, objectives, who gives it and takes it, rewards, and the player's progress on it.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Quest title, part of a title, or numeric quest id."}},"required":["query"]}}},
@@ -3442,7 +3486,9 @@ std::string ResolveLink(std::string_view marker)
 
         return Acore::StringFormat("\\Lm{}^{}^{}^{}^{}^{}\\E", CleanName(member.Name, 20), member.Level,
             CleanName(member.Class, 20),
-            CleanName(member.Spec.empty() ? std::string() : member.Spec + ", " + member.Role, 50),
+            CleanName((member.Spec.empty() ? std::string() : member.Spec + " talents")
+                + (member.Bot ? std::string(member.Spec.empty() ? "" : ", ") + "bot in " + member.BotRole + " mode"
+                              : member.Role.empty() ? std::string() : ", " + member.Role), 60),
             member.Online ? Acore::StringFormat("{:.0f}", member.ItemLevel) : std::string(),
             CleanName(!member.Online ? std::string("offline") : member.Dead ? "dead" : member.Zone, 50));
     }

@@ -784,8 +784,18 @@ void HandleMessage(Player* player, std::string_view payload)
 
     if (verb == "HELLO")
     {
+        // "history" tells the addon that this login's conversation is still remembered, as after
+        // a /reload; without it the addon marks its saved transcript as an earlier session.
+        bool remembers = false;
+        {
+            std::lock_guard<std::mutex> guard(SessionMutex);
+            auto const found = Sessions.find(player->GetGUID());
+            remembers = found != Sessions.end() && !found->second.History.empty();
+        }
+
         Send(player, !config.enabled ? std::string("OFF~disabled")
-            : "READY~" + std::to_string(ProtocolVersion) + (MayTravel(player, config) ? "~travel" : ""));
+            : "READY~" + std::to_string(ProtocolVersion) + (MayTravel(player, config) ? "~travel" : "")
+                  + (remembers ? "~history" : ""));
         return;
     }
 

@@ -63,6 +63,9 @@ local COLOR_DUNGEON = "|cffff9933"
 local COLOR_PLACE = "|cff66ff99"
 local COLOR_MEMBER = "|cffffe566"
 
+-- Shown between a transcript kept from an earlier session and what follows.
+local SESSION_DIVIDER = "--- earlier session above: not remembered by the AI ---"
+
 local QUALITY_COLORS = {
     [0] = "|cff9d9d9d", [1] = "|cffffffff", [2] = "|cff1eff00", [3] = "|cff0070dd",
     [4] = "|cffa335ee", [5] = "|cffff8000", [6] = "|cffe6cc80", [7] = "|cffe6cc80",
@@ -805,6 +808,18 @@ local function OnServerMessage(message)
         state.ready = true
         state.off = nil
         state.travel = rest:find("~travel", 1, true) ~= nil
+        -- The panel shows a saved transcript, but the server only remembers a
+        -- conversation for as long as the character stays logged in. Mark where
+        -- its memory starts, unless it says it still has the conversation (a
+        -- /reload) or the mark is already the last line.
+        if state.restoredEntries and not state.dividerChecked then
+            state.dividerChecked = true
+            local last = state.entries[#state.entries]
+            local alreadyMarked = last and last.prefix and last.prefix:find(SESSION_DIVIDER, 1, true)
+            if not rest:find("~history", 1, true) and not alreadyMarked then
+                Note(SESSION_DIVIDER)
+            end
+        end
         return
     elseif verb == "OFF" then
         state.ready = false
@@ -1245,6 +1260,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             dungeonInfo = db.dungeonInfo or dungeonInfo
             memberInfo = db.memberInfo or memberInfo
             placeNames = db.placeNames or placeNames
+            state.restoredEntries = #db.transcript > 0
             for _, saved in ipairs(db.transcript) do
                 local entry = { prefix = saved.prefix, text = saved.text, continued = saved.continued,
                     answer = saved.answer }

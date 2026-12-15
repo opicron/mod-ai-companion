@@ -15,6 +15,16 @@
 #include "StringFormat.h"
 #include "WorldSession.h"
 
+// mod-playerbots is optional. A bot's role is what it has been set to do (its strategies), which
+// can differ from its talents: an Arms warrior told to tank is the group's tank.
+#if defined(__has_include)
+#  if __has_include("PlayerbotAI.h") && __has_include("PlayerbotMgr.h")
+#    include "PlayerbotAI.h"
+#    include "PlayerbotMgr.h"
+#    define AICOMPANION_HAVE_PLAYERBOTS 1
+#  endif
+#endif
+
 namespace AICompanion
 {
 namespace
@@ -157,12 +167,14 @@ std::string DescribeGroup(Player* player)
             continue;
         }
 
+        std::string role = member.Spec.empty() ? std::string("no talents spent")
+            : Acore::StringFormat("talents {} ({})", member.Spec, member.TalentRole);
+        if (member.Bot)
+            role += ", bot in " + member.BotRole + " mode";
+
         out += Acore::StringFormat("- {}{}: level {} {}, {}, average item level {:.0f}{}{}\n", member.Name,
-            member.IsSelf ? " (the player)" : "", member.Level, member.Class,
-            member.Spec.empty() ? std::string("no talents spent")
-                                : Acore::StringFormat("{} ({})", member.Spec, member.Role),
-            member.ItemLevel, member.Dead ? ", dead" : "",
-            member.Zone.empty() ? std::string() : ", currently in " + member.Zone);
+            member.IsSelf ? " (the player)" : "", member.Level, member.Class, role, member.ItemLevel,
+            member.Dead ? ", dead" : "", member.Zone.empty() ? std::string() : ", currently in " + member.Zone);
     }
 
     return out;
@@ -181,7 +193,8 @@ void DescribeOnline(Player* member, GroupMember& info)
     {
         uint8 const tree = member->GetMostPointsTalentTree();
         info.Spec = TalentTreeName(cls, tree);
-        info.Role = RoleName(cls, tree);
+        info.TalentRole = RoleName(cls, tree);
+        info.Role = info.TalentRole;
     }
 
     info.Class = ClassName(cls);
@@ -189,6 +202,28 @@ void DescribeOnline(Player* member, GroupMember& info)
     info.ItemLevel = member->GetAverageItemLevel();
     info.Online = true;
     info.Dead = !member->IsAlive();
+
+#ifdef AICOMPANION_HAVE_PLAYERBOTS
+    // A bot does what its mode says, whatever its talents: both are reported, and the mode decides.
+    if (PlayerbotAI* botAI = sPlayerbotsMgr.GetPlayerbotAI(member))
+    {
+        info.Bot = true;
+        info.BotRole = PlayerbotAI::IsTank(member) ? "tank" : PlayerbotAI::IsHeal(member) ? "healer"
+            : PlayerbotAI::IsRanged(member) ? "ranged damage" : "melee damage";
+        info.Role = info.BotRole;
+        auto const join = [](std::vector<std::string> const& names)
+        {
+            std::string out;
+            for (std::string const& name : names)
+                out += (out.empty() ? "" : ", ") + name;
+
+            return out;
+        };
+
+        info.CombatModes = join(botAI->GetStrategies(BOT_STATE_COMBAT));
+        info.NonCombatModes = join(botAI->GetStrategies(BOT_STATE_NON_COMBAT));
+    }
+#endif
 }
 
 // Offline: the character cache still knows class and level.
