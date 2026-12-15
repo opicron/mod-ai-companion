@@ -24,6 +24,22 @@ char const* const DefaultSystemPrompt =
     "without markdown. Be concise.";
 }
 
+std::string UrlOrigin(std::string const& url)
+{
+    std::size_t const scheme = url.find("://");
+    if (scheme == std::string::npos)
+        return "(not a URL)";
+
+    std::size_t const hostStart = scheme + 3;
+    std::size_t const pathStart = url.find('/', hostStart);
+    std::string host = url.substr(hostStart, pathStart == std::string::npos ? std::string::npos
+                                                                            : pathStart - hostStart);
+    if (std::size_t const at = host.rfind('@'); at != std::string::npos)
+        host.erase(0, at + 1);
+
+    return url.substr(0, hostStart) + host;
+}
+
 void LoadConfig()
 {
     Config c;
@@ -35,6 +51,8 @@ void LoadConfig()
     c.maxTokens       = sConfigMgr->GetOption<uint32>("AICompanion.MaxTokens", 700);
     c.temperature     = sConfigMgr->GetOption<float>("AICompanion.Temperature", 0.5f);
     c.timeoutSeconds  = sConfigMgr->GetOption<uint32>("AICompanion.TimeoutSeconds", 30);
+    c.deadlineSeconds = sConfigMgr->GetOption<uint32>("AICompanion.RequestDeadlineSeconds", 120);
+    c.retries         = sConfigMgr->GetOption<uint32>("AICompanion.Retries", 2);
     c.workers         = sConfigMgr->GetOption<uint32>("AICompanion.Workers", 2);
     c.maxQueue        = sConfigMgr->GetOption<uint32>("AICompanion.MaxQueue", 8);
     c.flushIntervalMs = sConfigMgr->GetOption<uint32>("AICompanion.FlushIntervalMs", 200);
@@ -52,6 +70,8 @@ void LoadConfig()
 
     c.maxTokens       = std::clamp<uint32_t>(c.maxTokens, 16, 8192);
     c.timeoutSeconds  = std::clamp<uint32_t>(c.timeoutSeconds, 3, 600);
+    c.deadlineSeconds = std::clamp<uint32_t>(c.deadlineSeconds, 10, 3600);
+    c.retries         = std::min<uint32_t>(c.retries, 5);
     c.workers         = std::clamp<uint32_t>(c.workers, 1, 16);
     c.flushIntervalMs = std::clamp<uint32_t>(c.flushIntervalMs, 50, 2000);
     c.historyTurns    = std::min<uint32_t>(c.historyTurns, 50);
@@ -59,8 +79,9 @@ void LoadConfig()
     if (c.systemPrompt.empty())
         c.systemPrompt = DefaultSystemPrompt;
 
-    LOG_INFO("server.loading", "mod-ai-companion: {} (url {}, model {})",
-        c.enabled ? "enabled" : "disabled", c.url, c.model);
+    // Only where the endpoint is: a gateway URL can carry a key in its path or before an "@".
+    LOG_INFO("server.loading", "mod-ai-companion: {} (endpoint {}, model {})",
+        c.enabled ? "enabled" : "disabled", UrlOrigin(c.url), c.model);
     LoadGuides(c.guidesDir);
 
     std::lock_guard<std::mutex> guard(g_configMutex);

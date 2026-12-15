@@ -33,6 +33,10 @@ void OnLogout(Player* player);
 // Returns a line for the caller; the answer itself arrives later. World thread only.
 std::string AskFromConsole(Player* player, std::string const& style, std::string const& question);
 
+// Runs one lookup tool for an online character and returns its raw result, without the model.
+// For testing the tools. World thread only.
+std::string ToolFromConsole(Player* player, std::string const& name, std::string const& argumentsJson);
+
 // Forgets the character's conversation, as "/ai reset" does. World thread only.
 void ResetFromConsole(Player* player);
 

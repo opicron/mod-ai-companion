@@ -62,6 +62,8 @@ local COLOR_QUEST = "|cffffff00"
 local COLOR_DUNGEON = "|cffff9933"
 local COLOR_PLACE = "|cff66ff99"
 local COLOR_MEMBER = "|cffffe566"
+local COLOR_OBJECT = "|cffd9b3ff"
+local COLOR_SPELL = "|cff71d5ff"
 
 -- Shown between a transcript kept from an earlier session and what follows.
 local SESSION_DIVIDER = "--- earlier session above: not remembered by the AI ---"
@@ -88,6 +90,8 @@ local dungeonInfo = {}
 -- Group member links, by character name, and zone names of location links, by zone id.
 local memberInfo = {}
 local placeNames = {}
+-- Game object links, by object id.
+local objectInfo = {}
 
 local frame, scroll, child, input, button, measure
 local blocks = {}
@@ -173,6 +177,19 @@ local function BuildLink(token)
         if name and name ~= "" then
             memberInfo[name] = { level = level, class = class, spec = spec, itemLevel = itemLevel, status = status }
             return COLOR_MEMBER .. "|Haicmem:" .. name .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    elseif kind == "s" then
+        -- A spell: the client knows it, so its own link and tooltip are used.
+        local id, name = body:match("^(%d+)%^(.*)$")
+        if id then
+            return COLOR_SPELL .. "|Hspell:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    elseif kind == "o" then
+        -- A game object: an altar, a chest, a spot to use an item at.
+        local id, name, location = body:match("^(%d+)%^([^%^]*)%^(.*)$")
+        if id then
+            objectInfo[id] = { name = name, location = location }
+            return COLOR_OBJECT .. "|Haicobj:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "p" then
         -- A place on a zone map. Everything the click needs is in the link itself.
@@ -326,7 +343,18 @@ local function OnLinkEnter(self, link)
     local dungeonId = link:match("^aicdgn:(%d+)")
     local placeZoneId, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
     local memberName = link:match("^aicmem:(.+)$")
-    if memberName then
+    local objectId = link:match("^aicobj:(%d+)")
+    if objectId then
+        local info = objectInfo[objectId]
+        if not info then
+            return
+        end
+        GameTooltip:AddLine(info.name, 1, 1, 1)
+        GameTooltip:AddLine("Object", 1, 0.82, 0)
+        if info.location ~= "" then
+            GameTooltip:AddLine(info.location, 0.4, 0.8, 1, true)
+        end
+    elseif memberName then
         local info = memberInfo[memberName]
         if not info then
             return
@@ -380,7 +408,7 @@ local function OnLinkEnter(self, link)
     else
         GameTooltip:SetHyperlink(link)
     end
-    if state.travel and (npcId or dungeonId or placeX or link:match("^quest:")) then
+    if state.travel and (npcId or dungeonId or placeX or objectId or link:match("^quest:")) then
         GameTooltip:AddLine("Alt-click to travel there", 0.5, 1, 0.5)
     end
     GameTooltip:Show()
@@ -431,6 +459,14 @@ local function OnLinkClick(self, link, text, mouseButton)
     local npcId = link:match("^aicnpc:(%d+)")
     local dungeonId = link:match("^aicdgn:(%d+)")
     if link:match("^aicmem:") then
+        return
+    end
+    local objectId = link:match("^aicobj:(%d+)")
+    if objectId then
+        -- Objects are stored with their exact position, so this lands on the right level.
+        if IsAltKeyDown() and state.travel then
+            SendAddonMessage(PREFIX, "GO~object~" .. objectId, "WHISPER", UnitName("player"))
+        end
         return
     end
     local placeZone, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
@@ -1281,6 +1317,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             dungeonInfo = db.dungeonInfo or dungeonInfo
             memberInfo = db.memberInfo or memberInfo
             placeNames = db.placeNames or placeNames
+            objectInfo = db.objectInfo or objectInfo
             state.restoredEntries = #db.transcript > 0
             for _, saved in ipairs(db.transcript) do
                 local entry = { prefix = saved.prefix, text = saved.text, continued = saved.continued,
@@ -1304,6 +1341,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         SendRaw("HELLO~" .. PROTOCOL)
     elseif event == "PLAYER_LOGOUT" then
         db.transcript, db.npcInfo, db.dungeonInfo, db.memberInfo, db.placeNames = nil, nil, nil, nil, nil
+        db.objectInfo = nil
         if db.keepTranscript then
             db.transcript = {}
             for _, entry in ipairs(state.entries) do
@@ -1314,7 +1352,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
                 end
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
-            db.memberInfo, db.placeNames = memberInfo, placeNames
+            db.memberInfo, db.placeNames, db.objectInfo = memberInfo, placeNames, objectInfo
             -- And the place in it.
             db.atEnd = stickToEnd
             db.scrollOffset = (frame and frame:IsShown()) and scroll:GetVerticalScroll() or restoreOffset

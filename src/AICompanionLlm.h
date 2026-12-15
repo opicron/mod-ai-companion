@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,11 @@ struct StreamSink
     std::string       Pending;      // generated text not yet picked up
     std::string       Error;        // non-empty when the request failed
     bool              Done = false; // no more text will arrive
+
+    // While Hold is set, new text goes to Held instead of Pending: the worker wants to check it
+    // before the player sees any of it.
+    bool        Hold = false;
+    std::string Held;
     std::atomic<bool> Cancel{ false };
 };
 
@@ -29,6 +35,7 @@ struct ToolCall
     std::string Name;
     std::string Arguments; // JSON text as the model produced it
     std::string Result;    // filled in by the world thread
+    bool        Usable = true; // false when the lookup could not be carried out (unknown name, bad arguments)
 };
 
 struct StreamResult
@@ -36,13 +43,30 @@ struct StreamResult
     std::string           Error;     // non-empty when the request failed
     std::string           Content;   // all text generated in this round
     std::vector<ToolCall> ToolCalls; // calls the model wants answered before it continues
+    bool                  Truncated = false; // the model stopped because it ran out of tokens
+
+    // For a failed request: the HTTP status (0 when there was no response), whether trying again
+    // can help, and how long the server asked to wait, in seconds.
+    int    Status = 0;
+    bool   Transient = false;
+    uint32_t RetryAfter = 0;
+
+    // Token counts as the server reported them; zero when it reports none.
+    uint32_t PromptTokens = 0;
+    uint32_t CachedTokens = 0;
+    uint32_t CompletionTokens = 0;
 };
 
 // Sends `body` (an OpenAI chat-completions request with "stream": true) and
-// feeds content deltas into `sink` as they arrive. Blocks until the stream
-// ends, fails or sink.Cancel is set. Does not set sink.Done: a round that ends
-// in tool calls is not the end of the reply. Worker threads only.
-StreamResult StreamChat(Config const& config, std::string const& body, StreamSink& sink);
+// feeds content deltas into `sink` as they arrive, with a model's reasoning
+// removed. Blocks until the stream ends, fails, sink.Cancel is set or
+// `timeoutSeconds` pass without data. Does not set sink.Done: a round that ends
+// in tool calls is not the end of the reply.
+//
+// A request field the server rejects as unsupported (temperature, max_tokens,
+// stream_options) is dropped or renamed and the request sent again; the
+// correction is remembered for that endpoint and model. Worker threads only.
+StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds);
 }
 
 #endif

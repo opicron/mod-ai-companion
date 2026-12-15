@@ -54,7 +54,8 @@ void SetDisplayRows(bool enabled);
 
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
-std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson);
+std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
+    bool* usable = nullptr);
 
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;

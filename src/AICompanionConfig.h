@@ -17,6 +17,8 @@ struct Config
     uint32_t    maxTokens = 700;
     float       temperature = 0.5f;
     uint32_t    timeoutSeconds = 30;
+    uint32_t    deadlineSeconds = 120;
+    uint32_t    retries = 2;
     uint32_t    workers = 2;
     uint32_t    maxQueue = 8;
     uint32_t    flushIntervalMs = 200;
@@ -32,6 +34,9 @@ struct Config
     uint32_t    travelMinSecurity = 2;
     bool        debug = false;
 };
+
+// "https://host:port" of a URL: what may be written to a log.
+std::string UrlOrigin(std::string const& url);
 
 // Reads worldserver config. World thread only.
 void LoadConfig();

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Tests for mod-ai-companion's lookup tools, run against a live worldserver.
+
+Each case calls one tool through the console command `.aicompanion tool` (no language model is
+involved) and checks the raw result. The checks only rely on data every 3.3.5a world database has.
+
+    SOAP_AUTH=<admin account>:<password> python3 tools_test.py <online character> [soap url]
+
+The character must be online and in the open world. Exit status is the number of failures.
+"""
+import base64, html, json, os, re, sys, urllib.error, urllib.request
+
+if len(sys.argv) < 2 or "SOAP_AUTH" not in os.environ:
+    sys.exit(__doc__)
+
+CHARACTER = sys.argv[1]
+SOAP_URL = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:7878/"
+AUTH = base64.b64encode(os.environ["SOAP_AUTH"].encode()).decode()
+
+
+def console(command):
+    body = ('<?xml version="1.0" encoding="utf-8"?><SOAP-ENV:Envelope '
+            'xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="urn:AC"><SOAP-ENV:Body>'
+            '<ns1:executeCommand><command>%s</command></ns1:executeCommand></SOAP-ENV:Body></SOAP-ENV:Envelope>'
+            % html.escape(command))
+    request = urllib.request.Request(SOAP_URL, data=body.encode(), headers={
+        "Content-Type": "text/xml", "Authorization": "Basic " + AUTH})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            text = response.read().decode(errors="replace")
+    except urllib.error.HTTPError as error:
+        text = error.read().decode(errors="replace")
+    return html.unescape(re.sub(r"<[^>]*>", " ", text)).strip()
+
+
+def tool(name, **arguments):
+    return console(".aicompanion tool %s %s %s" % (CHARACTER, name, json.dumps(arguments)))
+
+
+# (what is tested, tool, arguments, patterns that must all be found, patterns that must not be)
+CASES = [
+    ("item by name", "lookup_item", {"query": "Hearthstone"}, [r"item:6948\b"], []),
+    ("item by id", "lookup_item", {"query": "6948"}, [r"Hearthstone"], []),
+    ("unknown item says so", "lookup_item", {"query": "zzqqxx"}, [r"(?i)\bno\b"], [r"item:\d"]),
+    ("items by slot", "find_items", {"slot": "head", "usable_by_player": True}, [r"item:\d+"], []),
+    ("item source: vendor", "item_sources", {"query": "159"}, [r"(?i)vendor|sold"], []),
+    ("item source: drop", "item_sources", {"query": "Shadowfang"}, [r"(?i)drop"], []),
+    ("compare needs an item", "compare_item", {"item": "6948"}, [r"\S"], []),
+    ("inventory lists bags", "list_inventory", {"location": "bags"}, [r"\S"], [r"not a valid"]),
+    ("quest by name", "lookup_quest", {"query": "In Dreams"}, [r"quest:\d+"], []),
+    ("quests in a zone", "find_quests", {"zone": "Elwynn Forest", "include_low_level": True}, [r"\S"],
+        [r"No zone is called"]),
+    ("unknown zone says so", "find_quests", {"zone": "Nowhereland"}, [r"No zone is called"], []),
+    ("npc by name", "lookup_npc", {"query": "Thrall"}, [r"npc:4949\b"], []),
+    ("npc location has coordinates", "lookup_npc", {"query": "Marshal Dughan"},
+        [r"npc:240\b", r"Elwynn Forest", r"\[\[loc:12:\d+\.\d:\d+\.\d\]\]"], []),
+    ("object by name, odd spelling", "lookup_object", {"query": "Jintha"}, [r"object:142180\b", r"Hinterlands"], []),
+    ("object without a model is flagged", "lookup_object", {"query": "142180"}, [r"no visible model"], []),
+    ("nearby vendors", "find_nearby", {"role": "vendor"}, [r"\S"], [r"not a valid"]),
+    ("vendor stock", "npc_offers", {"npc": "Innkeeper Farley"}, [r"Sells \d+ items", r"item:\d+"], []),
+    ("dungeon by name", "lookup_dungeon", {"name": "Deadmines"}, [r"dungeon:\d+", r"(?i)boss"], []),
+    ("dungeon loot", "loot_table", {"dungeon": "Deadmines"}, [r"item:\d+", r"npc:\d+"], []),
+    ("creature loot", "loot_table", {"npc": "Hogger"}, [r"npc:448\b"], []),
+    ("professions", "profession_info", {}, [r"\S"], [r"not a valid"]),
+    ("party status", "party_status", {}, [r"\S"], [r"not a valid"]),
+    ("class spells now", "class_spells", {}, [r"Class trainers teach"], []),
+    ("class spells at a level", "class_spells", {"from_level": 20}, [r"Taught at level 20 to 20"], []),
+    ("class spells range is ordered", "class_spells", {"from_level": 30, "to_level": 10},
+        [r"Taught at level 10 to 30"], []),
+    ("flight points in a neutral town", "flight_paths", {"zone": "Stranglethorn Vale"},
+        [r"Booty Bay", r"known|NOT discovered"], []),
+    ("flight points near the player", "flight_paths", {}, [r"\S"], [r"not a valid"]),
+    ("reputation list", "reputation", {}, [r"reputations \(\d+ factions"], []),
+    ("reputation with a faction", "reputation", {"faction": "Argent Dawn"},
+        [r"Argent Dawn: the character is \w+ -?\d+/\d+", r"quests reward standing"], []),
+    ("unknown faction says so", "reputation", {"faction": "zzqqxx"}, [r"No faction"], []),
+    ("herbs in a zone", "gathering_spots", {"zone": "Elwynn Forest", "kind": "herbs"},
+        [r"Peacebloom", r"needs skill \d+", r"\d+ spawn points"], [r"Mining \("]),
+    ("ore in a zone", "gathering_spots", {"zone": "Elwynn Forest", "kind": "ore"}, [r"Copper Vein"],
+        [r"Herbalism \("]),
+    ("fishing level", "gathering_spots", {"zone": "Stranglethorn Vale", "kind": "fishing"}, [r"Fishing \("], []),
+    ("bad gathering kind says so", "gathering_spots", {"zone": "Elwynn Forest", "kind": "gems"},
+        [r"kind must be"], []),
+    ("rares in a zone", "rare_spawns", {"zone": "Elwynn Forest"}, [r"npc:\d+", r"(?i)rare"], []),
+    ("unknown tool says so", "no_such_tool", {}, [r"There is no tool named"], []),
+]
+
+
+def main():
+    probe = console(".aicompanion selftest")
+    print("self-test:", probe.splitlines()[-1] if probe else "(no reply)")
+    failures = 0 if "checks passed" in probe and "FAILED" not in probe else 1
+    for what, name, arguments, wanted, unwanted in CASES:
+        result = tool(name, **arguments)
+        problems = [p for p in wanted if not re.search(p, result)]
+        problems += ["unexpected " + p for p in unwanted if re.search(p, result)]
+        if "is not online" in result:
+            sys.exit("%s is not online; log the character in first." % CHARACTER)
+        print("%-4s %s" % ("ok" if not problems else "FAIL", what))
+        if problems:
+            failures += 1
+            print("       missing:", "; ".join(problems))
+            print("       result :", result[:300].replace("\n", " | "))
+    print("%d of %d cases passed" % (len(CASES) - failures, len(CASES)))
+    return failures
+
+
+if __name__ == "__main__":
+    sys.exit(main())

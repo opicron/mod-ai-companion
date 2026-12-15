@@ -5,6 +5,7 @@
 //   .aicompanion reset <character>
 // Usable from the worldserver console and over SOAP.
 
+#include "AICompanionChecks.h"
 #include "AICompanionSession.h"
 #include "Chat.h"
 #include "ChatCommand.h"
@@ -27,8 +28,10 @@ public:
     {
         static ChatCommandTable companionTable =
         {
-            { "ask",   HandleAsk,   SEC_ADMINISTRATOR, Console::Yes },
-            { "reset", HandleReset, SEC_ADMINISTRATOR, Console::Yes }
+            { "ask",      HandleAsk,      SEC_ADMINISTRATOR, Console::Yes },
+            { "reset",    HandleReset,    SEC_ADMINISTRATOR, Console::Yes },
+            { "tool",     HandleTool,     SEC_ADMINISTRATOR, Console::Yes },
+            { "selftest", HandleSelfTest, SEC_ADMINISTRATOR, Console::Yes }
         };
 
         static ChatCommandTable commandTable =
@@ -55,6 +58,30 @@ public:
         }
 
         handler->SendSysMessage(AICompanion::AskFromConsole(player, style, std::string(question)));
+        return true;
+    }
+
+    // .aicompanion tool <character> <tool> [arguments as JSON]: the raw result of one lookup.
+    static bool HandleTool(ChatHandler* handler, std::string character, std::string tool, Tail arguments)
+    {
+        Player* player = ObjectAccessor::FindPlayerByName(character);
+        if (!player)
+        {
+            handler->SendErrorMessage("{} is not online.", character);
+            return false;
+        }
+
+        handler->SendSysMessage(AICompanion::ToolFromConsole(player, tool, std::string(arguments)));
+        return true;
+    }
+
+    static bool HandleSelfTest(ChatHandler* handler)
+    {
+        std::size_t passed = 0;
+        for (std::string const& failure : AICompanion::RunSelfTests(passed))
+            handler->PSendSysMessage("FAILED: {}", failure);
+
+        handler->PSendSysMessage("{} checks passed.", passed);
         return true;
     }
 

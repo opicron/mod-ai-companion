@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "AICompanionSession.h"
+#include "AICompanionChecks.h"
 
 #include "AICompanionConfig.h"
 #include "AICompanionLlm.h"
@@ -18,6 +19,7 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -31,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -64,6 +67,8 @@ constexpr uint32 MaxPiecesPerFlush = 4;
 constexpr std::size_t MaxReasonBytes = 150;
 // Model turns per request: each round of tool calls costs one, the answer costs the last.
 constexpr uint32 MaxRounds = 6;
+constexpr uint32 MinRoundSeconds = 3; // with less time left than this a model call is not started
+constexpr uint32 MaxRetryPause = 10;  // seconds
 constexpr std::size_t MaxToolResultBytes = 64000;
 
 struct Job
@@ -88,6 +93,21 @@ struct Job
     Clock::time_point Started{};
     nlohmann::json    Lookups = nlohmann::json::array();
     uint32            Rounds = 0;
+
+    // Lookups of this request that could not be carried out, as name + arguments. World thread only.
+    std::unordered_set<std::string> FailedLookups;
+
+    // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
+    // world thread only after the job is done.
+    std::vector<std::string> Checks;
+
+    // Also the worker's: what the player is told instead of a backend error, and what the model
+    // calls of this request used.
+    std::string PublicError;
+    uint32      ModelCalls = 0;
+    uint32      PromptTokens = 0;
+    uint32      CachedTokens = 0;
+    uint32      CompletionTokens = 0;
 };
 
 struct ChatTurn
@@ -337,26 +357,97 @@ bool RunTools(Job& job, std::vector<ToolCall>& calls)
     return true;
 }
 
+// Everything the model has been shown for this request: the character state, the lookup results
+// and the earlier conversation. An id in the answer has to come from here.
+std::string ShownText(nlohmann::json const& messages)
+{
+    std::string out;
+    for (auto const& message : messages)
+        if (auto const content = message.find("content"); content != message.end() && content->is_string())
+            out += content->get_ref<std::string const&>() + "\n";
+
+    return out;
+}
+
+// Moves text held back for checking to the player, or throws it away.
+void ReleaseHeld(Job& job, bool show)
+{
+    std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+    if (show)
+        job.Sink.Pending += job.Sink.Held;
+
+    job.Sink.Held.clear();
+    job.Sink.Hold = false;
+}
+
+// Empties the text held back for checking, and keeps holding.
+void DiscardHeld(Job& job)
+{
+    std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+    job.Sink.Held.clear();
+}
+
+uint32 SecondsLeft(Clock::time_point deadline)
+{
+    auto const left = std::chrono::duration_cast<std::chrono::seconds>(deadline - Clock::now()).count();
+    return left > 0 ? static_cast<uint32>(left) : 0;
+}
+
+// Waits, waking up to notice a cancelled request. Returns false when it was cancelled.
+bool Pause(Job& job, uint32 seconds)
+{
+    Clock::time_point const until = Clock::now() + std::chrono::seconds(seconds);
+    while (Clock::now() < until)
+    {
+        if (job.Sink.Cancel.load())
+            return false;
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    return true;
+}
+
+void Note(Job& job, Config const& config, std::string text)
+{
+    if (config.debug)
+        LOG_INFO("module.aicompanion", "mod-ai-companion: check: {}", text);
+
+    job.Checks.push_back(std::move(text));
+}
+
 // The whole conversation with the model for one request: generate, answer any
 // tool calls, generate again, until the model produces a plain answer.
+//
+// Three things are caught on the way, each retried once: an answer given without any lookup that
+// links ids nobody showed the model or only announces a lookup (held back, so the player never
+// sees it), an empty answer, and an answer cut off by the token limit.
 void RunJob(Job& job)
 {
     Config const config = GetConfig();
     nlohmann::json const tools = nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false);
     bool sawContent = false;
+    bool verified = false;    // at least one lookup returned something usable
+    bool checkedOnce = false; // the unbacked-answer check already ran, so it is not repeated
+    bool retriedEmpty = false;
+    bool continued = false;
+    bool grown = false;
+    uint32 maxTokens = config.maxTokens;
+    Clock::time_point const deadline = Clock::now() + std::chrono::seconds(config.deadlineSeconds);
 
     for (uint32 round = 0; round < MaxRounds; ++round)
     {
+        bool const lastRound = round + 1 == MaxRounds;
         nlohmann::json body = {
             { "model", config.model },
             { "messages", job.Messages },
             { "stream", true },
-            { "max_tokens", config.maxTokens },
+            { "max_tokens", maxTokens },
             { "temperature", config.temperature }
         };
 
         // The last round gets no tools, so the model has to answer with what it has.
-        if (round + 1 < MaxRounds && tools.is_array())
+        if (!lastRound && tools.is_array())
             body["tools"] = tools;
         else if (round)
             // Without this the model announces one more search and the reply ends there.
@@ -364,21 +455,130 @@ void RunJob(Job& job)
                 { "content", "(system note: no more lookups are available for this question. Give your final "
                              "answer now from the results above, and say plainly what you could not find.)" } });
 
-        // Player text is not guaranteed to be valid UTF-8; replace rather than throw.
-        StreamResult result = StreamChat(config,
-            body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), job.Sink);
+        // Until a lookup has been made the text may be an answer from memory: keep it back and
+        // check it first. Later rounds stream straight to the player.
+        bool const held = !verified && !checkedOnce && !lastRound;
+        {
+            std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+            job.Sink.Hold = held;
+        }
+
+        // One call to the model, repeated after a pause when it fails in a way that can pass (a
+        // timeout, a rate limit, a server-side error) and the player has seen nothing of it yet.
+        StreamResult result;
+        bool outOfTime = false;
+        for (uint32 attempt = 0;; ++attempt)
+        {
+            uint32 const left = SecondsLeft(deadline);
+            if (left < MinRoundSeconds)
+            {
+                outOfTime = true;
+                break;
+            }
+
+            result = StreamChat(config, body, job.Sink, std::min(config.timeoutSeconds, left));
+            ++job.ModelCalls;
+            job.PromptTokens += result.PromptTokens;
+            job.CachedTokens += result.CachedTokens;
+            job.CompletionTokens += result.CompletionTokens;
+            if (job.Sink.Cancel.load() || result.Error.empty() || !result.Transient || attempt >= config.retries
+                || (!held && !result.Content.empty()))
+                break;
+
+            uint32 const pause = std::min<uint32>(std::max<uint32>(result.RetryAfter, 1u << attempt), MaxRetryPause);
+            Note(job, config, Acore::StringFormat("the model request failed ({}); trying again in {} s",
+                result.Error.substr(0, 80), pause));
+            DiscardHeld(job);
+            if (!Pause(job, pause))
+                break;
+        }
+
         if (job.Sink.Cancel.load())
             break;
 
+        if (outOfTime)
+        {
+            Note(job, config, Acore::StringFormat("stopped after {} s (AICompanion.RequestDeadlineSeconds)",
+                config.deadlineSeconds));
+            if (sawContent)
+                break;
+
+            ReleaseHeld(job, false);
+            Finish(job, "The answer took too long and was stopped. Try again, or ask a narrower question.");
+            return;
+        }
+
         if (!result.Error.empty())
         {
+            // The detail is for the log and for staff; it can name hosts, models and keys.
+            job.PublicError = "The AI companion could not answer right now. Try again in a moment.";
+            ReleaseHeld(job, false);
             Finish(job, std::move(result.Error));
             return;
         }
 
-        sawContent = sawContent || !result.Content.empty();
+        // Cut off in the middle of asking for lookups: the arguments may be incomplete. Ask again
+        // with more room.
+        if (result.Truncated && !result.ToolCalls.empty() && !grown && !lastRound)
+        {
+            grown = true;
+            maxTokens *= 2;
+            ReleaseHeld(job, false);
+            Note(job, config, "a lookup request was cut off by the token limit; asked again with twice the room");
+            continue;
+        }
+
         if (result.ToolCalls.empty())
+        {
+            if (result.Content.empty() && !retriedEmpty && !lastRound)
+            {
+                retriedEmpty = true;
+                ReleaseHeld(job, false);
+                Note(job, config, "the model returned an empty answer; asked again");
+                continue;
+            }
+
+            if (held)
+            {
+                checkedOnce = true;
+                std::string const problem = UnbackedAnswerProblem(result.Content, ShownText(job.Messages));
+                if (!problem.empty())
+                {
+                    ReleaseHeld(job, false);
+                    Note(job, config, "an answer without a lookup was withheld: " + problem);
+                    job.Messages.push_back({ { "role", "assistant" }, { "content", result.Content } });
+                    job.Messages.push_back({ { "role", "user" },
+                        { "content", "(system note: that reply was not shown to the player, because " + problem
+                            + ". Call the tools now for everything that is not in the character state, then "
+                              "answer. If no lookup is needed, answer directly without announcing one.)" } });
+                    continue;
+                }
+
+                ReleaseHeld(job, true);
+            }
+
+            sawContent = sawContent || !result.Content.empty();
+
+            // Cut off in the middle of the answer: let the model carry on where it stopped.
+            if (result.Truncated && !continued && !lastRound && !result.Content.empty())
+            {
+                continued = true;
+                Note(job, config, "the answer was cut off by the token limit; asked the model to continue");
+                job.Messages.push_back({ { "role", "assistant" }, { "content", result.Content } });
+                job.Messages.push_back({ { "role", "user" },
+                    { "content", "(system note: your answer was cut off. Continue exactly where it stopped; do not "
+                                 "repeat anything and do not start over.)" } });
+                continue;
+            }
+
             break;
+        }
+
+        // Lookups follow, so whatever was said before them is narration, not an answer.
+        if (held)
+            ReleaseHeld(job, true);
+
+        sawContent = sawContent || !result.Content.empty();
 
         nlohmann::json requested = nlohmann::json::array();
         for (ToolCall const& call : result.ToolCalls)
@@ -398,6 +598,20 @@ void RunJob(Job& job)
         for (ToolCall const& call : result.ToolCalls)
             job.Messages.push_back({ { "role", "tool" }, { "tool_call_id", call.Id }, { "content", call.Result } });
 
+        // A lookup that could not be carried out (unknown name, bad arguments) is no evidence. While
+        // none has worked, the next text stays held back and is checked like an answer from memory.
+        bool const anyUsable = std::any_of(result.ToolCalls.begin(), result.ToolCalls.end(),
+            [](ToolCall const& call) { return call.Usable; });
+        verified = verified || anyUsable;
+        if (!verified)
+        {
+            Note(job, config, "no lookup has returned anything usable yet");
+            job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>()
+                + "\n\n(system note: none of the lookups so far returned anything usable. Do not answer from "
+                  "memory and do not link an id that no lookup returned. Try a different query or tool, or tell "
+                  "the player plainly what could not be found.)";
+        }
+
         // Results are full of stats, and the model copies them into its answer unless told right here.
         if (!job.Style.Reminder.empty())
             job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + "\n\n"
@@ -411,6 +625,7 @@ void RunJob(Job& job)
         }
     }
 
+    ReleaseHeld(job, true);
     Finish(job, sawContent || job.Sink.Cancel.load() ? std::string() : std::string("The model returned no answer."));
 }
 
@@ -463,14 +678,29 @@ void ServeTools(Player* player, Session& session, Job& job)
         std::size_t offset = 0;
         Send(player, "T~" + job.Id + "~"
             + TakeEscapedPiece(call.Name + " " + call.Arguments, offset, MaxReasonBytes, true));
-        call.Result = ExecuteTool(player, call.Name, call.Arguments);
+        // The same lookup that already failed in this request would fail again: say so instead.
+        std::string const key = call.Name + "\n" + call.Arguments;
+        if (job.FailedLookups.count(key))
+        {
+            call.Usable = false;
+            call.Result = "This exact lookup was already tried for this question and found nothing, so it was not "
+                          "run again. Change the query, use a different tool, or tell the player what could not "
+                          "be found.";
+        }
+        else
+        {
+            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable);
+            if (!call.Usable)
+                job.FailedLookups.insert(key);
+        }
+
         CollectLinkNames(call.Result, links);
         if (call.Result.size() > MaxToolResultBytes)
             call.Result.resize(MaxToolResultBytes);
 
         if (job.Eval)
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
-                                    { "result", call.Result } });
+                                    { "usable", call.Usable }, { "result", call.Result } });
     }
 
     SetDisplayRows(false);
@@ -573,6 +803,9 @@ void WriteEvalRecord(Config const& config, Player* player, Job const& job, Sessi
         { "question", job.UserText },
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
+        { "checks", job.Checks },
+        { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
+                     { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens } } },
         { "reply_raw", session.Reply },
         { "reply_shown", Linkify(session.Reply, session.Links, true, consumed) },
         { "seconds", std::chrono::duration<double>(Clock::now() - job.Started).count() },
@@ -626,13 +859,23 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (!error.empty())
     {
         LOG_WARN("module.aicompanion", "mod-ai-companion: request for {} failed: {}", player->GetName(), error);
-        SendError(player, job.Id, error);
+
+        // Players get a plain sentence; the backend's own words go to staff and to the log.
+        bool const detail = config.debug || job.PublicError.empty()
+            || player->GetSession()->GetSecurity() >= SEC_GAMEMASTER;
+        SendError(player, job.Id, detail ? error : job.PublicError);
     }
     else
     {
         Send(player, "END~" + job.Id);
         if (config.debug)
             LOG_INFO("module.aicompanion", "mod-ai-companion: answered {}: {}", player->GetName(), session.Reply);
+
+        if (config.debug)
+            LOG_INFO("module.aicompanion", "mod-ai-companion: usage for {}: {} model call(s), {} prompt tokens "
+                "({} cached), {} completion tokens, {:.1f} s", player->GetName(), job.ModelCalls, job.PromptTokens,
+                job.CachedTokens, job.CompletionTokens,
+                std::chrono::duration<double>(Clock::now() - job.Started).count());
 
         if (config.historyTurns)
         {
@@ -652,6 +895,18 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 void Start()
 {
     PreloadToolData();
+
+    // The answer checks are plain string functions; run their tests on every start so a regression
+    // shows in the log at once.
+    std::size_t passed = 0;
+    std::vector<std::string> failures = RunSelfTests(passed);
+    for (std::string& problem : ToolSchemaProblems(nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false)))
+        failures.push_back(std::move(problem));
+    for (std::string const& failure : failures)
+        LOG_ERROR("module.aicompanion", "mod-ai-companion: self-test FAILED: {}", failure);
+
+    LOG_INFO("module.aicompanion", "mod-ai-companion: self-test: {} checks passed, {} failed", passed,
+        failures.size());
     Config const config = GetConfig();
     {
         std::lock_guard<std::mutex> guard(QueueMutex);
@@ -736,6 +991,12 @@ void HandleTravel(Player* player, Config const& config, std::string_view rest)
     if (!player->IsAlive() || player->IsInCombat() || player->IsInFlight() || player->InBattleground()
         || player->IsBeingTeleported())
     {
+        // Logged like a travel: "nothing happened" is otherwise indistinguishable from a lost request.
+        LOG_INFO("module.aicompanion", "mod-ai-companion: {} travel refused ({} {}): dead {}, in combat {}, "
+            "on taxi {}, in battleground {}, teleporting {}", player->GetName(), kind,
+            zone.empty() ? std::to_string(id) : zone,
+            !player->IsAlive(), player->IsInCombat(), player->IsInFlight(), player->InBattleground(),
+            player->IsBeingTeleported());
         SendNote(player, "You cannot travel while dead, in combat, on a taxi or in a battleground.");
         return;
     }
@@ -744,6 +1005,8 @@ void HandleTravel(Player* player, Config const& config, std::string_view rest)
                                              : FindZoneTravelTarget(zone, xPercent, yPercent);
     if (!target.Found)
     {
+        LOG_INFO("module.aicompanion", "mod-ai-companion: {} travel refused ({} {} {} {}): no place found",
+            player->GetName(), kind, zone.empty() ? std::to_string(id) : zone, xPercent, yPercent);
         SendNote(player, "No place is known for that link.");
         return;
     }
@@ -852,6 +1115,11 @@ std::string AskFromConsole(Player* player, std::string const& style, std::string
     Submit(player, session, config, "e" + std::to_string(++counter % 100000), style == "default" ? config.style : style,
         true);
     return session.Active ? "Queued." : "The request queue is full.";
+}
+
+std::string ToolFromConsole(Player* player, std::string const& name, std::string const& argumentsJson)
+{
+    return ExecuteTool(player, name, argumentsJson.empty() ? std::string("{}") : argumentsJson);
 }
 
 void ResetFromConsole(Player* player)

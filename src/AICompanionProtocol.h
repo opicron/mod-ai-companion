@@ -18,7 +18,7 @@
 //   GO~zonexy~<zone>~<x>~<y>
 //                                         T~<id>~<tool name> <arguments>
 //
-// GO asks to be taken to a link's target (kind npc, quest or dungeon), or to
+// GO asks to be taken to a link's target (kind npc, quest, dungeon or object), or to
 // a point on a zone map (zone = area id or English name, x and y = map
 // percentages); the
 // answer is a NOTE, which the addon prints as a line of its own. READY carries
@@ -39,6 +39,8 @@
 //   \Lq<id>^<level>^<title>\E                            quest
 //   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
 //   \Ld<id>^<name>^<type>^<entrance>\E                   dungeon or raid
+//   \Lo<entry>^<name>^<location>\E                       game object (altar, chest, ...)
+//   \Ls<id>^<name>\E                                     spell (the client has the tooltip)
 //   \Lp<zone id>^<x>^<y>^<zone name>\E                   place on a zone map (x, y in percent)
 //   \Lm<name>^<level>^<class>^<spec, role>^<item level>^<status>\E   character (group member)
 // The addon turns these into hyperlinks. A link is never split across messages.

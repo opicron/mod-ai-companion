@@ -14,10 +14,11 @@ It works with the language model you choose: a hosted provider with an API key, 
 
 - **Stop alt-tabbing.** Items, quests, NPCs, vendors, trainers, dungeons and professions in one place.
 - **Advice for *your* character.** "Is this an upgrade?" is scored for your class and spec against what you wear.
-- **Everything is a link.** Hover for tooltips, click map locations, and optionally Alt-click to travel there.
+- **Everything is a link.** Items, quests, NPCs, spells, objects and map locations: hover for tooltips, and optionally Alt-click to travel there.
 - **It knows where you are.** "Nearest repair vendor" comes with distance and direction.
 - **Your party counts.** "Can we do Zul'Farrak?" gets a real answer, bots included.
 - **Teach it your server.** Drop a text file about your rules or commands in a folder and it reads it.
+- **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it.
 - **It looks, but does not touch.** It never sells, equips or abandons anything.
 
 ## Examples
@@ -38,6 +39,12 @@ More things to ask:
 - *What can the mining trainer teach me at 50 to 60?*
 - *What can I craft right now that still gives skill points?*
 - *Which of my quests are my bots missing?*
+- *What comes after this quest, and how many steps are left?*
+- *What do I learn at level 40?*
+- *Which flight points am I missing here?*
+- *How do I gain reputation with Timbermaw Hold?*
+- *Where can I mine tin around here? Where can I tame a cat?*
+- *Where should I level next?*
 - *How do I make my bots sell what they don't need?* (answered from a guide you write)
 
 ## Quick start
@@ -79,7 +86,7 @@ Then type `/ai hello` in game.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (15 read-only tools)</summary>
+<summary><b>What it can look up</b> (26 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
@@ -91,12 +98,22 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `list_inventory` | Your bags and bank. |
 | `lookup_quest` | Objectives, who gives and takes it, rewards, your progress. |
 | `find_quests` | Quests you can pick up now, nearby or in a zone. |
+| `quest_chain` | The whole chain a quest belongs to, and where you are in it. |
 | `lookup_npc` | An NPC's level, role and location. |
+| `lookup_object` | Altars, chests and other objects a quest sends you to. |
+| `lookup_spell` | When a class spell is trained and what it costs, or that it is a talent. |
+| `class_spells` | What your class trainer teaches now, next, or at a given level. |
 | `find_nearby` | The closest vendor, trainer, innkeeper and so on. |
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |
 | `lookup_dungeon` | Group size, enemy levels, bosses, entry requirements. |
 | `profession_info` | Your recipes, reagents, and what you can craft now. |
 | `party_status` | Bag space, durability and quest differences of your group. |
+| `flight_paths` | Your faction's flight points, known or not yet discovered. |
+| `reputation` | Your standings; for one faction its rewards and how to gain standing. |
+| `zone_info` | A zone's level range and the zones that fit your level. |
+| `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame. |
+| `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
+| `rare_spawns` | Rare creatures of a zone. |
 | `read_guide` | Opens one of your own guide files. |
 
 </details>
@@ -104,7 +121,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 <details>
 <summary><b>Click-to-travel</b> (optional, off by default)</summary>
 
-Alt-click an NPC, quest, dungeon or map-location link and the server takes you there, with the playerbots in your group. Real players are never moved.
+Alt-click an NPC, quest, dungeon, object or map-location link and the server takes you there, with the playerbots in your group. Real players are never moved.
 
 ```ini
 AICompanion.Travel.Enable      = 1
@@ -117,7 +134,7 @@ Other addons can use it too:
 
 ```lua
 AICompanion_CanTravel()
-AICompanion_TravelTo(kind, id)          -- "npc", "quest" or "dungeon"
+AICompanion_TravelTo(kind, id)          -- "npc", "quest", "dungeon" or "object"
 AICompanion_TravelZoneXY(zone, x, y)    -- map percent, 0-100
 ```
 
@@ -156,7 +173,9 @@ Three styles are included in [`styles/`](styles):
 | `AICompanion.ApiKey` | empty | API key, sent as a Bearer token. |
 | `AICompanion.MaxTokens` | `700` | Longest reply. |
 | `AICompanion.Temperature` | `0.5` | Sampling temperature. |
-| `AICompanion.TimeoutSeconds` | `30` | Give up on the model after this long. |
+| `AICompanion.TimeoutSeconds` | `30` | Give up on one model call after this long. |
+| `AICompanion.RequestDeadlineSeconds` | `120` | The longest one question may take in total. |
+| `AICompanion.Retries` | `2` | Repeats after a timeout, rate limit or server error. |
 | `AICompanion.Workers` | `2` | Questions answered at the same time. |
 | `AICompanion.MaxQueue` | `8` | Questions allowed to wait. |
 | `AICompanion.HistoryTurns` | `6` | Earlier exchanges remembered per player. |
@@ -179,6 +198,7 @@ The `.conf.dist` file documents each one in full.
 <summary><b>Troubleshooting</b></summary>
 
 - **"The server does not have the AI companion module loaded."** Check for the two `mod-ai-companion` lines in the worldserver log at startup.
+- **"The AI companion could not answer right now."** Players get this line; the real error is in the server log, and shown in the panel to game masters or with `AICompanion.Debug = 1`.
 - **"LLM unreachable".** Test the URL from the machine or container the worldserver runs in. Inside Docker, `127.0.0.1` is the container itself. For `https://`, CMake must have printed `[mod-ai-companion] HTTPS enabled`.
 - **It answers but never looks anything up.** Your model or server has no tool calling, or needs it switched on. `/ai debug` shows each lookup; none means none were made.
 - **Links show as nothing.** The addon is older than the module; copy it again and restart the game.
@@ -191,10 +211,23 @@ The `.conf.dist` file documents each one in full.
 - **Privacy.** Questions and a snapshot of the asking character go to the model endpoint you configure, and nowhere else. Run the model yourself if that must stay on your network.
 - **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring and bots that travel with you. Without it, everything else still works.
 - **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
-- **Young project.** Built for and used daily on one private server. No automated tests yet, so expect a rough edge or two. Bug reports are welcome.
+- **Any model, fewer surprises.** A model that rejects `temperature` or `max_tokens` is handled automatically, reasoning in `<think>` tags is not shown, and failed calls are retried.
+- **Young project.** Built for and used daily on one private server, so expect a rough edge or two. Bug reports are welcome.
+
+<details>
+<summary><b>Tests</b></summary>
+
+- The answer checks test themselves at every server start: look for `self-test: N checks passed` in the log, or run `.aicompanion selftest`.
+- `.aicompanion tool <character> <tool> <json>` returns one lookup's raw result, without the model.
+- [`tests/tools_test.py`](tests/tools_test.py) runs every lookup that way against a live server:
+  ```bash
+  SOAP_AUTH=admin:password python3 tests/tools_test.py <online character>
+  ```
+
+</details>
 
 ## Credits and license
 
-Built on [AzerothCore](https://www.azerothcore.org/). Bundles [cpp-httplib](https://github.com/yhirose/cpp-httplib) and [JSON for Modern C++](https://github.com/nlohmann/json) (both MIT). Released under the [GNU GPL v2 or later](LICENSE).
+Built on [AzerothCore](https://www.azerothcore.org/). Several lookups and the answer checks were prompted by comparing notes with [mod-llm-guide](https://github.com/Hokken/mod-llm-guide); the code here is independent. Bundles [cpp-httplib](https://github.com/yhirose/cpp-httplib) and [JSON for Modern C++](https://github.com/nlohmann/json) (both MIT). Released under the [GNU GPL v2 or later](LICENSE).
 
 World of Warcraft is a trademark of Blizzard Entertainment. This project is not affiliated with or endorsed by Blizzard.

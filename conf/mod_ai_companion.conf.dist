@@ -57,6 +57,26 @@ AICompanion.Temperature = 0.5
 #     Default:     30
 AICompanion.TimeoutSeconds = 30
 
+# AICompanion.RequestDeadlineSeconds
+#     Description: The longest one question may take in total: every model
+#                  call, lookup, retry and pause counts. When it runs out the
+#                  answer ends with what was written so far, or with a message
+#                  to try again.
+#     Range:       10 - 3600 (values outside are clamped)
+#     Default:     120
+AICompanion.RequestDeadlineSeconds = 120
+
+# AICompanion.Retries
+#     Description: How often a model call is repeated after a failure that can
+#                  pass by itself: no connection, a timeout, a rate limit
+#                  (HTTP 429) or a server-side error (HTTP 5xx). The pause
+#                  doubles each time, starting at one second. Only done while
+#                  the player has seen nothing of that call's text. Other
+#                  errors (a wrong key, a bad request) are never retried.
+#     Range:       0 - 5
+#     Default:     2
+AICompanion.Retries = 2
+
 # AICompanion.Workers
 #     Description: Number of worker threads doing HTTP. This is the number of
 #                  replies that can stream at the same time. Read at startup only.

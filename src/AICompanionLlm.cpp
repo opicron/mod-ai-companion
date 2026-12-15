@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "AICompanionLlm.h"
+#include "AICompanionChecks.h"
+#include "Log.h"
 
 // Other modules bundle their own cpp-httplib, possibly another version, and
 // all modules link into one target. Renaming the namespace keeps the copies
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <string_view>
 #include <utility>
@@ -97,6 +100,7 @@ public:
     std::vector<ToolCall>& ToolCalls() { return _toolCalls; }
     std::string const& Head() const { return _head; }
     std::string const& StreamError() const { return _streamError; }
+    bool Truncated() const { return _truncated; }
 
 private:
     void HandleLine(std::string_view line)
@@ -122,11 +126,25 @@ private:
             return;
         }
 
+        // Sent once at the end, in an event of its own, when the request asked for it.
+        if (auto const usage = event.find("usage"); usage != event.end() && usage->is_object())
+        {
+            _promptTokens = usage->value("prompt_tokens", 0u);
+            _completionTokens = usage->value("completion_tokens", 0u);
+            if (auto const details = usage->find("prompt_tokens_details"); details != usage->end()
+                && details->is_object())
+                _cachedTokens = details->value("cached_tokens", 0u);
+        }
+
         auto const choices = event.find("choices");
         if (choices == event.end() || !choices->is_array() || choices->empty())
             return;
 
         auto const& choice = choices->front();
+        if (auto const reason = choice.find("finish_reason"); reason != choice.end() && reason->is_string()
+            && reason->get_ref<std::string const&>() == "length")
+            _truncated = true;
+
         auto const delta = choice.find("delta");
         if (delta == choice.end() || !delta->is_object())
             return;
@@ -139,14 +157,30 @@ private:
         if (content == delta->end() || !content->is_string())
             return;
 
-        std::string const& text = content->get_ref<std::string const&>();
+        // Only "content" is read: reasoning a server sends in a field of its own never gets here.
+        // Reasoning written into the content itself is taken out by the filter.
+        Emit(_reasoning.Feed(content->get_ref<std::string const&>()));
+    }
+
+    void Emit(std::string const& text)
+    {
         if (text.empty())
             return;
 
         _content += text;
         std::lock_guard<std::mutex> guard(_sink.Mutex);
-        _sink.Pending += text;
+        (_sink.Hold ? _sink.Held : _sink.Pending) += text;
     }
+
+public:
+    // The stream is over: let out what the reasoning filter was still keeping back.
+    void Finish() { Emit(_reasoning.Finish()); }
+
+    uint32_t PromptTokens() const { return _promptTokens; }
+    uint32_t CachedTokens() const { return _cachedTokens; }
+    uint32_t CompletionTokens() const { return _completionTokens; }
+
+private:
 
     // A call arrives as fragments sharing an index: id and name once, arguments piecewise.
     void HandleToolCallDelta(nlohmann::json const& call)
@@ -177,25 +211,78 @@ private:
             target.Arguments += arguments->get<std::string>();
     }
 
-    static constexpr std::size_t MaxHead = 300;
+    static constexpr std::size_t MaxHead = 800;
     static constexpr std::size_t MaxToolCalls = 8;
 
     StreamSink& _sink;
     std::string _buffer;
     std::string _head;
     std::string _streamError;
+    bool        _truncated = false;
+    uint32_t    _promptTokens = 0;
+    uint32_t    _cachedTokens = 0;
+    uint32_t    _completionTokens = 0;
+    ReasoningFilter _reasoning;
     std::string _content;
     std::vector<ToolCall> _toolCalls;
 };
 
+// Request fields an endpoint turned out not to accept, per endpoint and model. Learned from its
+// own error replies and kept until the server restarts.
+struct Corrections
+{
+    bool NoTemperature = false;
+    bool CompletionTokens = false; // wants max_completion_tokens instead of max_tokens
+    bool NoStreamOptions = false;
+};
+
+std::mutex CorrectionsMutex;
+std::map<std::string, Corrections> CorrectionsByModel;
+
+Corrections CorrectionsFor(std::string const& key)
+{
+    std::lock_guard<std::mutex> guard(CorrectionsMutex);
+    return CorrectionsByModel[key];
 }
 
-StreamResult StreamChat(Config const& config, std::string const& body, StreamSink& sink)
+// Records that `field` is not accepted. Returns false when that was already known, in which case
+// sending again would not change anything.
+bool LearnRejection(std::string const& key, std::string const& field)
+{
+    std::lock_guard<std::mutex> guard(CorrectionsMutex);
+    Corrections& known = CorrectionsByModel[key];
+    bool& flag = field == "temperature" ? known.NoTemperature
+               : field == "max_tokens" ? known.CompletionTokens : known.NoStreamOptions;
+    if (flag)
+        return false;
+
+    flag = true;
+    return true;
+}
+
+void Apply(Corrections const& corrections, nlohmann::json& body)
+{
+    if (corrections.NoTemperature)
+        body.erase("temperature");
+
+    if (corrections.CompletionTokens && body.contains("max_tokens"))
+    {
+        body["max_completion_tokens"] = body["max_tokens"];
+        body.erase("max_tokens");
+    }
+
+    if (corrections.NoStreamOptions)
+        body.erase("stream_options");
+}
+}
+
+StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds)
 {
     StreamResult out;
     ParsedUrl const url = ParseHttpUrl(config.url);
     if (!url.Valid)
     {
+        out.Status = 400;
         out.Error = "bad AICompanion.Url (it must start with http:// or https://)";
         return out;
     }
@@ -203,46 +290,83 @@ StreamResult StreamChat(Config const& config, std::string const& body, StreamSin
 #ifndef AICOMPANION_HTTPS
     if (url.Secure)
     {
+        out.Status = 400;
         out.Error = "AICompanion.Url is https:// but the server was built without OpenSSL support";
         return out;
     }
 #endif
 
-    httplib::Client client((url.Secure ? "https://" : "http://") + url.Host + ":" + std::to_string(url.Port));
-    client.set_connection_timeout(std::min<time_t>(config.timeoutSeconds, 10));
-    client.set_read_timeout(config.timeoutSeconds);
-    client.set_write_timeout(config.timeoutSeconds);
+    // Token counts arrive in a last event when asked for.
+    body["stream_options"] = { { "include_usage", true } };
 
-    SseReader reader(sink);
+    std::string const correctionsKey = config.url + "\n" + config.model;
     httplib::Headers headers = { { "Accept", "text/event-stream" } };
     if (!config.apiKey.empty())
         headers.emplace("Authorization", "Bearer " + config.apiKey);
 
-    httplib::Result const result = client.Post(url.Path, headers, body, "application/json",
-        [&](char const* data, std::size_t length)
+    // One request, sent again for each field the server turns out to reject (three exist).
+    for (uint32_t attempt = 0;; ++attempt)
+    {
+        nlohmann::json request = body;
+        Apply(CorrectionsFor(correctionsKey), request);
+
+        httplib::Client client((url.Secure ? "https://" : "http://") + url.Host + ":" + std::to_string(url.Port));
+        client.set_connection_timeout(std::min<time_t>(timeoutSeconds, 10));
+        client.set_read_timeout(timeoutSeconds);
+        client.set_write_timeout(timeoutSeconds);
+
+        SseReader reader(sink);
+
+        // Player text is not guaranteed to be valid UTF-8; replace rather than throw.
+        httplib::Result const result = client.Post(url.Path, headers,
+            request.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json",
+            [&](char const* data, std::size_t length)
+            {
+                if (sink.Cancel.load())
+                    return false;
+
+                reader.Feed(data, length);
+                return true;
+            });
+
+        if (sink.Cancel.load())
+            return out;
+
+        out.Status = result ? result->status : 0;
+        if (result && (result->status == 400 || result->status == 422) && attempt < 3)
         {
-            if (sink.Cancel.load())
-                return false;
+            std::string const field = RejectedParameter(reader.Head());
+            if (!field.empty() && LearnRejection(correctionsKey, field))
+            {
+                LOG_WARN("module.aicompanion", "mod-ai-companion: model {} does not accept \"{}\"; sending "
+                    "requests without it from now on", config.model, field);
+                continue;
+            }
+        }
 
-            reader.Feed(data, length);
-            return true;
-        });
+        if (!result)
+            out.Error = "LLM unreachable: " + httplib::to_string(result.error());
+        else if (result->status != 200)
+        {
+            out.Error = "LLM returned HTTP " + std::to_string(result->status) + ": " + reader.Head();
+            out.RetryAfter = static_cast<uint32_t>(std::strtoul(result->get_header_value("Retry-After").c_str(),
+                nullptr, 10));
+        }
+        else if (!reader.StreamError().empty())
+            out.Error = "LLM error: " + reader.StreamError();
 
-    if (sink.Cancel.load())
+        out.Transient = !out.Error.empty() && (!result || result->status != 200) && IsTransientStatus(out.Status);
+        reader.Finish();
+        out.Content = std::move(reader.Content());
+        out.Truncated = reader.Truncated();
+        out.PromptTokens = reader.PromptTokens();
+        out.CachedTokens = reader.CachedTokens();
+        out.CompletionTokens = reader.CompletionTokens();
+        for (ToolCall& call : reader.ToolCalls())
+            if (!call.Name.empty())
+                out.ToolCalls.push_back(std::move(call));
+
         return out;
-
-    if (!result)
-        out.Error = "LLM unreachable: " + httplib::to_string(result.error());
-    else if (result->status != 200)
-        out.Error = "LLM returned HTTP " + std::to_string(result->status) + ": " + reader.Head();
-    else if (!reader.StreamError().empty())
-        out.Error = "LLM error: " + reader.StreamError();
-
-    out.Content = std::move(reader.Content());
-    for (ToolCall& call : reader.ToolCalls())
-        if (!call.Name.empty())
-            out.ToolCalls.push_back(std::move(call));
-
-    return out;
+    }
 }
 }
