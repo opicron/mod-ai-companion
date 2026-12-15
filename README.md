@@ -2,13 +2,13 @@
 
 **Ask your game a question and get an answer that is true for your character, on your server.**
 
-No more second monitor full of database sites and forum threads about the wrong patch. Open a small panel in game, ask in your own words, and the answer streams in a few seconds later. It already knows your class, gear, quests, party and where you are standing.
+No more second monitor full of database sites and forum threads about the wrong patch. Open a small panel in game, ask in your own words, and the answer arrives line by line a few seconds later. It already knows your class, gear, quests, party and where you are standing.
 
 The answers are not a language model's guesswork. Every fact is looked up, at that moment, in your own server's data: the real item, the real loot table, the real spawn point.
 
 It works with the language model you choose: a hosted provider with an API key, or one you run yourself. Any OpenAI-compatible endpoint will do.
 
-![Hovering a boss link in an answer about dungeon loot](screenshots/tooltip.jpg)
+![Hovering a spell link in an answer about what to train](screenshots/tooltip.jpg)
 
 ## What you get
 
@@ -27,8 +27,10 @@ Answers are short on purpose: one sentence, then one line per item, quest, NPC o
 
 | | |
 |---|---|
-| **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear](screenshots/dungeon-loot.jpg) | **"Which legs would be an upgrade, and where do I get them?"**<br>![Gear upgrades with their sources](screenshots/gear-upgrade.jpg) |
+| **"Which legs would be an upgrade for me, and where do I get them?"**<br>![Gear upgrades with their sources](screenshots/gear-upgrade.jpg) | **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear](screenshots/dungeon-loot.jpg) |
 | **"What quests can I pick up around here?"**<br>![Available quests with giver, distance and direction](screenshots/quests-nearby.jpg) | **"Where are the nearest repair vendor, innkeeper and flight master?"**<br>![Nearest services with distance and direction](screenshots/nearest-services.jpg) |
+| **"How do I get to Booty Bay?"**<br>![A flight route over discovered flight points](screenshots/flight-route.jpg) | **"What should I train right now?"**<br>![Spells the trainer offers now, as spell links](screenshots/class-spells.jpg) |
+| **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby with what they drop](screenshots/rares.jpg) | **"Where can a hunter tame a wolf in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
 | **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's talents and the role it is set to](screenshots/bot-setup.jpg) |
 
 More things to ask:
