@@ -1,4 +1,4 @@
-# mod-aicompanion
+# mod-ai-companion
 
 **Ask your game a question, in your own words, and get an answer that is true for your character on your server.**
 
@@ -108,10 +108,10 @@ The trick is simple: the model is given **lookup tools** instead of being asked 
 
 ```bash
 cd azerothcore-wotlk/modules
-git clone https://github.com/opicron/mod-aicompanion.git
+git clone https://github.com/opicron/mod-ai-companion.git
 ```
 
-Re-run CMake and rebuild the worldserver as you would for any module. The folder may be called `mod-aicompanion` or `mod-ai-companion`; both work.
+Re-run CMake and rebuild the worldserver as you would for any module. Keep the folder name `mod-ai-companion`: the core derives the module's loader from it.
 
 ### 2. The configuration
 
