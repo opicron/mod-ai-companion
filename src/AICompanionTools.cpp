@@ -1720,9 +1720,9 @@ std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
         out += "    note: " + note + "\n";
 
     if (problems.empty())
-        return out + "    verdict: READY - full group, tank and healer present, levels fine\n";
+        return out + "    verdict: good to go - full group, tank and healer present, levels fine\n";
 
-    out += "    verdict: NOT READY -";
+    out += "    verdict: not quite yet -";
     for (std::size_t i = 0; i < problems.size(); ++i)
         out += (i ? "; " : " ") + problems[i];
 
@@ -2001,7 +2001,7 @@ std::string ItemRow(ItemTemplate const& proto)
     return out + "\n";
 }
 
-std::string SourceHint(ItemTemplate const& proto);
+std::string SourceHint(ItemTemplate const& proto, Player* player);
 
 std::string FindItems(Player* player, nlohmann::json const& arguments)
 {
@@ -2115,7 +2115,12 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
         row.pop_back();
         std::string note = scored ? UpgradeNote(player, scorer, *found[i]) : std::string();
         if (scored && i < MaxSourceHints)
-            note += " | from: " + SourceHint(*found[i]);
+            note += " | from: " + SourceHint(*found[i], player);
+
+        // Owning it and wearing it are different things, and neither is "has the quest for it".
+        if (uint32 const owned = scored ? player->GetItemCount(found[i]->ItemId, true) : 0;
+            owned && note.find("wears") == std::string::npos)
+            note += " | the character already OWNS this item (bags or bank) and only has to equip it";
 
         char const* const verdict = ShortVerdict(note);
         out += row + note + DisplayRow(Acore::StringFormat("[[item:{}]]{}{}", found[i]->ItemId, *verdict ? " - " : "",
@@ -2410,7 +2415,9 @@ std::string VendorSources(ItemTemplate const& proto)
     return total ? Acore::StringFormat("Sold by ({} vendors):\n", total) + out + MoreLine(total) : std::string();
 }
 
-std::string QuestSources(uint32 itemId)
+// With a player, each quest also says where the character stands on it, so "has the quest" is not
+// mistaken for "has the item", and a reward of a finished quest is not offered again.
+std::string QuestSources(uint32 itemId, Player* player = nullptr)
 {
     std::string out;
     std::size_t total = 0;
@@ -2428,8 +2435,22 @@ std::string QuestSources(uint32 itemId)
         if (!how || ++total > MaxSourcesListed)
             continue;
 
-        out += Acore::StringFormat("- quest:{} {} (quest level {}, requires level {}) - {}\n", questId,
-            quest->GetTitle(), quest->GetQuestLevel(), quest->GetMinLevel(), how);
+        std::string status;
+        if (player)
+        {
+            if (player->GetQuestRewardStatus(questId) && !quest->IsRepeatable())
+                status = "; the character already finished this quest, so this reward can no longer be had from it";
+            else if (player->GetQuestStatus(questId) != QUEST_STATUS_NONE)
+                status = "; the quest is in the character's log but the item is NOT owned yet: finish the quest "
+                         "to get it";
+            else if (player->CanTakeQuest(quest, false))
+                status = "; the character can pick this quest up now";
+            else
+                status = "; the character cannot take this quest yet";
+        }
+
+        out += Acore::StringFormat("- quest:{} {} (quest level {}, requires level {}) - {}{}\n", questId,
+            quest->GetTitle(), quest->GetQuestLevel(), quest->GetMinLevel(), how, status);
     }
 
     return total ? Acore::StringFormat("From quests ({}):\n", total) + out + MoreLine(total) : std::string();
@@ -2460,12 +2481,12 @@ std::string CraftSources(SourceIndex const& index, uint32 itemId)
 }
 
 // Where an item comes from, in one phrase: the first entry of each kind of source that has one.
-std::string SourceHint(ItemTemplate const& proto)
+std::string SourceHint(ItemTemplate const& proto, Player* player)
 {
     SourceIndex const& index = Sources();
     std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
     std::string out;
-    for (std::string const& section : { VendorSources(proto), QuestSources(proto.ItemId),
+    for (std::string const& section : { VendorSources(proto), QuestSources(proto.ItemId, player),
              CraftSources(index, proto.ItemId),
              CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", proto.ItemId, references) })
     {
@@ -2486,7 +2507,7 @@ std::string SourceHint(ItemTemplate const& proto)
                        : out;
 }
 
-std::string ItemSources(std::string_view query)
+std::string ItemSources(Player* player, std::string_view query)
 {
     uint32 id = 0;
     if (!ParseIdQuery(query, id))
@@ -2538,7 +2559,7 @@ std::string ItemSources(std::string_view query)
     };
 
     std::string const sources = VendorSources(*proto)
-        + QuestSources(id)
+        + QuestSources(id, player)
         + CraftSources(index, id)
         + CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", id, references)
         + OtherSources(index, LOOT_KIND_GAMEOBJECT, "Looted from chests, nodes and other objects", id, references,
@@ -3610,10 +3631,16 @@ std::string FlightRoute(Player* player, std::string const& to)
         PlaceText({ start->map_id, start->x, start->y, start->z }),
         DistanceText(player, { start->map_id, start->x, start->y, start->z }));
     for (uint32 const hop : hops)
-        out += Acore::StringFormat(" -> {}", sTaxiNodesStore.LookupEntry(hop)->name[LOCALE_enUS]);
+    {
+        TaxiNodesEntry const* stop = sTaxiNodesStore.LookupEntry(hop);
+        out += Acore::StringFormat(" -> {}", stop->name[LOCALE_enUS]);
+        if (hop == target->ID)
+            out += Acore::StringFormat(" ({})", PlaceText({ stop->map_id, stop->x, stop->y, stop->z }));
+    }
 
     return out + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
-        "destination is picked on the flight map. Link the flight master the player has to talk to. "
+        "destination is picked on the flight map. Link the flight master the player has to talk to, and give "
+        "the destination with its location marker. "
         "Price about {} before reputation discounts. Flying time is not "
         "known here.", hops.size(), Money(total));
 }
@@ -3917,6 +3944,7 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
         GatherNode                    Node;
         std::size_t                   Points = 0;
         std::map<std::string, uint32> Areas;
+        std::map<std::string, SpawnPoint> Places; // one node of each area, to point at
 
         bool operator<(Found const& other) const
         {
@@ -3942,8 +3970,10 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
         for (SpawnPoint const& point : points->second)
             if (IsInZone(*zone, point, &area))
             {
+                std::string const name = area.empty() ? std::string(zone->area_name[LOCALE_enUS]) : area;
                 ++item.Points;
-                ++item.Areas[area.empty() ? std::string(zone->area_name[LOCALE_enUS]) : area];
+                ++item.Areas[name];
+                item.Places.emplace(name, point);
             }
 
         if (item.Points)
@@ -3979,7 +4009,11 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
             std::sort(areas.rbegin(), areas.rend());
             std::string where;
             for (std::size_t i = 0; i < std::min<std::size_t>(areas.size(), 3); ++i)
-                where += Acore::StringFormat("{}{} ({})", where.empty() ? "" : ", ", areas[i].second, areas[i].first);
+            {
+                SpawnPoint const& place = item.Places.at(areas[i].second);
+                where += Acore::StringFormat("{}{}{} ({})", where.empty() ? "" : ", ", areas[i].second,
+                    ZoneCoordinates(zone->ID, place.X, place.Y), areas[i].first);
+            }
 
             out += Acore::StringFormat("- object:{} {} - needs skill {}{}, {} spawn points, most in {}\n", item.Entry,
                 object ? object->name : std::string("node"), item.Node.Level,
@@ -4094,8 +4128,8 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
                     continue;
 
                 char const* const verdict = ShortVerdict(UpgradeNote(player, scorer, *proto));
-                drops.emplace_back(proto->Quality, Acore::StringFormat("{}{}", ItemRef(row.Item),
-                    *verdict ? Acore::StringFormat(" ({})", verdict) : std::string()));
+                drops.emplace_back(proto->Quality, Acore::StringFormat("[[item:{}]] ({}{}{})", row.Item,
+                    proto->Name1, *verdict ? ", " : "", verdict));
             }
 
         std::sort(drops.rbegin(), drops.rend());
@@ -4115,7 +4149,8 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
     std::sort(rares.begin(), rares.end());
     std::string out = Acore::StringFormat("Rare creatures with a spawn point in {} ({}), lowest level first. A rare "
         "is often not up: after a kill it takes hours to return. Each line already names its best own drops and "
-        "whether they are an upgrade; there is no need to call loot_table for each.\n",
+        "whether they are an upgrade; there is no need to call loot_table for each. When you mention a drop, copy "
+        "its [[item:ID]] marker; never shorten the item's name into plain words.\n",
         zone->area_name[LOCALE_enUS], rares.size());
     for (std::size_t i = 0; i < std::min(rares.size(), MaxRaresListed); ++i)
         out += rares[i].Text;
@@ -4456,13 +4491,16 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             continue;
 
         std::map<std::string, uint32> areas;
+        std::map<std::string, SpawnPoint> places; // one spawn point of each area, to point at
         std::size_t count = 0;
         std::string area;
         for (SpawnPoint const& point : points)
             if (IsInZone(*zone, point, &area))
             {
+                std::string const name = area.empty() ? std::string(zone->area_name[LOCALE_enUS]) : area;
                 ++count;
-                ++areas[area.empty() ? std::string(zone->area_name[LOCALE_enUS]) : area];
+                ++areas[name];
+                places.emplace(name, point);
             }
 
         if (!count)
@@ -4474,7 +4512,7 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             NpcRef(entry), LevelText(*creature), CreatureTypeName(creature->type),
             pet.empty() ? std::string()
                         : Acore::StringFormat(" (tameable{}: {})", canTame ? "" : " only with exotic pets", pet),
-            count, busiest->first) });
+            count, busiest->first + ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y)) });
     }
 
     std::string const range = minLevel || maxLevel
@@ -5101,8 +5139,10 @@ char const* ToolInstructions()
            "count from an earlier answer. "
            "The character state lists the player's group with each member's level, class, role and item "
            "level. Whether the group can do an instance is decided by the \"group check\" that lookup_dungeon "
-           "returns for a named dungeon: report its verdict, name every member with their role, and say what is "
-           "missing. Never answer \"yes\" when the verdict is NOT READY, and never judge the group by the "
+           "returns for a named dungeon: report its verdict in friendly, plain words (no capitals for emphasis; "
+           "for example \"almost there, you need one more player\"), name every member with their role, and say "
+           "what is missing. Never answer \"yes\" when the verdict is \"not quite yet\", and never judge the "
+           "group by the "
            "player alone. "
            "Places in tool results are followed by a marker such as [[loc:47:37.2:71.5]]. Whenever you say "
            "where something is, copy that marker exactly, right after the place name, instead of typing the "
@@ -5292,7 +5332,7 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
         return LookupItem(player, query);
 
     if (name == "item_sources")
-        return ItemSources(query);
+        return ItemSources(player, query);
 
     if (name == "lookup_quest")
         return LookupQuest(player, query);
