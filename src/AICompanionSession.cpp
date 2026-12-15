@@ -102,6 +102,10 @@ struct Job
     // The line rules' memory for the answer being streamed. World thread only.
     LineTidier Tidy;
 
+    // Finished lines the lookups of this question registered; the model refers to them by handle
+    // ("R3") and the server puts them in. Only used by styles that ask for rows. World thread only.
+    std::vector<std::string> Rows;
+
     // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
     // world thread only after the job is done.
     std::vector<std::string> Checks;
@@ -136,7 +140,8 @@ struct Session
     std::shared_ptr<Job> Active;
     std::string          Raw;    // text received from the worker, not yet checked for names to link
     std::string          Outbox; // linked text not yet sent
-    std::string          Reply;  // whole answer so far, for the history
+    std::string          Reply;  // whole answer so far, as the model wrote it
+    std::string          Shown;  // the same with row handles replaced by their lines, for the history
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
@@ -179,6 +184,7 @@ void Abort(Session& session)
     session.Raw.clear();
     session.Outbox.clear();
     session.Reply.clear();
+    session.Shown.clear();
 }
 
 void ClearPartial(Session& session)
@@ -703,7 +709,8 @@ void ServeTools(Player* player, Session& session, Job& job)
         }
         else
         {
-            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable);
+            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
+                job.Style.Rows ? &job.Rows : nullptr);
             if (!call.Usable)
                 job.FailedLookups.insert(key);
         }
@@ -811,13 +818,14 @@ void WriteEvalRecord(Config const& config, Player* player, Job const& job, Sessi
 
     // What the player would see: the reply with every known name turned into a link marker.
     std::size_t consumed = 0;
-    std::string const shown = Linkify(session.Reply, session.Links, true, consumed);
+    std::string const shown = Linkify(session.Shown, session.Links, true, consumed);
     nlohmann::json const record = {
         { "character", player->GetName() },
         { "style", job.Style.Name },
         { "question", job.UserText },
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
+        { "rows", job.Rows.size() },
         { "checks", job.Checks },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
                      { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
@@ -869,9 +877,11 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     std::size_t const ready = done ? session.Raw.size() : lineEnd == std::string::npos ? 0 : lineEnd + 1;
     if (ready)
     {
+        // Handles the model wrote become the lines the lookups prepared, before links are made.
+        std::string const piece = ExpandRows(std::string_view(session.Raw).substr(0, ready), job.Rows);
+        session.Shown += piece;
         std::size_t linked = 0;
-        session.Outbox += Linkify(std::string_view(session.Raw).substr(0, ready), session.Links, true, linked,
-            &job.Tidy);
+        session.Outbox += Linkify(piece, session.Links, true, linked, &job.Tidy);
         session.Raw.erase(0, ready);
     }
 
@@ -899,7 +909,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     {
         Send(player, "END~" + job.Id);
         if (config.debug)
-            LOG_INFO("module.aicompanion", "mod-ai-companion: answered {}: {}", player->GetName(), session.Reply);
+            LOG_INFO("module.aicompanion", "mod-ai-companion: answered {}: {}", player->GetName(), session.Shown);
 
         if (config.debug)
             LOG_INFO("module.aicompanion", "mod-ai-companion: usage for {}: {} model call(s), {} prompt tokens "
@@ -909,7 +919,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         if (config.historyTurns)
         {
-            session.History.push_back({ std::move(job.UserText), std::move(session.Reply) });
+            // What the player saw, not the handles: those mean nothing in the next question.
+            session.History.push_back({ std::move(job.UserText), std::move(session.Shown) });
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();
         }
@@ -918,6 +929,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     session.Active.reset();
     session.Outbox.clear();
     session.Reply.clear();
+    session.Shown.clear();
     return true;
 }
 }

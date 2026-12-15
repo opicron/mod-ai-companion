@@ -101,6 +101,8 @@ constexpr std::size_t MaxZoneCreatures = 60;
 constexpr std::size_t MaxFishListed = 15;
 constexpr std::size_t MaxSourceHints = 8;   // item rows of find_items that also say where the item comes from
 constexpr std::size_t MaxSourceHintBytes = 170;
+constexpr std::string_view RowTag = " || handle ";
+constexpr std::size_t MaxRowsPerLookup = 8; // entries with a handle that one lookup shows the model
 constexpr std::size_t MinRepeatedNameBytes = 3;
 constexpr std::size_t MaxAnswerEntries = 8;  // entry lines of an answer; more are cut
 constexpr std::size_t MaxRareDrops = 3;
@@ -108,11 +110,20 @@ constexpr float FlightMasterRange = 60.0f;  // a flight master stands this close
 
 // Set per request by the session code: list lookups then end each entry with a row already laid
 // out the way it should be shown, for styles that tell the model to copy rows instead of writing them.
-bool DisplayRows = false;
+// Where the lookups of the current tool call register finished answer lines ("rows"). Null when the
+// answer style does not use them. World thread only.
+std::vector<std::string>* ActiveRows = nullptr;
 
+// Registers a finished line for an entry and returns the tag that tells the model its handle. The
+// model shows the entry by writing the handle; the server puts the line in its place, so the link,
+// the place and the facts on it are never retyped by the model.
 std::string DisplayRow(std::string const& row)
 {
-    return DisplayRows ? " || show as: " + row : std::string();
+    if (!ActiveRows)
+        return {};
+
+    ActiveRows->push_back(row);
+    return Acore::StringFormat("{}R{}", RowTag, ActiveRows->size());
 }
 
 // Set when a lookup could not be carried out as asked: an unknown name or id, bad arguments. Such
@@ -868,6 +879,22 @@ char const* CompassDirection(float dx, float dy)
 
 std::string StringArgument(nlohmann::json const& arguments, char const* key);
 
+// "north-west" -> "NW", for rows.
+char const* ShortDirection(std::string_view direction)
+{
+    static std::pair<std::string_view, char const*> const shortNames[] =
+    {
+        { "north-west", "NW" }, { "north-east", "NE" }, { "south-west", "SW" }, { "south-east", "SE" },
+        { "north", "N" }, { "south", "S" }, { "west", "W" }, { "east", "E" }
+    };
+
+    for (auto const& [word, letters] : shortNames)
+        if (direction == word)
+            return letters;
+
+    return "";
+}
+
 // NPCs offering a service, nearest to the player first.
 std::string FindNearby(Player* player, nlohmann::json const& arguments)
 {
@@ -967,8 +994,8 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
         out += Acore::StringFormat("- npc:{} {}{} ({}), {:.0f} yards {}, {}{}{}\n", data.id, creature->Name,
             creature->SubName.empty() ? "" : " <" + creature->SubName + ">", NpcRoles(creature->npcflag),
             sorted[i].first, direction, place, coordinates,
-            DisplayRow(Acore::StringFormat("[[npc:{}]] ({}) - {:.0f} yards {} -{}", data.id,
-                NpcRoles(creature->npcflag), sorted[i].first, direction, coordinates)));
+            DisplayRow(Acore::StringFormat("[[npc:{}]] - {} - {:.0f} yd {}", data.id,
+                role.empty() ? NpcRoles(creature->npcflag) : role, sorted[i].first, ShortDirection(direction))));
     }
 
     if (!listed)
@@ -2002,6 +2029,7 @@ std::string ItemRow(ItemTemplate const& proto)
 }
 
 std::string SourceHint(ItemTemplate const& proto, Player* player);
+std::string ShortSource(ItemTemplate const& proto, Player* player);
 
 std::string FindItems(Player* player, nlohmann::json const& arguments)
 {
@@ -2123,8 +2151,9 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             note += " | the character already OWNS this item (bags or bank) and only has to equip it";
 
         char const* const verdict = ShortVerdict(note);
-        out += row + note + DisplayRow(Acore::StringFormat("[[item:{}]]{}{}", found[i]->ItemId, *verdict ? " - " : "",
-            verdict)) + "\n";
+        out += row + note + DisplayRow(Acore::StringFormat("[[item:{}]]{}{}{}", found[i]->ItemId,
+            *verdict ? " - " : "", verdict,
+            scored && i < MaxSourceHints ? " - " + ShortSource(*found[i], player) : std::string())) + "\n";
     }
 
     return out;
@@ -2507,6 +2536,49 @@ std::string SourceHint(ItemTemplate const& proto, Player* player)
                        : out;
 }
 
+// The same in a few words for a row: "sold by npc:984", "quest:3463", "drops from npc:7267".
+std::string ShortSource(ItemTemplate const& proto, Player* player)
+{
+    SourceIndex const& index = Sources();
+    std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
+    std::pair<char const*, std::string> const sections[] =
+    {
+        { "sold by ", VendorSources(proto) },
+        { "reward of ", QuestSources(proto.ItemId, player) },
+        { "crafted: ", CraftSources(index, proto.ItemId) },
+        { "drops from ", CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", proto.ItemId, references) }
+    };
+
+    for (auto const& [label, section] : sections)
+    {
+        std::size_t const titleEnd = section.find(":\n- ");
+        if (titleEnd == std::string::npos)
+            continue;
+
+        // "npc:984 Thralosh <Cloth...>, Swamp of Sorrows ..." -> the reference at its start.
+        std::size_t const entryStart = titleEnd + 4;
+        std::size_t cut = section.find_first_of(" \n", entryStart);
+        std::string reference = section.substr(entryStart, cut - entryStart);
+        bool const isReference = reference.find(':') != std::string::npos
+            && std::isdigit(static_cast<unsigned char>(reference.back()));
+        if (!isReference)
+        {
+            cut = section.find_first_of(",(\n", entryStart);
+            reference = std::string(Trim(std::string_view(section).substr(entryStart, cut - entryStart)));
+        }
+
+        if (!isReference && section.find("world drop", entryStart) != std::string::npos)
+            return "world drop";
+
+        std::size_t const lineEnd = section.find('\n', entryStart);
+        bool const many = section.find("\n- ", lineEnd) != std::string::npos;
+        return Acore::StringFormat("{}{}{}", label, isReference ? "[[" + reference + "]]" : reference,
+            many ? " and others" : "");
+    }
+
+    return "world drop or special source";
+}
+
 std::string ItemSources(Player* player, std::string_view query)
 {
     uint32 id = 0;
@@ -2661,6 +2733,16 @@ std::string DistanceText(Player* player, SpawnPoint const& point)
 
     return Acore::StringFormat(", {:.0f} yards {}", player->GetDistance(point.X, point.Y, point.Z),
         CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY()));
+}
+
+// For a row: "193 yd SW" from the player, or the place when it is on another map.
+std::string Near(Player* player, SpawnPoint const& point)
+{
+    if (point.Map != player->GetMapId())
+        return PlaceText(point);
+
+    return Acore::StringFormat("{:.0f} yd {}", player->GetDistance(point.X, point.Y, point.Z),
+        ShortDirection(CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY())));
 }
 
 // A top-level zone by area id or English name; several areas can share a name, a zone wins.
@@ -2920,7 +3002,8 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
             quest->GetTitle(), player->GetQuestLevel(quest), QuestTags(*quest), giver,
             DistanceText(player, offer.Where), place,
             DisplayRow(Acore::StringFormat("[[quest:{}]] - {} - {}", sorted[i].first,
-                offer.Object ? giver : Acore::StringFormat("[[npc:{}]]", offer.Giver), place)));
+                offer.Object ? std::string("from an object") : Acore::StringFormat("[[npc:{}]]", offer.Giver),
+                Near(player, offer.Where))));
     }
 
     return out;
@@ -3393,7 +3476,8 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
             continue;
         else if (teachable.count(spellId))
         {
-            now.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {})\n", label, spell->ReqLevel) });
+            now.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {}){}\n", label, spell->ReqLevel,
+                DisplayRow(Acore::StringFormat("[[spell:{}]] - {}", spellId, Money(spell->MoneyCost)))) });
             cost += spell->MoneyCost;
         }
         else if (spell->ReqLevel <= level)
@@ -3664,6 +3748,8 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         float       Distance = 0.0f;
         bool        Known = false;
         std::string Text;
+        std::string Master;
+        std::string Row;
 
         bool operator<(Node const& other) const { return Distance < other.Distance; }
     };
@@ -3685,7 +3771,12 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         Node entry;
         entry.Known = player->m_taxi.IsTaximaskNodeKnown(node->ID);
         entry.Distance = point.Map == player->GetMapId() ? player->GetDistance(point.X, point.Y, point.Z) : 0.0f;
-        entry.Text = Acore::StringFormat("- {} - {}{} - {}\n", FlightPointName(player, *node), PlaceText(point),
+        entry.Master = FlightMasterAt(player, *node);
+        entry.Row = Acore::StringFormat("{} - {} - {}", entry.Master.empty()
+                ? PlaceText(point)
+                : "[[" + entry.Master.substr(0, entry.Master.find(' ')) + "]] - " + node->name[LOCALE_enUS],
+            Near(player, point), entry.Known ? "known" : "not discovered");
+        entry.Text = Acore::StringFormat("- {} - {}{} - {}", FlightPointName(player, *node), PlaceText(point),
             DistanceText(player, point), entry.Known ? "known" : "NOT discovered yet");
         known += entry.Known;
         nodes.push_back(std::move(entry));
@@ -3703,8 +3794,9 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         "flight point through its flight master.\n",
         zone ? Acore::StringFormat("in {}", zone->area_name[LOCALE_enUS]) : std::string("on this continent"),
         nodes.size(), known);
+    // Rows are registered in the order shown, nearest first.
     for (std::size_t i = 0; i < std::min(nodes.size(), MaxFlightPointsListed); ++i)
-        out += nodes[i].Text;
+        out += nodes[i].Text + DisplayRow(nodes[i].Row) + "\n";
 
     if (nodes.size() > MaxFlightPointsListed)
         out += Acore::StringFormat("- ({} more further away; give a zone to see those)\n",
@@ -4137,10 +4229,23 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         for (std::size_t i = 0; i < std::min(drops.size(), MaxRareDrops); ++i)
             dropText += (dropText.empty() ? "; own drops: " : ", ") + drops[i].second;
 
-        rares.push_back({ creature->minlevel, Acore::StringFormat("- {} - level {}, {}{}{}{}\n", NpcRef(entry),
+        std::string rowDrops;
+        for (std::size_t i = 0; i < std::min<std::size_t>(drops.size(), 2); ++i)
+        {
+            // "[[item:1]] (Name, upgrade)" -> "[[item:1]] (upgrade)" for the row.
+            std::string const& drop = drops[i].second;
+            std::size_t const linkEnd = drop.find("]]") + 2;
+            std::size_t const comma = drop.rfind(", ");
+            rowDrops += (rowDrops.empty() ? " - drops " : ", ") + drop.substr(0, linkEnd)
+                + (comma != std::string::npos && comma > linkEnd ? " (" + drop.substr(comma + 2) : std::string());
+        }
+
+        rares.push_back({ creature->minlevel, Acore::StringFormat("- {} - level {}, {}{}{}{}{}\n", NpcRef(entry),
             LevelText(*creature), PlaceText(*first), DistanceText(player, *first),
             count > 1 ? Acore::StringFormat(" ({} possible spawn points)", count) : std::string(),
-            dropText.empty() ? std::string("; no uncommon or better drop of its own") : dropText) });
+            dropText.empty() ? std::string("; no uncommon or better drop of its own") : dropText,
+            DisplayRow(Acore::StringFormat("[[npc:{}]] - level {} - {}{}", entry, LevelText(*creature),
+                Near(player, *first), rowDrops))) });
     }
 
     if (rares.empty())
@@ -4512,7 +4617,10 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             NpcRef(entry), LevelText(*creature), CreatureTypeName(creature->type),
             pet.empty() ? std::string()
                         : Acore::StringFormat(" (tameable{}: {})", canTame ? "" : " only with exotic pets", pet),
-            count, busiest->first + ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y)) });
+            count, busiest->first + ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y))
+            + DisplayRow(Acore::StringFormat("[[npc:{}]] - level {} -{} - {}{}", entry, LevelText(*creature),
+                  ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y), busiest->first,
+                  pet.empty() ? std::string() : ", " + pet.substr(0, pet.find(','))) ) });
     }
 
     std::string const range = minLevel || maxLevel
@@ -5229,21 +5337,130 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name)
     return style;
 }
 
-void SetDisplayRows(bool enabled)
+void SetDisplayRows(bool)
 {
-    DisplayRows = enabled;
 }
 
 std::string RunTool(Player* player, std::string const& name, std::string const& argumentsJson);
 
-std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson, bool* usable)
+// The server does the selecting: of the entries a lookup lists (best or nearest first), the model
+// only gets to see the first few with a handle. The rest are counted, not shown.
+std::string KeepTopRows(std::string const& result)
+{
+    std::string out;
+    std::size_t shown = 0;
+    std::size_t hidden = 0;
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string_view const line = std::string_view(result).substr(start, end - start);
+        start = end + 1;
+        if (line.find(RowTag) != std::string_view::npos && ++shown > MaxRowsPerLookup)
+        {
+            ++hidden;
+            continue;
+        }
+
+        out.append(line);
+        out += '\n';
+    }
+
+    if (hidden)
+        out += Acore::StringFormat("({} more entries rank lower and are not shown. Answer from the ones above; if "
+            "the player wants others, call the lookup again with narrower arguments.)\n", hidden);
+
+    return out;
+}
+
+std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson, bool* usable,
+    std::vector<std::string>* rows)
 {
     LastLookupMissed = false;
+    ActiveRows = rows;
     std::string result = RunTool(player, name, argumentsJson);
+    ActiveRows = nullptr;
     if (usable)
         *usable = !LastLookupMissed;
 
-    return result;
+    return rows ? KeepTopRows(result) : result;
+}
+
+// Puts the finished lines in place of the handles the model wrote. A line that is just a handle,
+// optionally followed by a few words ("R3: best for your gear"), becomes that entry's line; a handle
+// inside a sentence becomes the entry's link. A handle that does not exist takes its line with it.
+std::string ExpandRows(std::string_view text, std::vector<std::string> const& rows)
+{
+    if (rows.empty())
+        return std::string(text);
+
+    auto const handleAt = [&](std::string_view from, std::size_t& length) -> std::string const*
+    {
+        if (from.size() < 2 || from[0] != 'R' || !std::isdigit(static_cast<unsigned char>(from[1])))
+            return nullptr;
+
+        length = 1;
+        std::size_t index = 0;
+        while (length < from.size() && std::isdigit(static_cast<unsigned char>(from[length])) && index < 100000)
+            index = index * 10 + (from[length++] - '0');
+
+        static std::string const missing;
+        if (length < from.size() && IsWordChar(from[length]))
+            return nullptr;
+
+        return index >= 1 && index <= rows.size() ? &rows[index - 1] : &missing;
+    };
+
+    std::string out;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        bool const hasBreak = end < text.size();
+        std::string_view const line = text.substr(start, end - start);
+        start = end + 1;
+
+        std::string_view trimmed = Trim(line);
+        if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' ')
+            trimmed = Trim(trimmed.substr(2));
+
+        std::size_t length = 0;
+        if (std::string const* row = handleAt(trimmed, length))
+        {
+            // The whole line is an entry.
+            if (row->empty())
+                continue;
+
+            std::string_view note = Trim(trimmed.substr(length));
+            while (!note.empty() && (note.front() == ':' || note.front() == '-' || note.front() == ','))
+                note = Trim(note.substr(1));
+
+            out += *row;
+            if (!note.empty())
+                out += " - " + std::string(note);
+        }
+        else
+            for (std::size_t i = 0; i < line.size();)
+            {
+                std::string const* row = (i == 0 || !IsWordChar(line[i - 1])) ? handleAt(line.substr(i), length)
+                                                                              : nullptr;
+                if (!row)
+                {
+                    out += line[i++];
+                    continue;
+                }
+
+                // In a sentence only the entry's link fits.
+                std::size_t const linkEnd = row->compare(0, 2, "[[") == 0 ? row->find("]]") : std::string::npos;
+                if (linkEnd != std::string::npos)
+                    out.append(*row, 0, linkEnd + 2);
+
+                i += length;
+            }
+
+        if (hasBreak)
+            out += '\n';
+    }
+
+    return out;
 }
 
 std::string RunTool(Player* player, std::string const& name, std::string const& argumentsJson)

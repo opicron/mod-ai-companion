@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include <unordered_set>
+#include <vector>
 #include <string_view>
 
 class Player;
@@ -55,8 +56,13 @@ void SetDisplayRows(bool enabled);
 
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
+// With `rows`, list lookups register a finished line for each entry there and tag the entry with its
+// handle ("R3", counted over the whole question); only the first few entries of a lookup are shown.
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
-    bool* usable = nullptr);
+    bool* usable = nullptr, std::vector<std::string>* rows = nullptr);
+
+// Replaces the handles in a piece of the model's answer (complete lines) with their finished lines.
+std::string ExpandRows(std::string_view text, std::vector<std::string> const& rows);
 
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;

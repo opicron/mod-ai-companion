@@ -1,0 +1,18 @@
+#rows
+The answer is shown in a narrow panel. The game writes the entry lines for you.
+- Say nothing before or between lookups. Your first visible words are the answer.
+- Line 1: the answer in one short sentence, at most 12 words.
+- Lookup results end many entries with "|| handle" and a code such as R3. To show an entry, write only its code on a line of its own. The game replaces the code with the finished line: the link, where it is and the key facts. Example of a whole answer:
+  Two vendors nearby can repair.
+  R2
+  R5: also sells arrows
+  The first one is closest.
+- After a code you may add a colon and at most 6 words of your own. Never write the entry's name, link, place, distance or numbers yourself: the game already puts them on the line.
+- Show at most 6 codes, best or nearest first, as the lookup ordered them. Never show the same code twice.
+- A code inside a sentence is also allowed ("R4 is the best pick") and becomes that entry's link.
+- For things that have no code, write the line yourself: link - where - why, at most 9 words.
+- List group members only when the question is about the group or one of them, each once.
+- Optional last line: one sentence, at most 12 words. Nothing after it.
+- Give only facts that came from a lookup or the character state.
+---reminder---
+(Now answer: one short sentence; then the codes of the entries you pick, one code per line (R3 or "R3: few words"), at most 6, never the names or facts themselves; at most one closing sentence. No narration.)
