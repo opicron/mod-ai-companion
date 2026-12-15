@@ -181,11 +181,9 @@ std::string_view NextField(std::string_view& rest)
 nlohmann::json BuildMessages(Config const& config, Session const& session, std::string const& snapshot,
     std::string const& question, std::string const& styleRules)
 {
-    // The style goes last: what stands closest to the question is what this kind of model follows best.
     nlohmann::json messages = nlohmann::json::array();
     messages.push_back({ { "role", "system" },
                          { "content", config.systemPrompt + "\n\n" + ToolInstructions() + GuideIndex()
-                                          + "\n\nCharacter state:\n" + snapshot
                                           + (styleRules.empty() ? std::string()
                                                  : "\n\nHow to write your answer:\n" + styleRules) } });
     for (ChatTurn const& turn : session.History)
@@ -194,7 +192,14 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
         messages.push_back({ { "role", "assistant" }, { "content", turn.Answer } });
     }
 
-    messages.push_back({ { "role", "user" }, { "content", question } });
+    // The character state travels with the question, after the earlier exchanges. Only this one
+    // copy is ever sent: the history keeps the bare questions, so the request does not grow with
+    // it. In the system prompt it lost against the model's own earlier answers: asked "what about
+    // now?" after a bot joined, it repeated the old group instead of reading the new state.
+    messages.push_back({ { "role", "user" },
+                         { "content", "Character state right now (fresh with this message; it replaces whatever "
+                                      "earlier messages said about the character, group, gear, quests or "
+                                      "location):\n" + snapshot + "\nQuestion: " + question } });
     return messages;
 }
 
