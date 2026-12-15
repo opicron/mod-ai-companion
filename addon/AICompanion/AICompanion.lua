@@ -88,6 +88,9 @@ local placeNames = {}
 
 local frame, scroll, child, input, button, measure
 local blocks = {}
+-- "AI:" labels beside answers, one per answer shown.
+local labels = {}
+local AI_LABEL = COLOR_AI .. "AI:|r"
 local needsScroll = false
 -- True while the view should follow new text. Scrolling up to read turns it
 -- off; scrolling back to the end, or asking something, turns it on again.
@@ -261,6 +264,48 @@ local function UpdateCompare()
     end
 end
 
+-- Link tooltips sit diagonally off the cursor, about 1 cm away: above-left by
+-- default, below-right when above-left would run off the screen. Placed by
+-- hand each frame instead of ANCHOR_CURSOR, whose clamping at the screen edge
+-- slides the tooltip over the text being pointed at.
+local TOOLTIP_GAP_PIXELS = 38 -- 1 cm at 96 dpi
+
+local function CursorGap()
+    local physHeight = tonumber((GetCVar("gxResolution") or ""):match("%d+x(%d+)"))
+    local uiHeight = GetScreenHeight() * UIParent:GetEffectiveScale()
+    if not physHeight or physHeight <= 0 then
+        physHeight = uiHeight
+    end
+    return TOOLTIP_GAP_PIXELS * uiHeight / physHeight
+end
+
+local function PlaceLinkTooltip()
+    local tip = GameTooltip
+    local scale = tip:GetEffectiveScale()
+    local x, y = GetCursorPosition()
+    x, y = x / scale, y / scale
+    local gap = CursorGap() / scale
+    local uiScale = UIParent:GetEffectiveScale() / scale
+    local screenW, screenH = GetScreenWidth() * uiScale, GetScreenHeight() * uiScale
+    local w, h = tip:GetWidth(), tip:GetHeight()
+    -- How far each placement would stick out past the screen edges.
+    local overAboveLeft = math.max(0, w + gap - x) + math.max(0, y + gap + h - screenH)
+    local overBelowRight = math.max(0, x + gap + w - screenW) + math.max(0, h + gap - y)
+    local left, bottom
+    if overAboveLeft <= overBelowRight then
+        left, bottom = x - gap - w, y + gap
+    else
+        left, bottom = x + gap, y - gap - h
+    end
+    -- A corner that fits neither way is pushed in along one edge only, so the
+    -- other edge still keeps the gap and the cursor stays uncovered.
+    left = math.min(math.max(left, 0), math.max(screenW - w, 0))
+    bottom = math.min(math.max(bottom, 0), math.max(screenH - h, 0))
+    tip:ClearAllPoints()
+    -- Offsets are in the tooltip's own scale, the units used throughout here.
+    tip:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", left, bottom)
+end
+
 local function OnLinkEnter(self, link)
     if GetTime() - lastScrollTime < 0.3 then
         -- Not shown while the text is moving, but remembered: the client reports
@@ -273,7 +318,7 @@ local function OnLinkEnter(self, link)
     hoverOwner = self
     hoverLink = link
     HideCompare()
-    GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+    GameTooltip:SetOwner(self, "ANCHOR_NONE")
     local npcId = link:match("^aicnpc:(%d+)")
     local dungeonId = link:match("^aicdgn:(%d+)")
     local placeZoneId, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
@@ -336,6 +381,7 @@ local function OnLinkEnter(self, link)
         GameTooltip:AddLine("Alt-click to travel there", 0.5, 1, 0.5)
     end
     GameTooltip:Show()
+    PlaceLinkTooltip()
 end
 
 local function HideLinkTooltip()
@@ -370,9 +416,10 @@ local function UpdatePendingTooltip()
     if pendingLink and GetItemInfo(pendingLink) then
         local link, owner = pendingLink, pendingOwner
         pendingLink, pendingOwner = nil, nil
-        GameTooltip:SetOwner(owner, "ANCHOR_CURSOR")
+        GameTooltip:SetOwner(owner, "ANCHOR_NONE")
         GameTooltip:SetHyperlink(link)
         GameTooltip:Show()
+        PlaceLinkTooltip()
         HideCompare() -- UpdateCompare reopens them for the item now shown
     end
 end
@@ -456,8 +503,16 @@ local function Relayout()
     local width = child:GetWidth()
     local total = 0
     local used = 0
+    local labelsUsed = 0
+    -- Answers hang to the right of their "AI:" label, every line of them,
+    -- wrapped ones included.
     measure:SetWidth(width)
+    measure:SetText(AI_LABEL)
+    local answerIndent = math.ceil(measure:GetStringWidth()) + 6
     for _, entry in ipairs(state.entries) do
+        local indent = entry.answer and answerIndent or 0
+        local needsLabel = entry.answer and not entry.continued
+        measure:SetWidth(width - indent)
         local text = entry.prefix .. entry.text
         if entry.streaming then
             text = text .. COLOR_NOTE .. "_|r"
@@ -481,18 +536,36 @@ local function Relayout()
                 local height = math.max(measure:GetHeight(), 12) + 2
 
                 block:ClearAllPoints()
-                block:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -total)
-                block:SetWidth(width)
+                block:SetPoint("TOPLEFT", child, "TOPLEFT", indent, -total)
+                block:SetWidth(width - indent)
                 block:SetHeight(height)
                 block:SetText(line)
                 block.shownText = line
                 block:Show()
+                if needsLabel then
+                    needsLabel = false
+                    labelsUsed = labelsUsed + 1
+                    local label = labels[labelsUsed]
+                    if not label then
+                        label = child:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
+                        label:SetJustifyH("LEFT")
+                        labels[labelsUsed] = label
+                    end
+                    ApplyFont(label)
+                    label:ClearAllPoints()
+                    label:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -total)
+                    label:SetText(AI_LABEL)
+                    label:Show()
+                end
                 total = total + height
             end
         end
     end
     for i = used + 1, #blocks do
         blocks[i]:Hide()
+    end
+    for i = labelsUsed + 1, #labels do
+        labels[i]:Hide()
     end
     measure:SetText("")
     child:SetHeight(math.max(total, 1))
@@ -559,6 +632,7 @@ local function RetractAnswer()
             table.insert(kept, entry)
         elseif AICompanionDB.debug and entry.text ~= "" then
             entry.prefix = entry.continued and "" or (COLOR_NOTE .. "(model) |r")
+            entry.answer = nil
             entry.streaming = nil
             entry.answerId = nil
             table.insert(kept, entry)
@@ -582,7 +656,8 @@ end
 local function AppendAnswer(text)
     ClearStatus()
     if not current then
-        current = AddEntry(COLOR_AI .. "Companion:|r ", "")
+        current = AddEntry("", "")
+        current.answer = true
         current.streaming = true
         current.answerId = state.activeId
     end
@@ -599,6 +674,7 @@ local function AppendAnswer(text)
             current.text = head
             current.streaming = nil
             current = AddEntry("", tail, true)
+            current.answer = true
             current.streaming = true
             current.answerId = state.activeId
         end
@@ -1094,6 +1170,10 @@ local function CreateUI()
         end
         UpdatePendingTooltip()
         ResumeLinkTooltip()
+        if hoverOwner and GameTooltip:IsOwned(hoverOwner) then
+            -- Follows the cursor along the link, as ANCHOR_CURSOR did.
+            PlaceLinkTooltip()
+        end
         UpdateCompare()
         if needsScroll then
             needsScroll = false
@@ -1160,8 +1240,16 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             memberInfo = db.memberInfo or memberInfo
             placeNames = db.placeNames or placeNames
             for _, saved in ipairs(db.transcript) do
-                table.insert(state.entries,
-                    { prefix = saved.prefix, text = saved.text, continued = saved.continued })
+                local entry = { prefix = saved.prefix, text = saved.text, continued = saved.continued,
+                    answer = saved.answer }
+                -- Saved before answers got the "AI:" label; continued parts follow their start.
+                if entry.prefix and entry.prefix:find("Companion:|r", 1, true) then
+                    entry.prefix, entry.answer = "", true
+                elseif entry.continued and state.entries[#state.entries]
+                    and state.entries[#state.entries].answer and saved.answer == nil then
+                    entry.answer = true
+                end
+                table.insert(state.entries, entry)
             end
             if db.atEnd == false and db.scrollOffset then
                 stickToEnd = false
@@ -1178,7 +1266,8 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             for _, entry in ipairs(state.entries) do
                 if entry ~= statusEntry then
                     table.insert(db.transcript,
-                        { prefix = entry.prefix, text = entry.text, continued = entry.continued })
+                        { prefix = entry.prefix, text = entry.text, continued = entry.continued,
+                            answer = entry.answer })
                 end
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
