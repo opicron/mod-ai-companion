@@ -16,6 +16,26 @@ It works for any AzerothCore server, and it is especially at home on one with [p
 
 ---
 
+## What it looks like
+
+**"Can my party do Zul'Farrak, and what is worth getting there for me?"** The answer comes from the dungeon's real boss levels and loot tables, and every item is judged against what the character is wearing.
+
+![The companion answering a dungeon question with item, NPC and dungeon links](screenshots/dungeon-and-loot.jpg)
+
+**"Where is the nearest repair vendor, and where do I hand in my quests?"** Distance, direction and a map location you can click, plus where each finished quest goes.
+
+![The companion pointing to the nearest repair vendor and the quest turn-ins](screenshots/nearby-and-quests.jpg)
+
+**"What quests can I pick up around here?"** Only quests this character is actually eligible for, with who gives them and where.
+
+![A list of available quests with quest giver and location links](screenshots/available-quests.jpg)
+
+**Make it yours.** Font, size, opacity and scale, in the normal Interface options.
+
+![The addon's options panel](screenshots/options.jpg)
+
+---
+
 ## What you get out of it
 
 **You stop alt-tabbing.** Items, quests, NPCs, vendors, trainers, dungeons, professions: one place to ask, without leaving the game or breaking your concentration.

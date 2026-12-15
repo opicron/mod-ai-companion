@@ -769,7 +769,8 @@ local function CreateOptions()
     hint:SetText("The panel can also be resized by dragging its bottom-right corner.")
 
     local refreshers = {}
-    local y = -76
+    -- The options window gives a panel about 410 pixels of height; the rows below are spaced to fit.
+    local y = -84
 
     local function AddSlider(key, label, low, high, step, suffix)
         local name = "AICompanionOption_" .. key
@@ -796,7 +797,7 @@ local function CreateOptions()
             slider:SetValue(db[key])
             ShowValue(db[key])
         end)
-        y = y - 46
+        y = y - 38
     end
 
     AddSlider("fontSize", "Font size", 8, 24, 1, "")
@@ -807,8 +808,8 @@ local function CreateOptions()
     AddSlider("scrollStep", "Scroll speed", 10, 200, 10, " px")
 
     local fontButton = CreateFrame("Button", "AICompanionOption_font", panel, "UIPanelButtonTemplate")
-    fontButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
-    fontButton:SetWidth(220)
+    fontButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y + 8)
+    fontButton:SetWidth(180)
     fontButton:SetHeight(22)
     fontButton:SetScript("OnClick", function(self)
         db.font = db.font % #FONTS + 1
@@ -818,7 +819,8 @@ local function CreateOptions()
     table.insert(refreshers, function()
         fontButton:SetText("Font: " .. (FONTS[db.font] or FONTS[1]).name)
     end)
-    y = y - 34
+    local buttonRow = y + 8
+    y = y - 22
 
     local debugBox = CreateFrame("CheckButton", "AICompanionOption_debug", panel,
         "InterfaceOptionsCheckButtonTemplate")
@@ -830,7 +832,7 @@ local function CreateOptions()
     table.insert(refreshers, function()
         debugBox:SetChecked(db.debug)
     end)
-    y = y - 34
+    y = y - 26
 
     local keepBox = CreateFrame("CheckButton", "AICompanionOption_keep", panel,
         "InterfaceOptionsCheckButtonTemplate")
@@ -842,11 +844,10 @@ local function CreateOptions()
     table.insert(refreshers, function()
         keepBox:SetChecked(db.keepTranscript)
     end)
-    y = y - 34
 
     local resetButton = CreateFrame("Button", "AICompanionOption_reset", panel, "UIPanelButtonTemplate")
-    resetButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y)
-    resetButton:SetWidth(220)
+    resetButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 210, buttonRow)
+    resetButton:SetWidth(200)
     resetButton:SetHeight(22)
     resetButton:SetText("Reset size, font and position")
     resetButton:SetScript("OnClick", function()
