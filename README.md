@@ -18,7 +18,7 @@ It works with the language model you choose: a hosted provider with an API key, 
 - **It knows where you are.** "Nearest repair vendor" comes with distance and direction.
 - **Your party counts.** "Can we do Zul'Farrak?" gets a real answer, bots included.
 - **Teach it your server.** Drop a text file about your rules or commands in a folder and it reads it.
-- **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it.
+- **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it, and the server tidies every answer: no repeated names, no duplicate lines.
 - **It looks, but does not touch.** It never sells, equips or abandons anything.
 
 ## Examples
@@ -41,7 +41,7 @@ More things to ask:
 - *Which of my quests are my bots missing?*
 - *What comes after this quest, and how many steps are left?*
 - *What do I learn at level 40?*
-- *Which flight points am I missing here?*
+- *Which flight points am I missing here? How do I get to Booty Bay?*
 - *How do I gain reputation with Timbermaw Hold?*
 - *Where can I mine tin around here? Where can I tame a cat?*
 - *Where should I level next?*
@@ -108,7 +108,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `lookup_dungeon` | Group size, enemy levels, bosses, entry requirements. |
 | `profession_info` | Your recipes, reagents, and what you can craft now. |
 | `party_status` | Bag space, durability and quest differences of your group. |
-| `flight_paths` | Your faction's flight points, known or not yet discovered. |
+| `flight_paths` | Your faction's flight points, known or not, and the flights to take to a town. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
 | `zone_info` | A zone's level range and the zones that fit your level. |
 | `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame. |
@@ -176,6 +176,8 @@ Three styles are included in [`styles/`](styles):
 | `AICompanion.TimeoutSeconds` | `30` | Give up on one model call after this long. |
 | `AICompanion.RequestDeadlineSeconds` | `120` | The longest one question may take in total. |
 | `AICompanion.Retries` | `2` | Repeats after a timeout, rate limit or server error. |
+| `AICompanion.Thinking` | `0` | Let the model reason before replying (vLLM and similar). Slower, but it follows the answer format better. |
+| `AICompanion.ThinkingTokens` | `1500` | Extra reply tokens while thinking is on. |
 | `AICompanion.Workers` | `2` | Questions answered at the same time. |
 | `AICompanion.MaxQueue` | `8` | Questions allowed to wait. |
 | `AICompanion.HistoryTurns` | `6` | Earlier exchanges remembered per player. |

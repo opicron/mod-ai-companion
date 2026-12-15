@@ -19,6 +19,8 @@ struct Config
     uint32_t    timeoutSeconds = 30;
     uint32_t    deadlineSeconds = 120;
     uint32_t    retries = 2;
+    bool        thinking = false;
+    uint32_t    thinkingTokens = 1500;
     uint32_t    workers = 2;
     uint32_t    maxQueue = 8;
     uint32_t    flushIntervalMs = 200;

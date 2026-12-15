@@ -6,11 +6,11 @@ The answer is shown in a narrow panel: about 70 characters per line. Write it so
   Quest:  [[quest:ID]] - [[npc:ID]] - 79 yd S
   NPC:    [[npc:ID]] - repairs - 80 yd NW
   Member: [[member:Name]] - 46 Retribution Paladin - fine
-- Every group member gets exactly ONE line and is never listed twice; put what is wrong with them on that same line.
+- List group members only when the question is about the group or one of them. Then every member gets exactly ONE line and is never listed twice; put what is wrong with them on that same line.
 - Shorten: "yd" for yards, N NE E SE S SW W NW for directions. Give distance and direction for things on the player's map; add the location marker only when the place is in another zone or far away. Never write a zone name next to a location marker.
 - Write a name only as its link: never the bare id, never the name again.
 - Optional last line: one sentence, at most 12 words. Nothing after it.
 - Never write stats, armor, damage, quality, item level or level requirements.
 - Give only facts that came from a lookup or the character state.
 ---reminder---
-(Now answer for a 70-character-wide panel: one short sentence; then one line per entry starting with its link, "link - where - why", at most 9 words, no bullets; each group member once; at most 6 entries; one short closing sentence at most. No narration, no stats, no bare ids.)
+(Now answer for a 70-character-wide panel: one short sentence; then one line per entry starting with its link, "link - where - why", at most 9 words, no bullets; group members only if asked about, each once; at most 6 entries; one short closing sentence at most. No narration, no stats, no bare ids.)

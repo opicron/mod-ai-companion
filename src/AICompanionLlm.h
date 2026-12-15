@@ -55,6 +55,10 @@ struct StreamResult
     uint32_t PromptTokens = 0;
     uint32_t CachedTokens = 0;
     uint32_t CompletionTokens = 0;
+
+    // How much reasoning the model sent in a field of its own, in bytes. It is not kept or shown;
+    // the number tells whether the model reasoned at all.
+    uint32_t ReasoningBytes = 0;
 };
 
 // Sends `body` (an OpenAI chat-completions request with "stream": true) and

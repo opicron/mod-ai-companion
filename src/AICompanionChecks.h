@@ -46,7 +46,8 @@ private:
 bool IsTransientStatus(int status);
 
 // The request field an HTTP 400/422 error body rejects as unsupported, one of "temperature",
-// "max_tokens" or "stream_options", or empty when the error is about something else.
+// "max_tokens", "stream_options" or "chat_template_kwargs", or empty when the error is about
+// something else.
 std::string RejectedParameter(std::string_view errorBody);
 
 // What is wrong with a tool call's arguments according to that tool's "parameters" schema, written

@@ -69,6 +69,7 @@ constexpr std::size_t MaxReasonBytes = 150;
 constexpr uint32 MaxRounds = 6;
 constexpr uint32 MinRoundSeconds = 3; // with less time left than this a model call is not started
 constexpr uint32 MaxRetryPause = 10;  // seconds
+constexpr uint32 MaxLookupsPerQuestion = 8;
 constexpr std::size_t MaxToolResultBytes = 64000;
 
 struct Job
@@ -96,6 +97,10 @@ struct Job
 
     // Lookups of this request that could not be carried out, as name + arguments. World thread only.
     std::unordered_set<std::string> FailedLookups;
+    uint32 LookupCount = 0;
+
+    // The line rules' memory for the answer being streamed. World thread only.
+    LineTidier Tidy;
 
     // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
     // world thread only after the job is done.
@@ -108,6 +113,7 @@ struct Job
     uint32      PromptTokens = 0;
     uint32      CachedTokens = 0;
     uint32      CompletionTokens = 0;
+    uint32      ReasoningBytes = 0;
 };
 
 struct ChatTurn
@@ -432,7 +438,8 @@ void RunJob(Job& job)
     bool retriedEmpty = false;
     bool continued = false;
     bool grown = false;
-    uint32 maxTokens = config.maxTokens;
+    // A model that reasons first spends reply tokens on it, so it gets more of them.
+    uint32 maxTokens = config.maxTokens + (config.thinking ? config.thinkingTokens : 0);
     Clock::time_point const deadline = Clock::now() + std::chrono::seconds(config.deadlineSeconds);
 
     for (uint32 round = 0; round < MaxRounds; ++round)
@@ -446,6 +453,11 @@ void RunJob(Job& job)
             { "temperature", config.temperature }
         };
 
+        // Reasoning before answering is a switch in the chat template of servers such as vLLM. The
+        // reasoning itself comes back in a field of its own and is never shown.
+        if (config.thinking)
+            body["chat_template_kwargs"] = { { "enable_thinking", true } };
+
         // The last round gets no tools, so the model has to answer with what it has.
         if (!lastRound && tools.is_array())
             body["tools"] = tools;
@@ -455,9 +467,11 @@ void RunJob(Job& job)
                 { "content", "(system note: no more lookups are available for this question. Give your final "
                              "answer now from the results above, and say plainly what you could not find.)" } });
 
-        // Until a lookup has been made the text may be an answer from memory: keep it back and
-        // check it first. Later rounds stream straight to the player.
-        bool const held = !verified && !checkedOnce && !lastRound;
+        // Until a lookup has returned something usable, a round is kept back until it is over: its
+        // text may be an answer from memory, to be checked first, or words said before a lookup,
+        // which are not shown. After that the text is passed on as it arrives, line by line.
+        bool const held = !verified;
+        bool const check = held && !checkedOnce && !lastRound;
         {
             std::lock_guard<std::mutex> guard(job.Sink.Mutex);
             job.Sink.Hold = held;
@@ -481,6 +495,7 @@ void RunJob(Job& job)
             job.PromptTokens += result.PromptTokens;
             job.CachedTokens += result.CachedTokens;
             job.CompletionTokens += result.CompletionTokens;
+            job.ReasoningBytes += result.ReasoningBytes;
             if (job.Sink.Cancel.load() || result.Error.empty() || !result.Transient || attempt >= config.retries
                 || (!held && !result.Content.empty()))
                 break;
@@ -538,7 +553,7 @@ void RunJob(Job& job)
                 continue;
             }
 
-            if (held)
+            if (check)
             {
                 checkedOnce = true;
                 std::string const problem = UnbackedAnswerProblem(result.Content, ShownText(job.Messages));
@@ -553,10 +568,9 @@ void RunJob(Job& job)
                               "answer. If no lookup is needed, answer directly without announcing one.)" } });
                     continue;
                 }
-
-                ReleaseHeld(job, true);
             }
 
+            ReleaseHeld(job, true);
             sawContent = sawContent || !result.Content.empty();
 
             // Cut off in the middle of the answer: let the model carry on where it stopped.
@@ -574,11 +588,14 @@ void RunJob(Job& job)
             break;
         }
 
-        // Lookups follow, so whatever was said before them is narration, not an answer.
-        if (held)
-            ReleaseHeld(job, true);
-
-        sawContent = sawContent || !result.Content.empty();
+        // Lookups follow, so whatever was held back before them ("Let me check...") is not an answer
+        // and is not shown. Text that was already passed on ends its line here.
+        ReleaseHeld(job, false);
+        if (!held && !result.Content.empty() && result.Content.back() != '\n')
+        {
+            std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+            job.Sink.Pending += "\n";
+        }
 
         nlohmann::json requested = nlohmann::json::array();
         for (ToolCall const& call : result.ToolCalls)
@@ -617,12 +634,6 @@ void RunJob(Job& job)
             job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + "\n\n"
                 + job.Style.Reminder;
 
-        // Text written before a lookup and the text after it would otherwise run together.
-        if (!result.Content.empty() && result.Content.back() != '\n')
-        {
-            std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-            job.Sink.Pending += "\n\n";
-        }
     }
 
     ReleaseHeld(job, true);
@@ -680,7 +691,10 @@ void ServeTools(Player* player, Session& session, Job& job)
             + TakeEscapedPiece(call.Name + " " + call.Arguments, offset, MaxReasonBytes, true));
         // The same lookup that already failed in this request would fail again: say so instead.
         std::string const key = call.Name + "\n" + call.Arguments;
-        if (job.FailedLookups.count(key))
+        if (++job.LookupCount > MaxLookupsPerQuestion)
+            call.Result = Acore::StringFormat("Not run: this question has used its {} lookups. Answer now from "
+                "what you have, and say what is still unknown.", MaxLookupsPerQuestion);
+        else if (job.FailedLookups.count(key))
         {
             call.Usable = false;
             call.Result = "This exact lookup was already tried for this question and found nothing, so it was not "
@@ -797,6 +811,7 @@ void WriteEvalRecord(Config const& config, Player* player, Job const& job, Sessi
 
     // What the player would see: the reply with every known name turned into a link marker.
     std::size_t consumed = 0;
+    std::string const shown = Linkify(session.Reply, session.Links, true, consumed);
     nlohmann::json const record = {
         { "character", player->GetName() },
         { "style", job.Style.Name },
@@ -805,9 +820,11 @@ void WriteEvalRecord(Config const& config, Player* player, Job const& job, Sessi
         { "rounds", job.Rounds },
         { "checks", job.Checks },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
-                     { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens } } },
+                     { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
+                     { "reasoning_bytes", job.ReasoningBytes } } },
         { "reply_raw", session.Reply },
-        { "reply_shown", Linkify(session.Reply, session.Links, true, consumed) },
+        { "reply_shown", shown },
+        { "reply_final", PlainAnswer(shown) },
         { "seconds", std::chrono::duration<double>(Clock::now() - job.Started).count() },
         { "error", error }
     };
@@ -846,9 +863,22 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         error = job.Sink.Error;
     }
 
-    std::size_t linked = 0;
-    session.Outbox += Linkify(session.Raw, session.Links, done, linked);
-    session.Raw.erase(0, linked);
+    // Links and the line rules (duplicate entries, repeated names) work on whole lines, so the answer
+    // goes out line by line: everything up to the last line break, and the rest once it is complete.
+    std::size_t const lineEnd = session.Raw.rfind('\n');
+    std::size_t const ready = done ? session.Raw.size() : lineEnd == std::string::npos ? 0 : lineEnd + 1;
+    if (ready)
+    {
+        std::size_t linked = 0;
+        session.Outbox += Linkify(std::string_view(session.Raw).substr(0, ready), session.Links, true, linked,
+            &job.Tidy);
+        session.Raw.erase(0, ready);
+    }
+
+    if (done)
+        while (!session.Outbox.empty() && session.Outbox.back() == '\n')
+            session.Outbox.pop_back();
+
     session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done));
     if (!done || !session.Outbox.empty())
         return true;
@@ -873,8 +903,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         if (config.debug)
             LOG_INFO("module.aicompanion", "mod-ai-companion: usage for {}: {} model call(s), {} prompt tokens "
-                "({} cached), {} completion tokens, {:.1f} s", player->GetName(), job.ModelCalls, job.PromptTokens,
-                job.CachedTokens, job.CompletionTokens,
+                "({} cached), {} completion tokens, {} bytes of reasoning, {:.1f} s", player->GetName(),
+                job.ModelCalls, job.PromptTokens, job.CachedTokens, job.CompletionTokens, job.ReasoningBytes,
                 std::chrono::duration<double>(Clock::now() - job.Started).count());
 
         if (config.historyTurns)

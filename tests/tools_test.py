@@ -33,8 +33,8 @@ def console(command):
     return html.unescape(re.sub(r"<[^>]*>", " ", text)).strip()
 
 
-def tool(name, **arguments):
-    return console(".aicompanion tool %s %s %s" % (CHARACTER, name, json.dumps(arguments)))
+def tool(tool_name, arguments):
+    return console(".aicompanion tool %s %s %s" % (CHARACTER, tool_name, json.dumps(arguments)))
 
 
 # (what is tested, tool, arguments, patterns that must all be found, patterns that must not be)
@@ -80,8 +80,25 @@ CASES = [
         [r"Herbalism \("]),
     ("fishing level", "gathering_spots", {"zone": "Stranglethorn Vale", "kind": "fishing"}, [r"Fishing \("], []),
     ("bad gathering kind says so", "gathering_spots", {"zone": "Elwynn Forest", "kind": "gems"},
-        [r"kind must be"], []),
+        [r"Allowed: herbs, ore, fishing"], []),
     ("rares in a zone", "rare_spawns", {"zone": "Elwynn Forest"}, [r"npc:\d+", r"(?i)rare"], []),
+    ("quest chain has numbered stages", "quest_chain", {"query": "The Defias Brotherhood"},
+        [r"linked stages", r"(?m)^1\. quest:\d+", r"(?m)^2\. quest:\d+"], []),
+    ("quest chain, unknown quest", "quest_chain", {"query": "zzqqxx"}, [r"No quest name contains"], []),
+    ("zone creatures by level", "zone_creatures", {"zone": "Elwynn Forest", "min_level": 5, "max_level": 10},
+        [r"npc:\d+", r"level \d+", r"spawn points"], []),
+    ("tameable creatures show the pet family", "zone_creatures", {"zone": "Elwynn Forest", "tameable": True},
+        [r"tameable", r"(?i)wolf|boar|bear|spider"], []),
+    ("zone overview", "zone_info", {"zone": "Westfall"}, [r"Westfall: levels \d+ to \d+", r"Flight points"], []),
+    ("zones for a level", "zone_info", {"level": 35}, [r"Zones with areas around level 35", r"levels \d+ to \d+"],
+        []),
+    ("spell by name", "lookup_spell", {"query": "Fireball"}, [r"spell:\d+ Fireball", r"Mage trainer spell"], []),
+    ("a talent is called a talent", "lookup_spell", {"query": "Mortal Strike"}, [r"Warrior talent"], []),
+    ("unknown spell says so", "lookup_spell", {"query": "zzqqxx"}, [r"No class spell or talent"], []),
+    ("fishing lists catches", "gathering_spots", {"zone": "Elwynn Forest", "kind": "fishing"}, [r"item:\d+"], []),
+    ("made-up argument is refused", "lookup_item", {"query": "Hearthstone", "colour": "blue"},
+        [r"has no argument", r"Nothing was looked up"], []),
+    ("value outside the list is refused", "find_nearby", {"role": "wizard"}, [r"Allowed:"], []),
     ("unknown tool says so", "no_such_tool", {}, [r"There is no tool named"], []),
 ]
 
@@ -91,7 +108,7 @@ def main():
     print("self-test:", probe.splitlines()[-1] if probe else "(no reply)")
     failures = 0 if "checks passed" in probe and "FAILED" not in probe else 1
     for what, name, arguments, wanted, unwanted in CASES:
-        result = tool(name, **arguments)
+        result = tool(name, arguments)
         problems = [p for p in wanted if not re.search(p, result)]
         problems += ["unexpected " + p for p in unwanted if re.search(p, result)]
         if "is not online" in result:

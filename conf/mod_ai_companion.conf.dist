@@ -77,6 +77,24 @@ AICompanion.RequestDeadlineSeconds = 120
 #     Default:     2
 AICompanion.Retries = 2
 
+# AICompanion.Thinking
+#     Description: Let the model reason before each reply, on servers that
+#                  switch this per request through the chat template (vLLM
+#                  and others; sent as chat_template_kwargs.enable_thinking).
+#                  The reasoning is never shown to the player. Answers get
+#                  slower and use more tokens; whether they get better
+#                  depends on the model, so measure it. A server that does
+#                  not know the field is asked again without it.
+#     Default:     0
+AICompanion.Thinking = 0
+
+# AICompanion.ThinkingTokens
+#     Description: Extra reply tokens allowed on top of MaxTokens while
+#                  Thinking is on, because the reasoning uses them up.
+#     Range:       0 - 16000
+#     Default:     1500
+AICompanion.ThinkingTokens = 1500
+
 # AICompanion.Workers
 #     Description: Number of worker threads doing HTTP. This is the number of
 #                  replies that can stream at the same time. Read at startup only.

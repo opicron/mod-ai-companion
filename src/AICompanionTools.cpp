@@ -32,6 +32,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -98,6 +99,12 @@ constexpr std::size_t MaxRaresListed = 40;
 constexpr std::size_t MaxChainStages = 40;
 constexpr std::size_t MaxZoneCreatures = 60;
 constexpr std::size_t MaxFishListed = 15;
+constexpr std::size_t MaxSourceHints = 8;   // item rows of find_items that also say where the item comes from
+constexpr std::size_t MaxSourceHintBytes = 170;
+constexpr std::size_t MinRepeatedNameBytes = 3;
+constexpr std::size_t MaxAnswerEntries = 8;  // entry lines of an answer; more are cut
+constexpr std::size_t MaxRareDrops = 3;
+constexpr float FlightMasterRange = 60.0f;  // a flight master stands this close to their flight point
 
 // Set per request by the session code: list lookups then end each entry with a row already laid
 // out the way it should be shown, for styles that tell the model to copy rows instead of writing them.
@@ -128,7 +135,9 @@ std::string IdMiss(std::string_view kind, uint32 id)
 std::string NameMiss(std::string_view kind, std::string_view query)
 {
     return Miss(Acore::StringFormat("No {} name contains \"{}\". Every {} on this server was searched, so the "
-        "spelling differs or it does not exist here: try one distinctive word of the name. Do not make up an id.",
+        "spelling differs or it does not exist here: try one distinctive word of the name, once. If that finds "
+        "nothing either, tell the player in one sentence that it is not in this server's data and stop: add nothing "
+        "about it from memory, and do not make up an id.",
         kind, query, kind));
 }
 
@@ -1113,6 +1122,9 @@ std::string Shorten(std::string const& text)
     return text.size() <= MaxQuestTextBytes ? text : text.substr(0, MaxQuestTextBytes) + "...";
 }
 
+std::unordered_map<uint32, std::vector<uint32>> const& QuestFollowers();
+std::unordered_map<uint32, std::vector<uint32>> const& QuestPredecessors();
+
 std::string QuestDetails(Quest const& quest, Player* player)
 {
     uint32 const id = quest.GetQuestId();
@@ -1181,6 +1193,10 @@ std::string QuestDetails(Quest const& quest, Player* player)
     if (uint32 const next = quest.GetNextQuestInChain())
         if (Quest const* following = sObjectMgr->GetQuestTemplate(next))
             out += Acore::StringFormat("  next in chain: quest:{} {}\n", next, following->GetTitle());
+
+    if (QuestFollowers().count(id) || QuestPredecessors().count(id))
+        out += "  part of a chain: call quest_chain with this id for every stage in order and the character's "
+               "progress through it\n";
 
     return out;
 }
@@ -1985,6 +2001,8 @@ std::string ItemRow(ItemTemplate const& proto)
     return out + "\n";
 }
 
+std::string SourceHint(ItemTemplate const& proto);
+
 std::string FindItems(Player* player, nlohmann::json const& arguments)
 {
     std::string const category = Normalize(StringArgument(arguments, "category"));
@@ -2087,13 +2105,18 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
         out += Acore::StringFormat("Only the top {} are listed; add filters (level range, min_quality, stat, type) "
                                    "to see others.\n", MaxFoundItems);
 
-    out += "Line format: item:ID name (quality, item level, slot and type, level requirement) | stats | armor or "
-           "dps | notes. For where an item comes from, call item_sources with its id.\n";
+    out += Acore::StringFormat("Line format: item:ID name (quality, item level, slot and type, level requirement) | "
+        "stats | armor or dps | notes{}. For every source of an item, call item_sources with its id.\n",
+        scored ? Acore::StringFormat(" | from: where the first {} come from (the first entry of each kind of source; "
+                     "enough to say where to get it)", MaxSourceHints) : std::string());
     for (std::size_t i = 0; i < std::min(found.size(), MaxFoundItems); ++i)
     {
         std::string row = ItemRow(*found[i]);
         row.pop_back();
-        std::string const note = scored ? UpgradeNote(player, scorer, *found[i]) : std::string();
+        std::string note = scored ? UpgradeNote(player, scorer, *found[i]) : std::string();
+        if (scored && i < MaxSourceHints)
+            note += " | from: " + SourceHint(*found[i]);
+
         char const* const verdict = ShortVerdict(note);
         out += row + note + DisplayRow(Acore::StringFormat("[[item:{}]]{}{}", found[i]->ItemId, *verdict ? " - " : "",
             verdict)) + "\n";
@@ -2434,6 +2457,33 @@ std::string CraftSources(SourceIndex const& index, uint32 itemId)
     }
 
     return out.empty() ? out : "Created by:\n" + out;
+}
+
+// Where an item comes from, in one phrase: the first entry of each kind of source that has one.
+std::string SourceHint(ItemTemplate const& proto)
+{
+    SourceIndex const& index = Sources();
+    std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
+    std::string out;
+    for (std::string const& section : { VendorSources(proto), QuestSources(proto.ItemId),
+             CraftSources(index, proto.ItemId),
+             CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", proto.ItemId, references) })
+    {
+        // A section is a title line ("Sold by (3 vendors):") followed by "- entry" lines.
+        std::size_t const titleEnd = section.find(":\n- ");
+        if (titleEnd == std::string::npos)
+            continue;
+
+        std::size_t const entryStart = titleEnd + 4;
+        std::string entry = section.substr(entryStart, section.find('\n', entryStart) - entryStart);
+        if (entry.size() > MaxSourceHintBytes)
+            entry = entry.substr(0, SafeCut(std::string_view(entry).substr(0, MaxSourceHintBytes))) + "...";
+
+        out += (out.empty() ? "" : "; ") + section.substr(0, titleEnd) + ": " + entry;
+    }
+
+    return out.empty() ? "no vendor, quest, recipe or creature drop is listed (a chest, an event, or unobtainable)"
+                       : out;
 }
 
 std::string ItemSources(std::string_view query)
@@ -3181,6 +3231,7 @@ std::string NpcOffers(Player* player, std::string_view query, uint32 fromLevel, 
 
 std::string QuestRefs(std::vector<uint32> const& quests);
 std::string SpellRef(uint32 spellId);
+std::string ClassNameOf(uint8 classId);
 
 // The zone a lookup is about: the named one, or the one the player stands in. Returns nullptr and
 // fills `problem` when neither can be used.
@@ -3232,7 +3283,7 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
 {
     uint32 from = UIntArgument(arguments, "from_level", 0);
     uint32 to = UIntArgument(arguments, "to_level", 0);
-    bool const range = from || to;
+    bool range = from || to;
     uint32 const level = player->GetLevel();
     if (range)
     {
@@ -3249,13 +3300,41 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
     }
 
     // Every trainer of the class teaches much the same list; merge them by spell.
+    // Another class can be asked about; then it is a plain list by level.
+    uint8 classId = player->getClass();
+    std::string const className = ToLower(Trim(StringArgument(arguments, "class")));
+    if (!className.empty())
+    {
+        classId = 0;
+        for (uint8 candidate = 1; candidate < MAX_CLASSES; ++candidate)
+            if (ToLower(ClassNameOf(candidate)) == className)
+                classId = candidate;
+
+        if (!classId)
+            return Miss(Acore::StringFormat("\"{}\" is not a class. Use warrior, paladin, hunter, rogue, priest, "
+                "death knight, shaman, mage, warlock or druid.", className));
+    }
+
+    bool const own = classId == player->getClass();
+    if (!own && !range)
+    {
+        range = true;
+        from = level;
+        to = level;
+    }
+
     std::map<uint32, Trainer::Spell const*> spells;
+    std::unordered_set<uint32> teachable; // what a trainer would teach this character right now
     try
     {
-        for (Trainer::Trainer const* trainer : sObjectMgr->GetClassTrainers(player->getClass()))
-            if (trainer && trainer->IsTrainerValidForPlayer(player))
+        for (Trainer::Trainer const* trainer : sObjectMgr->GetClassTrainers(classId))
+            if (trainer && (!own || trainer->IsTrainerValidForPlayer(player)))
                 for (Trainer::Spell const& spell : trainer->GetSpells())
+                {
                     spells.emplace(spell.SpellId, &spell);
+                    if (trainer->CanTeachSpell(player, &spell))
+                        teachable.insert(spell.SpellId);
+                }
     }
     catch (std::out_of_range const&)
     {
@@ -3273,13 +3352,14 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
     };
 
     std::vector<Line> now;
+    std::vector<Line> blocked;
     std::vector<Line> later;
     std::vector<Line> listed;
     uint32 cost = 0;
     uint32 known = 0;
     for (auto const& [spellId, spell] : spells)
     {
-        bool const has = player->HasSpell(spellId);
+        bool const has = own && player->HasSpell(spellId);
         known += has;
         if (spell->ReqLevel < from || spell->ReqLevel > to)
             continue;
@@ -3290,18 +3370,23 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
                 has ? ", already known" : "") });
         else if (has)
             continue;
-        else if (spell->ReqLevel <= level)
+        else if (teachable.count(spellId))
         {
             now.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {})\n", label, spell->ReqLevel) });
             cost += spell->MoneyCost;
         }
+        else if (spell->ReqLevel <= level)
+            blocked.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {})\n", label, spell->ReqLevel) });
         else
             later.push_back({ spell->ReqLevel, Acore::StringFormat("- level {}: {}\n", spell->ReqLevel, label) });
     }
 
-    std::string out = Acore::StringFormat("Class trainers teach this character's class {} spells and ranks; the "
-        "character is level {} and knows {} of them. Any trainer of the class teaches them (find one with "
-        "find_nearby, role \"class trainer\").\n", spells.size(), level, known);
+    std::string out = own
+        ? Acore::StringFormat("Class trainers teach this character's class {} spells and ranks; the character is "
+              "level {} and knows {} of them. Any trainer of the class teaches them (find one with find_nearby, role "
+              "\"class trainer\").\n", spells.size(), level, known)
+        : Acore::StringFormat("{} trainers teach {} spells and ranks. This is not the character's class.\n",
+              ClassNameOf(classId), spells.size());
     auto const append = [&out](std::vector<Line>& lines)
     {
         std::sort(lines.begin(), lines.end());
@@ -3324,12 +3409,19 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
     }
 
     if (now.empty())
-        out += "Nothing is waiting at the trainer: everything up to this level is learned.\n";
+        out += "Nothing can be learned at a trainer right now.\n";
     else
     {
-        out += Acore::StringFormat("Can be learned now but not learned yet (together {}; the player has {}). Some "
-            "need an earlier rank or a talent first:\n", Money(cost), Money(player->GetMoney()));
+        out += Acore::StringFormat("Can be learned at a trainer right now (together {}; the player has {}):\n",
+            Money(cost), Money(player->GetMoney()));
         append(now);
+    }
+
+    if (!blocked.empty())
+    {
+        out += "The level is reached but a trainer will not teach these yet: each needs a talent the character has "
+               "not taken, or its earlier rank. Do not recommend them unless asked:\n";
+        append(blocked);
     }
 
     if (!later.empty())
@@ -3341,8 +3433,196 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
     return out;
 }
 
+// The flight master standing at a flight point, as "npc:ID Name", or empty when none is spawned
+// there. The player's faction decides between the two a shared town can have.
+std::string FlightMasterAt(Player* player, TaxiNodesEntry const& node)
+{
+    struct Master
+    {
+        uint32     Entry = 0;
+        SpawnPoint Where;
+    };
+
+    static std::vector<Master> const masters = []
+    {
+        std::vector<Master> out;
+        for (auto const& [entry, points] : CreatureSpawns())
+        {
+            CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
+            if (creature && (creature->npcflag & UNIT_NPC_FLAG_FLIGHTMASTER))
+                for (SpawnPoint const& point : points)
+                    out.push_back({ entry, point });
+        }
+
+        return out;
+    }();
+
+    FactionTemplateEntry const* playerFaction = player->GetFactionTemplateEntry();
+    uint32 best = 0;
+    float bestDistance = FlightMasterRange;
+    for (Master const& master : masters)
+    {
+        if (master.Where.Map != node.map_id)
+            continue;
+
+        float const distance = std::hypot(master.Where.X - node.x, master.Where.Y - node.y);
+        if (distance >= bestDistance)
+            continue;
+
+        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(master.Entry);
+        FactionTemplateEntry const* faction = creature ? sFactionTemplateStore.LookupEntry(creature->faction) : nullptr;
+        if (faction && playerFaction && faction->IsHostileTo(*playerFaction))
+            continue;
+
+        best = master.Entry;
+        bestDistance = distance;
+    }
+
+    return best ? NpcRef(best) : std::string();
+}
+
+// "Aerie Peak, The Hinterlands (flight master npc:8018 Guthrum Thunderfist)".
+std::string FlightPointName(Player* player, TaxiNodesEntry const& node)
+{
+    std::string const master = FlightMasterAt(player, node);
+    return master.empty() ? std::string(node.name[LOCALE_enUS])
+                          : Acore::StringFormat("{} (flight master {})", node.name[LOCALE_enUS], master);
+}
+
+// The flights to take from the discovered point nearest to the player to the point called `to`,
+// over points the character has discovered: the same connections the flight master's map offers.
+std::string FlightRoute(Player* player, std::string const& to)
+{
+    uint32 const side = player->GetTeamId() == TEAM_ALLIANCE ? 1 : 0;
+    auto const usable = [side](TaxiNodesEntry const* node)
+    {
+        return node && node->MountCreatureID[side] && node->name[LOCALE_enUS] && *node->name[LOCALE_enUS]
+            && IsOpenWorldMap(node->map_id);
+    };
+
+    std::vector<NameMatch> matches;
+    TaxiNodesEntry const* start = nullptr;
+    float startDistance = 0.0f;
+    std::string const wanted = ToLower(to);
+    for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
+    {
+        TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
+        if (!usable(node))
+            continue;
+
+        MatchName(node->name[LOCALE_enUS], wanted, node->ID, matches);
+        if (node->map_id != player->GetMapId() || !player->m_taxi.IsTaximaskNodeKnown(node->ID))
+            continue;
+
+        float const distance = player->GetDistance(node->x, node->y, node->z);
+        if (!start || distance < startDistance)
+        {
+            start = node;
+            startDistance = distance;
+        }
+    }
+
+    if (matches.empty())
+        return Miss(Acore::StringFormat("No flight point of the player's faction has \"{}\" in its name. Flight "
+            "points are named after the town and its zone, for example \"Ironforge, Dun Morogh\"; call flight_paths "
+            "with a zone to see the names there.", to));
+
+    if (!start)
+        return "The character has not discovered any flight point on this continent, so no flight can start here.";
+
+    std::sort(matches.begin(), matches.end());
+    TaxiNodesEntry const* target = sTaxiNodesStore.LookupEntry(matches.front().Id);
+    std::string out;
+    if (!player->m_taxi.IsTaximaskNodeKnown(target->ID))
+    {
+        // Fly to the discovered point closest to it and walk the rest.
+        TaxiNodesEntry const* closest = nullptr;
+        float best = 0.0f;
+        for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
+        {
+            TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
+            if (!usable(node) || node->map_id != target->map_id || !player->m_taxi.IsTaximaskNodeKnown(node->ID))
+                continue;
+
+            float const distance = std::hypot(node->x - target->x, node->y - target->y);
+            if (!closest || distance < best)
+            {
+                closest = node;
+                best = distance;
+            }
+        }
+
+        out = Acore::StringFormat("The character has NOT discovered {} ({}), so no flight goes there yet. ",
+            target->name[LOCALE_enUS], PlaceText({ target->map_id, target->x, target->y, target->z }));
+        if (!closest)
+            return out + "No discovered flight point is on that continent either.";
+
+        out += Acore::StringFormat("The discovered point closest to it is {}, {:.0f} yards away; the rest is on foot. "
+            "Route to that point:\n", closest->name[LOCALE_enUS], best);
+        target = closest;
+    }
+
+    // Fewest flights first: a breadth-first walk over the connections between discovered points.
+    std::map<uint32, uint32> cameFrom = { { start->ID, 0 } };
+    std::map<uint32, uint32> price;
+    std::deque<uint32> queue = { start->ID };
+    while (!queue.empty() && !cameFrom.count(target->ID))
+    {
+        uint32 const at = queue.front();
+        queue.pop_front();
+        auto const connections = sTaxiPathSetBySource.find(at);
+        if (connections == sTaxiPathSetBySource.end())
+            continue;
+
+        for (auto const& [destination, path] : connections->second)
+        {
+            if (cameFrom.count(destination) || !usable(sTaxiNodesStore.LookupEntry(destination))
+                || !player->m_taxi.IsTaximaskNodeKnown(destination))
+                continue;
+
+            cameFrom[destination] = at;
+            price[destination] = path ? path->price : 0;
+            queue.push_back(destination);
+        }
+    }
+
+    if (start->ID == target->ID)
+        return out + Acore::StringFormat("{} is the flight point the character is nearest to already: {}{}.",
+            FlightPointName(player, *start), PlaceText({ start->map_id, start->x, start->y, start->z }),
+            DistanceText(player, { start->map_id, start->x, start->y, start->z }));
+
+    if (!cameFrom.count(target->ID))
+        return out + Acore::StringFormat("No chain of flights between discovered points leads from {} to {}. They "
+            "are on different continents, or a point in between is not discovered. Between continents travel goes "
+            "by boat, zeppelin, the Deeprun Tram or a portal, which these tools do not cover.",
+            start->name[LOCALE_enUS], target->name[LOCALE_enUS]);
+
+    std::vector<uint32> hops;
+    uint32 total = 0;
+    for (uint32 at = target->ID; at != start->ID; at = cameFrom[at])
+    {
+        hops.insert(hops.begin(), at);
+        total += price[at];
+    }
+
+    out += Acore::StringFormat("Flight route with the fewest flights, over points the character has discovered: "
+        "start at {} ({}{})", FlightPointName(player, *start),
+        PlaceText({ start->map_id, start->x, start->y, start->z }),
+        DistanceText(player, { start->map_id, start->x, start->y, start->z }));
+    for (uint32 const hop : hops)
+        out += Acore::StringFormat(" -> {}", sTaxiNodesStore.LookupEntry(hop)->name[LOCALE_enUS]);
+
+    return out + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
+        "destination is picked on the flight map. Link the flight master the player has to talk to. "
+        "Price about {} before reputation discounts. Flying time is not "
+        "known here.", hops.size(), Money(total));
+}
+
 std::string FlightPaths(Player* player, nlohmann::json const& arguments)
 {
+    if (std::string const to(Trim(StringArgument(arguments, "to"))); !to.empty())
+        return FlightRoute(player, to);
+
     std::string const zoneText = StringArgument(arguments, "zone");
     AreaTableEntry const* zone = zoneText.empty() ? nullptr : FindZone(zoneText);
     if (!zoneText.empty() && !zone)
@@ -3378,7 +3658,7 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         Node entry;
         entry.Known = player->m_taxi.IsTaximaskNodeKnown(node->ID);
         entry.Distance = point.Map == player->GetMapId() ? player->GetDistance(point.X, point.Y, point.Z) : 0.0f;
-        entry.Text = Acore::StringFormat("- {} - {}{} - {}\n", node->name[LOCALE_enUS], PlaceText(point),
+        entry.Text = Acore::StringFormat("- {} - {}{} - {}\n", FlightPointName(player, *node), PlaceText(point),
             DistanceText(player, point), entry.Known ? "known" : "NOT discovered yet");
         known += entry.Known;
         nodes.push_back(std::move(entry));
@@ -3392,7 +3672,8 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
     std::sort(nodes.begin(), nodes.end());
     std::string out = Acore::StringFormat("Flight points for the player's faction {}: {}, of which the character "
         "has discovered {}. Closest first. A point must be visited on foot once before the character can fly to "
-        "it; flying is only possible between discovered points that are connected.\n",
+        "it. For how to fly somewhere call this tool again with \"to\"; do not guess which points connect. Link a "
+        "flight point through its flight master.\n",
         zone ? Acore::StringFormat("in {}", zone->area_name[LOCALE_enUS]) : std::string("on this continent"),
         nodes.size(), known);
     for (std::size_t i = 0; i < std::min(nodes.size(), MaxFlightPointsListed); ++i)
@@ -3716,31 +3997,49 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
         out += Acore::StringFormat("Fishing (the character {}): ", player->HasSkill(SKILL_FISHING)
             ? Acore::StringFormat("has skill {}", player->GetSkillValue(SKILL_FISHING))
             : std::string("does not have it"));
+        // Beginner zones are stored with a level below zero: nothing gets away there.
         out += base > 0 ? Acore::StringFormat("the zone's fishing level is {}; well below it most catches are junk. "
                               "Parts of a zone can differ.\n", base)
-                        : std::string("no fishing level is set for this zone, so any skill works in open water.\n");
+             : base < 0 ? std::string("a beginner zone: any fishing skill works here.\n")
+                        : std::string("no fishing level is set for this zone.\n");
 
         // What open water in the zone gives. Schools of fish have their own tables (see lookup_object).
         auto const& tables = Sources().Contents[LOOT_KIND_FISHING];
         if (auto const table = tables.find(zone->ID); table != tables.end())
         {
+            // A zone's table often just points at a table several zones share; look one step into it.
             std::vector<std::pair<float, uint32>> catches;
-            bool shared = false;
+            std::vector<std::pair<float, uint32>> sharedCatches;
+            auto const& references = Sources().Contents[LOOT_KIND_REFERENCE];
             for (LootContent const& row : table->second)
             {
-                shared = shared || row.Reference;
                 if (row.Item && !row.Quest)
                     catches.emplace_back(row.Chance, row.Item);
+
+                if (auto const shared = references.find(row.Reference); row.Reference && shared != references.end())
+                    for (LootContent const& inner : shared->second)
+                        if (inner.Item && !inner.Quest)
+                            sharedCatches.emplace_back(inner.Chance, inner.Item);
             }
 
-            std::sort(catches.rbegin(), catches.rend());
-            for (std::size_t i = 0; i < std::min(catches.size(), MaxFishListed); ++i)
-                out += Acore::StringFormat("- {} - {}\n", ItemRef(catches[i].second), catches[i].first > 0.0f
-                    ? Acore::StringFormat("{:.0f}% of catches in open water", catches[i].first)
-                    : std::string("shares what the others leave"));
+            auto const list = [&out](std::vector<std::pair<float, uint32>>& rows, char const* what)
+            {
+                std::sort(rows.rbegin(), rows.rend());
+                for (std::size_t i = 0; i < std::min(rows.size(), MaxFishListed); ++i)
+                    out += Acore::StringFormat("- {} - {}\n", ItemRef(rows[i].second), rows[i].first > 0.0f
+                        ? Acore::StringFormat("{:.0f}% {}", rows[i].first, what)
+                        : std::string("an equal share of what the listed chances leave"));
+            };
 
-            if (shared)
-                out += "- plus a shared table of junk and the occasional chest\n";
+            list(catches, "of catches in open water");
+            if (!sharedCatches.empty())
+            {
+                out += "From a table this zone shares with others (chances are within that table):\n";
+                list(sharedCatches, "of that table");
+            }
+
+            if (catches.empty() && sharedCatches.empty())
+                out += "- no single catch is listed for the zone as a whole\n";
         }
         else
             out += "- no list of catches is stored for the zone as a whole\n";
@@ -3765,6 +4064,7 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
     };
 
     std::vector<Rare> rares;
+    ItemScorer scorer(player);
     for (auto const& [entry, points] : CreatureSpawns())
     {
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
@@ -3783,9 +4083,30 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         if (!first)
             continue;
 
-        rares.push_back({ creature->minlevel, Acore::StringFormat("- {} - level {}, {}{}{}\n", NpcRef(entry),
+        // What it is worth killing for: its own uncommon-or-better drops, judged for this character.
+        std::vector<std::pair<uint32, std::string>> drops;
+        auto const& tables = Sources().Contents[LOOT_KIND_CREATURE];
+        if (auto const table = tables.find(creature->lootid); table != tables.end())
+            for (LootContent const& row : table->second)
+            {
+                ItemTemplate const* proto = row.Item && !row.Quest ? sObjectMgr->GetItemTemplate(row.Item) : nullptr;
+                if (!proto || proto->Quality < ITEM_QUALITY_UNCOMMON)
+                    continue;
+
+                char const* const verdict = ShortVerdict(UpgradeNote(player, scorer, *proto));
+                drops.emplace_back(proto->Quality, Acore::StringFormat("{}{}", ItemRef(row.Item),
+                    *verdict ? Acore::StringFormat(" ({})", verdict) : std::string()));
+            }
+
+        std::sort(drops.rbegin(), drops.rend());
+        std::string dropText;
+        for (std::size_t i = 0; i < std::min(drops.size(), MaxRareDrops); ++i)
+            dropText += (dropText.empty() ? "; own drops: " : ", ") + drops[i].second;
+
+        rares.push_back({ creature->minlevel, Acore::StringFormat("- {} - level {}, {}{}{}{}\n", NpcRef(entry),
             LevelText(*creature), PlaceText(*first), DistanceText(player, *first),
-            count > 1 ? Acore::StringFormat(" ({} possible spawn points)", count) : std::string()) });
+            count > 1 ? Acore::StringFormat(" ({} possible spawn points)", count) : std::string(),
+            dropText.empty() ? std::string("; no uncommon or better drop of its own") : dropText) });
     }
 
     if (rares.empty())
@@ -3793,7 +4114,8 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
 
     std::sort(rares.begin(), rares.end());
     std::string out = Acore::StringFormat("Rare creatures with a spawn point in {} ({}), lowest level first. A rare "
-        "is often not up: after a kill it takes hours to return. Use loot_table for what one drops.\n",
+        "is often not up: after a kill it takes hours to return. Each line already names its best own drops and "
+        "whether they are an upgrade; there is no need to call loot_table for each.\n",
         zone->area_name[LOCALE_enUS], rares.size());
     for (std::size_t i = 0; i < std::min(rares.size(), MaxRaresListed); ++i)
         out += rares[i].Text;
@@ -4694,8 +5016,8 @@ std::string const& ToolDefinitionsJson()
 {"type":"function","function":{"name":"profession_info","description":"The character's professions. With a profession name: every known recipe with its skill-up colour, its reagents, how many can be made from what is in the bags, and recipes not yet learned that are within reach. Without a name: the list of professions and skill levels.","parameters":{"type":"object","properties":{"profession":{"type":"string","description":"Profession name, for example Tailoring or First Aid."},"show":{"type":"string","enum":["all","craftable","skillups"],"description":"craftable: only what can be made now. skillups: only recipes that can still give skill points."}},"required":[]}}},
 {"type":"function","function":{"name":"party_status","description":"Read-only status of the other group members, bots included: free bag slots, gear durability, money, how each one's quest log differs from the player's, and for a bot its talents, the mode it is in (tank, healer or damage) and its active strategies. Changes nothing.","parameters":{"type":"object","properties":{"member":{"type":"string","description":"Only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"gear: also list what each member wears. bags: also list what each member carries."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_dungeon","description":"Dungeons and raids from this server's live data: group size, Dungeon Finder level range, the levels of the enemies actually spawned inside, and the zone of the entrance. When four or fewer match it also lists the bosses with their levels and the entry requirements (level, keys, quests, item level). Use it for any question about whether the player or their group can do an instance, or which instances fit a level. Give a name, a level, or both; with neither it lists every dungeon and raid.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Dungeon or raid name, or part of it."},"level":{"type":"integer","description":"Only instances the Dungeon Finder allows at this character level."}},"required":[]}}},
-{"type":"function","function":{"name":"class_spells","description":"The spells and ranks the character's class trainers teach. Without arguments: what can be learned now but is not learned yet, with costs, and what comes in the next few levels. With a level or level range: everything taught at those levels. Use it for 'what do I get at level 40', 'what should I train', 'when do I learn X'. Talents and profession recipes are not included.","parameters":{"type":"object","properties":{"from_level":{"type":"integer","description":"First character level of the range. Give only this for a single level."},"to_level":{"type":"integer","description":"Last character level of the range."}},"required":[]}}},
-{"type":"function","function":{"name":"flight_paths","description":"Flight points of the player's faction, closest first, each marked as known or not discovered yet by this character. Without zone: the continent the player is on. Use it for 'which flight paths am I missing', 'where is the flight point in X', 'can I fly to X'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name: only flight points in that zone."}},"required":[]}}},
+{"type":"function","function":{"name":"class_spells","description":"The spells and ranks the character's class trainers teach. Without arguments: what can be learned now but is not learned yet, with costs, and what comes in the next few levels. With a level or level range: everything taught at those levels. Use it for 'what do I get at level 40', 'what should I train', 'when do I learn X'. Talents and profession recipes are not included.","parameters":{"type":"object","properties":{"class":{"type":"string","description":"Another class to list, for example mage; leave out for the character's own class. Needs a level or level range."},"from_level":{"type":"integer","description":"First character level of the range. Give only this for a single level."},"to_level":{"type":"integer","description":"Last character level of the range."}},"required":[]}}},
+{"type":"function","function":{"name":"flight_paths","description":"Flight points of the player's faction, closest first, each marked as known or not discovered yet by this character. Without zone: the continent the player is on. Use it for 'which flight paths am I missing', 'where is the flight point in X', 'can I fly to X'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name: only flight points in that zone."},"to":{"type":"string","description":"A town or flight point to fly to, for example Ironforge or Booty Bay: returns the flights to take from the discovered point nearest to the player, over discovered points, with the price. Use it for 'how do I get to X' and 'fastest route to X'."}},"required":[]}}},
 {"type":"function","function":{"name":"reputation","description":"The character's reputation. Without a faction: every faction met and the standing with it. With a faction: the standing, the items that need a standing with it, the creatures whose death still gives standing, and quests that reward it and are open now. Use it for 'how do I gain rep with X', 'what do I get at revered', 'is X worth grinding'.","parameters":{"type":"object","properties":{"faction":{"type":"string","description":"Faction name or part of it, for example Timbermaw Hold."}},"required":[]}}},
 {"type":"function","function":{"name":"gathering_spots","description":"Herb and ore nodes in a zone: which kinds, the skill each needs, how many spawn points, and the parts of the zone with the most. Also the zone's fishing level. Compared with the character's own skills. Without zone: the zone the player is in. Use it for 'where can I mine tin', 'what herbs grow here', 'can I fish here'. For where one kind of node is found across the world use lookup_object with its name.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name."},"kind":{"type":"string","enum":["herbs","ore","fishing"],"description":"Only this kind; leave out for all three."}},"required":[]}}},
 {"type":"function","function":{"name":"rare_spawns","description":"Rare and rare elite creatures that can appear in a zone, with level and where. Without zone: the zone the player is in.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name."}},"required":[]}}},
@@ -4802,7 +5124,18 @@ char const* ToolInstructions()
            "[[member:Name]]. The game shows that as a clickable link "
            "with the real name, so do not "
            "repeat the name next to it. Do this for the player's own equipped items too. Never invent an id; if "
-           "you do not know it, look it up or use the plain name.";
+           "you do not know it, look it up or use the plain name. "
+           "The order of a quest chain and what comes next come from quest_chain, not from lookup_quest. "
+           "When a question can mean several things and neither the character state nor one lookup settles it, "
+           "ask the player one short question instead of guessing. "
+           "The tools cannot do these, so say so in one sentence instead of improvising: plan a route other than by "
+           "flight points (flight_paths with \"to\" does those), give travel times, simulate damage or "
+           "healing, judge talent builds "
+           "beyond what a guide says, tell what other players or the auction house have, or say whether a rare "
+           "creature is alive right now. "
+           "Mention group members only when the question is about the group or a member. "
+           "A list from a lookup already carries what an answer needs for each entry: do not look every entry up "
+           "one by one. A question gets at most eight lookups in total; plan for two or three.";
 }
 
 AnswerStyle LoadStyle(std::string const& directory, std::string const& name)
@@ -4882,13 +5215,18 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
     // Checked against the tool's own definition, so a made-up argument or value is named to the
     // model instead of being silently ignored.
     static nlohmann::json const definitions = nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false);
+    bool known = false;
     for (auto const& tool : definitions)
         if (tool["function"].value("name", std::string()) == name)
         {
+            known = true;
             std::string const problem = ArgumentProblem(tool["function"]["parameters"], arguments);
             if (!problem.empty())
                 return Miss(problem + " Nothing was looked up; call the tool again with corrected arguments.");
         }
+
+    if (!known)
+        return Miss("There is no tool named " + name + ".");
 
     if (name == "find_items")
         return FindItems(player, arguments);
@@ -4973,6 +5311,8 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
 
     return Miss("There is no tool named " + name + ".");
 }
+
+std::string LinkName(std::string_view body);
 
 std::string ResolveLink(std::string_view marker)
 {
@@ -5155,6 +5495,33 @@ void CollectLinkNames(std::string_view text, LinkNames& names)
         }
 }
 
+std::string PlainAnswer(std::string_view linked)
+{
+    std::string out;
+    for (std::size_t i = 0; i < linked.size();)
+    {
+        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? linked.find("]]", i) : std::string_view::npos;
+        if (close == std::string_view::npos)
+        {
+            out += linked[i++];
+            continue;
+        }
+
+        std::string_view const body = linked.substr(i + 2, close - i - 2);
+        std::string name = LinkName(body);
+        if (body.compare(0, 4, "loc:") == 0)
+            name = PlainLocation(" [[" + std::string(body) + "]]").substr(1);
+
+        // A link that resolves to nothing is not shown at all.
+        if (!name.empty())
+            out += "[" + name + "]";
+
+        i = close + 2;
+    }
+
+    return out;
+}
+
 void CollectDungeonNames(LinkNames& names)
 {
     // Plain dungeons first, so a name shared with its heroic version links to the plain one.
@@ -5172,7 +5539,148 @@ void CollectDungeonNames(LinkNames& names)
         }
 }
 
-std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed)
+// The name a link shows, taken from the token it resolves to; empty when it resolves to nothing.
+std::string LinkName(std::string_view body)
+{
+    std::string const token = ResolveLink(body);
+    if (token.size() < 5)
+        return {};
+
+    // "\L<kind><field>^<field>...\E": the name is the third field of an item or quest, the first of
+    // a member, the second of everything else.
+    char const kind = token[2];
+    std::size_t const wanted = kind == 'i' || kind == 'q' ? 2 : kind == 'm' ? 0 : kind == 'p' ? 3 : 1;
+    std::string_view rest = std::string_view(token).substr(3, token.size() - 5);
+    for (std::size_t field = 0;; ++field)
+    {
+        std::size_t const end = rest.find('^');
+        if (field == wanted)
+            return std::string(rest.substr(0, end));
+
+        if (end == std::string_view::npos)
+            return {};
+
+        rest.remove_prefix(end + 1);
+    }
+}
+
+bool IsLinkKind(std::string_view kind)
+{
+    static constexpr std::array<std::string_view, 8> kinds =
+        { "item", "quest", "npc", "dungeon", "object", "spell", "member", "loc" };
+    return std::find(kinds.begin(), kinds.end(), kind) != kinds.end();
+}
+
+// For a marker of a kind that does not exist ("[[zone:Tanaris]]", "[[Tanaris]]"): the text to show
+// in its place. Empty for the kinds that do exist.
+std::string UnknownMarkerText(std::string_view marker)
+{
+    std::string_view const body = marker.substr(2, marker.size() - 4);
+    std::size_t const colon = body.find(':');
+    if (colon == std::string_view::npos)
+        return std::string(Trim(body));
+
+    if (IsLinkKind(ToLower(Trim(body.substr(0, colon)))))
+        return {};
+
+    std::string_view const text = Trim(body.substr(colon + 1));
+    return std::string(text.empty() ? std::string_view(" ") : text);
+}
+
+// "see quest:123 for that" becomes "see [[quest:123]] for that": an id written without its brackets
+// is still a reference. Ids inside markers are left alone.
+std::string WrapBareIds(std::string const& text)
+{
+    static constexpr std::array<std::string_view, 6> kinds = { "item", "quest", "npc", "dungeon", "object", "spell" };
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (text.compare(i, 2, "[[") == 0)
+        {
+            std::size_t const close = text.find("]]", i);
+            std::size_t const end = close == std::string::npos ? text.size() : close + 2;
+            out.append(text, i, end - i);
+            i = end;
+            continue;
+        }
+
+        bool wrapped = false;
+        if (i == 0 || !IsWordChar(text[i - 1]))
+            for (std::string_view const kind : kinds)
+            {
+                if (text.compare(i, kind.size(), kind) != 0 || i + kind.size() >= text.size()
+                    || text[i + kind.size()] != ':')
+                    continue;
+
+                std::size_t end = i + kind.size() + 1;
+                while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end])))
+                    ++end;
+
+                if (end == i + kind.size() + 1)
+                    continue;
+
+                out += "[[" + text.substr(i, end - i) + "]]";
+                i = end;
+                wrapped = true;
+                break;
+            }
+
+        if (!wrapped)
+            out += text[i++];
+    }
+
+    return out;
+}
+
+// Rules about whole lines of an answer: no bullet in front of an entry, no entry listed twice, no
+// more entries than the panel is meant to hold, no runs of blank lines, no line that only announces
+// a lookup. `text` is one or more complete lines; the state carries over to the next piece.
+std::string LineTidier::Apply(std::string_view text)
+{
+    std::string out;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        std::string_view line = text.substr(start, end - start);
+        start = end + 1;
+
+        std::string_view trimmed = Trim(line);
+        if (trimmed.empty())
+        {
+            if (++_blank <= 1 && _started)
+                out += '\n';
+
+            continue;
+        }
+
+        // "- [[item:1]] ..." and "* [[item:1]] ..." are entries with a bullet nobody asked for.
+        if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' '
+            && Trim(trimmed.substr(2)).compare(0, 2, "[[") == 0)
+            line = trimmed = Trim(trimmed.substr(2));
+
+        if (trimmed.compare(0, 2, "[[") == 0)
+        {
+            std::size_t const close = trimmed.find("]]");
+            std::string const key(trimmed.substr(0, close == std::string_view::npos ? trimmed.size() : close + 2));
+            if (!_seen.insert(key).second || ++_entries > MaxAnswerEntries)
+                continue;
+        }
+        else if (AnnouncesLookup(trimmed))
+            // "Let me check that." between lookups is not part of an answer.
+            continue;
+
+        _blank = 0;
+        _started = true;
+        out.append(line);
+        out += '\n';
+    }
+
+    return out;
+}
+
+std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed,
+    LineTidier* tidier)
+
 {
     consumed = final ? raw.size() : SafeCut(raw);
     std::string_view const text = raw.substr(0, consumed);
@@ -5211,6 +5719,8 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
         i += length;
     }
 
+    linked = WrapBareIds(linked);
+
     // Then "[[item:1]] ([[item:1]])", which is what "Name ([[item:1]])" has become, shrinks to one link.
     std::string out;
     for (std::size_t i = 0; i < linked.size();)
@@ -5224,6 +5734,14 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 
         std::string const marker = linked.substr(i, close + 2 - i);
 
+        // A kind of link that does not exist ("[[zone:Tanaris]]") is shown as its text.
+        if (std::string const text = UnknownMarkerText(marker); !text.empty())
+        {
+            out += text;
+            i = close + 2;
+            continue;
+        }
+
         // A marker written with a name where the id belongs ("[[item:Some Sword]]") that cannot be
         // resolved would show as raw brackets; show the name instead.
         std::string const body = marker.substr(2, marker.size() - 4);
@@ -5232,10 +5750,21 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
             && !std::isdigit(static_cast<unsigned char>(body[colon + 1])))
         {
             std::string const kind = ToLower(Trim(std::string_view(body).substr(0, colon)));
-            if ((kind == "item" || kind == "quest" || kind == "npc" || kind == "dungeon") && ResolveLink(body).empty())
+            if ((kind == "item" || kind == "quest" || kind == "npc" || kind == "dungeon" || kind == "object"
+                    || kind == "spell") && ResolveLink(body).empty())
             {
-                out += std::string(Trim(std::string_view(body).substr(colon + 1)));
+                // A name stays as text. A placeholder ("??", "...") is dropped, with the dash after it.
+                std::string_view const name = Trim(std::string_view(body).substr(colon + 1));
                 i = close + 2;
+                if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return std::isalpha(c) != 0; }))
+                    out += std::string(name);
+                else
+                {
+                    std::size_t const next = linked.find_first_not_of(' ', i);
+                    if (next != std::string::npos && linked[next] == '-')
+                        i = std::min(linked.find_first_not_of(' ', next + 1), linked.size());
+                }
+
                 continue;
             }
         }
@@ -5248,6 +5777,26 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 
         out += marker;
         i = close + 2;
+
+        // The model often writes the name again after the link: "[[spell:17]] - Power Word: Shield -
+        // absorbs". Whatever the kind of link, a name that only repeats it is dropped.
+        if (std::string const name = LinkName(body); name.size() >= MinRepeatedNameBytes)
+        {
+            std::size_t next = linked.find_first_not_of(' ', i);
+            bool const bracketed = next != std::string::npos && linked[next] == '(';
+            if (next != std::string::npos && (bracketed || linked[next] == '-' || linked[next] == ':'))
+                next = linked.find_first_not_of(' ', next + 1);
+
+            if (next != std::string::npos && linked.size() - next >= name.size()
+                && ToLower(std::string_view(linked).substr(next, name.size())) == ToLower(name)
+                && (next + name.size() == linked.size() || !IsWordChar(linked[next + name.size()])))
+            {
+                i = next + name.size();
+                if (bracketed && i < linked.size() && linked[i] == ')')
+                    ++i;
+            }
+        }
+
         for (;;)
         {
             std::size_t next = linked.find_first_not_of(' ', i);
@@ -5264,7 +5813,20 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
         }
     }
 
-    return out;
+    // The rules about lines are applied to complete lines only. Without a tidier of the caller's the
+    // text is taken to be a whole answer.
+    if (!final)
+        return out;
+
+    if (tidier)
+        return tidier->Apply(out);
+
+    LineTidier whole;
+    std::string tidy = whole.Apply(out);
+    while (!tidy.empty() && tidy.back() == '\n')
+        tidy.pop_back();
+
+    return tidy;
 }
 
 TravelTarget FindTravelTarget(Player* player, std::string_view kind, uint32_t id)

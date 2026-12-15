@@ -196,7 +196,8 @@ bool IsTransientStatus(int status)
 
 std::string RejectedParameter(std::string_view errorBody)
 {
-    static constexpr std::array<std::string_view, 3> fields = { "stream_options", "temperature", "max_tokens" };
+    static constexpr std::array<std::string_view, 4> fields =
+        { "chat_template_kwargs", "stream_options", "temperature", "max_tokens" };
     static constexpr std::array<std::string_view, 10> rejections =
     {
         "unsupported", "not supported", "does not support", "unrecognized", "unknown parameter", "unknown field",

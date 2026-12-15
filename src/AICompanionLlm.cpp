@@ -153,6 +153,10 @@ private:
             for (auto const& call : *calls)
                 HandleToolCallDelta(call);
 
+        for (char const* const field : { "reasoning", "reasoning_content" })
+            if (auto const reasoning = delta->find(field); reasoning != delta->end() && reasoning->is_string())
+                _reasoningBytes += static_cast<uint32_t>(reasoning->get_ref<std::string const&>().size());
+
         auto const content = delta->find("content");
         if (content == delta->end() || !content->is_string())
             return;
@@ -179,6 +183,7 @@ public:
     uint32_t PromptTokens() const { return _promptTokens; }
     uint32_t CachedTokens() const { return _cachedTokens; }
     uint32_t CompletionTokens() const { return _completionTokens; }
+    uint32_t ReasoningBytes() const { return _reasoningBytes; }
 
 private:
 
@@ -222,6 +227,7 @@ private:
     uint32_t    _promptTokens = 0;
     uint32_t    _cachedTokens = 0;
     uint32_t    _completionTokens = 0;
+    uint32_t    _reasoningBytes = 0;
     ReasoningFilter _reasoning;
     std::string _content;
     std::vector<ToolCall> _toolCalls;
@@ -234,6 +240,7 @@ struct Corrections
     bool NoTemperature = false;
     bool CompletionTokens = false; // wants max_completion_tokens instead of max_tokens
     bool NoStreamOptions = false;
+    bool NoTemplateArguments = false; // no chat_template_kwargs, so no switch for reasoning
 };
 
 std::mutex CorrectionsMutex;
@@ -252,7 +259,8 @@ bool LearnRejection(std::string const& key, std::string const& field)
     std::lock_guard<std::mutex> guard(CorrectionsMutex);
     Corrections& known = CorrectionsByModel[key];
     bool& flag = field == "temperature" ? known.NoTemperature
-               : field == "max_tokens" ? known.CompletionTokens : known.NoStreamOptions;
+               : field == "max_tokens" ? known.CompletionTokens
+               : field == "chat_template_kwargs" ? known.NoTemplateArguments : known.NoStreamOptions;
     if (flag)
         return false;
 
@@ -273,6 +281,9 @@ void Apply(Corrections const& corrections, nlohmann::json& body)
 
     if (corrections.NoStreamOptions)
         body.erase("stream_options");
+
+    if (corrections.NoTemplateArguments)
+        body.erase("chat_template_kwargs");
 }
 }
 
@@ -333,7 +344,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
             return out;
 
         out.Status = result ? result->status : 0;
-        if (result && (result->status == 400 || result->status == 422) && attempt < 3)
+        if (result && (result->status == 400 || result->status == 422) && attempt < 4)
         {
             std::string const field = RejectedParameter(reader.Head());
             if (!field.empty() && LearnRejection(correctionsKey, field))
@@ -362,6 +373,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
         out.PromptTokens = reader.PromptTokens();
         out.CachedTokens = reader.CachedTokens();
         out.CompletionTokens = reader.CompletionTokens();
+        out.ReasoningBytes = reader.ReasoningBytes();
         for (ToolCall& call : reader.ToolCalls())
             if (!call.Name.empty())
                 out.ToolCalls.push_back(std::move(call));

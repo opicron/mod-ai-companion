@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <string_view>
 
 class Player;
@@ -72,7 +73,28 @@ void CollectDungeonNames(LinkNames& names);
 // [[kind:id]] markers and a link written next to its own name is reduced to one
 // link. Unless `final`, stops at the last line or sentence end; `consumed` is how
 // much of `raw` the result covers. Reads the world data to check markers: world thread only.
-std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed);
+// Keeps what the line rules need to remember across the pieces of one answer as it is streamed:
+// which entries were listed already and how many.
+class LineTidier
+{
+public:
+    std::string Apply(std::string_view text);
+
+private:
+    std::unordered_set<std::string> _seen;
+    std::size_t _entries = 0;
+    std::size_t _blank = 0;
+    bool        _started = false;
+};
+
+// With `tidier`, `raw` must be complete lines of an answer that is still arriving (pass final = true
+// for each piece); without it, final = true means `raw` is the whole answer.
+std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed,
+    LineTidier* tidier = nullptr);
+
+// A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
+// evaluation record and for tests.
+std::string PlainAnswer(std::string_view linked);
 
 // Where a travel link leads.
 struct TravelTarget
