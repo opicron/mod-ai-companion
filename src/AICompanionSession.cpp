@@ -107,6 +107,10 @@ struct Job
     LineTidier Tidy;
     bool       Finished = false; // the last piece of the answer has been prepared for sending
 
+    // Keeps the start of the answer back until it is known where the answer begins, and remembers
+    // what it dropped in front of it. Only used by styles that work with rows. World thread only.
+    LeadTrimmer Lead;
+
     // A replayed question: no character is involved. The state it was asked in and the results of
     // its lookups come from a recording, so the model and the answer rules can be tested on the
     // same data every time. World thread only, except Replay itself, which never changes.
@@ -965,6 +969,7 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "rounds", job.Rounds },
         { "rows", job.Rows.All() },
         { "checks", job.Checks },
+        { "dropped", job.Lead.Dropped() },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
                      { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
                      { "reasoning_bytes", job.ReasoningBytes } } },
@@ -1014,18 +1019,27 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     // goes out line by line: everything up to the last line break, and the rest once it is complete.
     std::size_t const lineEnd = session.Raw.rfind('\n');
     std::size_t const ready = done ? session.Raw.size() : lineEnd == std::string::npos ? 0 : lineEnd + 1;
-    if (ready)
+
+    // With rows, what the model says before its answer (its plan, a draft) is held back and dropped:
+    // nothing goes out until the first entry arrives or the answer is over.
+    std::string text = session.Raw.substr(0, ready);
+    session.Raw.erase(0, ready);
+    if (job.Style.Rows)
+    {
+        text = job.Lead.Feed(text, job.Rows);
+        if (done && !job.Finished)
+            text += job.Lead.Finish();
+    }
+
+    if (!text.empty())
     {
         // Handles the model wrote become the lines the lookups prepared, before links are made.
         // Only for styles that work with handles: elsewhere "R2" in an answer is just text. With
         // such a style a handle no lookup gave out is dropped, never shown as a code.
         std::string const piece = job.Style.Rows
-            ? ExpandRows(std::string_view(session.Raw).substr(0, ready), job.Rows,
-                  [](std::string const& row) { return PlainAnswer(row); })
-            : session.Raw.substr(0, ready);
+            ? ExpandRows(text, job.Rows, [](std::string const& row) { return PlainAnswer(row); }) : text;
         std::size_t linked = 0;
         std::string const tidy = Linkify(piece, session.Links, true, linked, &job.Tidy);
-        session.Raw.erase(0, ready);
 
         // Exactly what goes to the player is what is remembered and recorded.
         session.Shown += tidy;
@@ -1073,6 +1087,12 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         if (config.debug)
             LOG_INFO("module.aicompanion", "mod-ai-companion: answered {}: {}", job.Character, session.Shown);
+
+        // Kept so it can be judged later whether anything that mattered was thrown away.
+        if (config.debug)
+            for (std::string const& dropped : job.Lead.Dropped())
+                LOG_INFO("module.aicompanion", "mod-ai-companion: dropped before the answer of {}: {}",
+                    job.Character, dropped);
 
         if (config.debug)
             LOG_INFO("module.aicompanion", "mod-ai-companion: usage for {}: {} model call(s), {} prompt tokens "

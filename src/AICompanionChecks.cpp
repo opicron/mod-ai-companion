@@ -15,6 +15,8 @@ constexpr std::size_t MaxMarkerBytes = 200;
 constexpr std::size_t MaxAnswerEntries = 12;      // backstop; lookups already limit what they show
 constexpr std::size_t MaxAnnouncementBytes = 80;  // a longer line says more than "let me check"
 constexpr std::size_t MaxNoteWords = 6;           // of the model's own words after a row
+constexpr std::size_t MaxRangeHandles = 12;        // "R2-R40" is not a list anyone meant to show
+constexpr std::size_t MaxOwnEntryWords = 12;      // a longer line before the list is a sentence, not an entry
 
 bool IsWord(char c)
 {
@@ -402,6 +404,43 @@ bool ReadHandle(std::string_view text, std::size_t& number, std::size_t& length)
     return !(length + 1 < text.size() && text[length] == '-' && IsWord(text[length + 1]));
 }
 
+// Reads a run of handles written as a range at the start of `text`: "R2-R4", "R2 to R4" or
+// "R2 through R4", in either direction. Only a short run is one; anything longer is left to be
+// read as the words it probably is.
+bool ReadRange(std::string_view text, std::size_t& first, std::size_t& last, std::size_t& length)
+{
+    if (text.size() < 2 || text[0] != 'R' || !IsDigit(text[1]))
+        return false;
+
+    std::size_t at = 1;
+    first = 0;
+    while (at < text.size() && IsDigit(text[at]) && first < 100000)
+        first = first * 10 + static_cast<std::size_t>(text[at++] - '0');
+
+    bool joined = false;
+    for (std::string_view const link : { std::string_view("-"), std::string_view("\xE2\x80\x93"),
+             std::string_view(" - "), std::string_view(" to "), std::string_view(" through ") })
+        if (!joined && StartsWith(text.substr(at), link))
+        {
+            at += link.size();
+            joined = true;
+        }
+
+    std::size_t lastLength = 0;
+    if (!joined || !ReadHandle(text.substr(at), last, lastLength) || last == first)
+        return false;
+
+    // "R10-R6" means the same entries as "R6-R10".
+    if (last < first)
+        std::swap(first, last);
+
+    if (last - first >= MaxRangeHandles)
+        return false;
+
+    length = at + lastLength;
+    return true;
+}
+
 // Removes what models put in front of a list entry: a bullet, a list number, emphasis, brackets.
 std::string_view StripEntryStart(std::string_view text)
 {
@@ -499,10 +538,35 @@ std::string InlineHandles(std::string_view text, RowBook const& rows)
         std::size_t number = 0;
         std::size_t length = 0;
         std::string const* row = nullptr;
+
+        // "R2-R4 are the recipes": every handle of the range, as "R2, R3, R4", read again below.
+        std::size_t last = 0;
+        if ((i == 0 || !IsWord(text[i - 1])) && ReadRange(text.substr(i), number, last, length))
+        {
+            std::string spelled;
+            for (std::size_t handle = number; handle <= last; ++handle)
+                if (rows.Find(handle))
+                    spelled += (spelled.empty() ? "R" : ", R") + std::to_string(handle);
+
+            if (!spelled.empty())
+            {
+                out += InlineHandles(spelled, rows);
+                i += length;
+                continue;
+            }
+        }
+
         if ((i == 0 || !IsWord(text[i - 1])) && ReadHandle(text.substr(i), number, length))
             row = rows.Find(number);
 
-        std::string_view const link = row ? RowLink(*row) : std::string_view();
+        // A row that starts with plain words ("minimum level 35") lends those words instead: the
+        // handle itself must never reach the player.
+        std::string_view link = row ? RowLink(*row) : std::string_view();
+        if (row && link.empty())
+            if (std::string_view const words = Trimmed(std::string_view(*row).substr(0, row->find("  ")));
+                words.find("[[") == std::string_view::npos)
+                link = words;
+
         if (link.empty())
         {
             out += text[i++];
@@ -612,6 +676,65 @@ bool NoteAddsSomething(std::string_view note, std::string_view rowText)
     return false;
 }
 
+namespace
+{
+// "R2, R3, R4" for a line that is nothing but a range of handles ("R2-R4", "- R2 to R4."); empty
+// for any other line.
+std::string SpellOutRange(std::string_view line)
+{
+    std::string_view const rest = StripEntryStart(line);
+    std::size_t first = 0;
+    std::size_t last = 0;
+    std::size_t length = 0;
+    if (!ReadRange(rest, first, last, length))
+        return {};
+
+    std::string_view const after = Trimmed(StripEntryEnd(rest.substr(length)));
+    if (after.find_first_not_of(".,;:") != std::string_view::npos)
+        return {};
+
+    std::string out;
+    for (std::size_t handle = first; handle <= last; ++handle)
+        out += (out.empty() ? "R" : ", R") + std::to_string(handle);
+
+    return out;
+}
+
+// Is the line an entry: a handle, possibly decorated, then nothing, a separator or more handles?
+// `rest` receives the line from its first handle on, `number` and `length` describe that handle.
+bool ReadEntry(std::string_view line, std::string_view& rest, std::size_t& number, std::size_t& length)
+{
+    rest = StripEntryStart(line);
+    if (!ReadHandle(rest, number, length))
+        return false;
+
+    // Past any further handles ("R1, R2 and R3"), to what follows the last one.
+    std::string_view tail = rest.substr(length);
+    for (;;)
+    {
+        tail = Trimmed(StripEntryEnd(tail));
+        std::string_view next = tail;
+        while (!next.empty() && (next.front() == ',' || next.front() == ';'))
+            next = Trimmed(next.substr(1));
+
+        if (StartsWith(next, "and "))
+            next = Trimmed(next.substr(4));
+
+        next = StripEntryStart(next);
+        std::size_t nextNumber = 0;
+        std::size_t nextLength = 0;
+        if (!ReadHandle(next, nextNumber, nextLength))
+            break;
+
+        tail = next.substr(nextLength);
+    }
+
+    // "R1 and R2" and "R2: best" are entries; "R1 and the vendor next to it" and "R2 and R3 are the
+    // nearest" are sentences, whose handles become links where they stand.
+    return tail.empty() || std::string_view(":-,.;").find(tail.front()) != std::string_view::npos;
+}
+}
+
 std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain)
 {
     std::string out;
@@ -622,24 +745,22 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         std::string_view const line = text.substr(start, end - start);
         start = end + 1;
 
-        // Is the line an entry: a handle, possibly decorated, then nothing, a separator or more handles?
-        std::string_view rest = StripEntryStart(line);
-        std::size_t number = 0;
-        std::size_t length = 0;
-        bool entry = ReadHandle(rest, number, length);
-        if (entry)
+        // "R2-R4" on a line of its own lists those entries.
+        std::string const spelled = SpellOutRange(line);
+        if (!spelled.empty())
         {
-            // "R1 and R2" lists two entries; "R1 and the vendor next to it" is a sentence.
-            std::string_view after = Trimmed(StripEntryEnd(rest.substr(length)));
-            bool const separated = after.empty()
-                || std::string_view(":-,.;").find(after.front()) != std::string_view::npos;
-            if (StartsWith(after, "and "))
-                after = Trimmed(after.substr(4));
+            std::string const listed = ExpandRows(spelled, rows, plain);
+            out += listed;
+            if (hasBreak && !listed.empty())
+                out += '\n';
 
-            entry = separated || ReadHandle(StripEntryStart(after), number, length);
-            ReadHandle(rest, number, length);
+            continue;
         }
 
+        std::string_view rest;
+        std::size_t number = 0;
+        std::size_t length = 0;
+        bool const entry = ReadEntry(line, rest, number, length);
         if (!entry)
         {
             out += InlineHandles(line, rows);
@@ -705,6 +826,108 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         }
     }
 
+    return out;
+}
+
+bool IsNarration(std::string_view paragraph)
+{
+    static constexpr std::array<std::string_view, 14> openings =
+    {
+        "let me ", "i'll ", "i will ", "i need to ", "i should ", "i have to ", "looking at ", "checking ",
+        "searching ", "now i ", "first, i ", "first i ", "okay, ", "actually, "
+    };
+    static constexpr std::array<std::string_view, 10> anywhere =
+    {
+        "let me ", "the player ", "the player's ", "i need to ", "i should ", "the tool ", "the lookup ",
+        "the user ", "the question ", "tool call"
+    };
+
+    std::string lowered = Lowered(Trimmed(paragraph));
+    for (std::size_t at = lowered.find("\xE2\x80\x99"); at != std::string::npos; at = lowered.find("\xE2\x80\x99"))
+        lowered.replace(at, 3, "'");
+
+    // A closing offer is said to the player.
+    for (std::size_t at = lowered.find("let me know"); at != std::string::npos; at = lowered.find("let me know"))
+        lowered.replace(at, 11, "tell me");
+
+    return std::any_of(openings.begin(), openings.end(),
+               [&lowered](std::string_view phrase) { return StartsWith(lowered, phrase); })
+        || std::any_of(anywhere.begin(), anywhere.end(),
+               [&lowered](std::string_view phrase) { return lowered.find(phrase) != std::string::npos; });
+}
+
+void LeadTrimmer::Drop(std::string_view text)
+{
+    if (!IsBlank(text))
+        _dropped.emplace_back(Trimmed(text));
+}
+
+std::string LeadTrimmer::Feed(std::string_view lines, RowBook const& rows)
+{
+    if (_started)
+        return std::string(lines);
+
+    _kept += lines;
+    std::string own; // entries the model wrote itself in front of the first handle
+    for (std::size_t start = 0; start < _kept.size();)
+    {
+        std::size_t const end = std::min(_kept.find('\n', start), _kept.size());
+        std::string_view const line = std::string_view(_kept).substr(start, end - start);
+        std::string_view rest;
+        std::size_t number = 0;
+        std::size_t length = 0;
+        std::string const spelled = SpellOutRange(line);
+        if (ReadEntry(spelled.empty() ? line : std::string_view(spelled), rest, number, length) && rows.Find(number))
+        {
+            // Only now is it certain that the lines before were not the answer.
+            std::string_view const before = std::string_view(_kept).substr(0, start);
+            for (std::size_t at = 0; at < before.size();)
+            {
+                std::size_t const stop = std::min(before.find('\n', at), before.size());
+                std::string_view const lead = before.substr(at, stop - at);
+                at = stop + 1;
+
+                std::size_t const words = static_cast<std::size_t>(std::count(lead.begin(), lead.end(), ' ')) + 1;
+                bool const reference = lead.find("[[") != std::string_view::npos
+                    || WrapBareIds(std::string(lead)) != lead;
+                if (reference && words <= MaxOwnEntryWords && !IsNarration(lead))
+                    own += std::string(lead) + "\n";
+                else
+                    Drop(lead);
+            }
+
+            std::string out = own + _kept.substr(start);
+            _kept.clear();
+            _started = true;
+            return out;
+        }
+
+        start = end + 1;
+    }
+
+    return {};
+}
+
+std::string LeadTrimmer::Finish()
+{
+    if (_started)
+        return {};
+
+    // No entry came: the answer is prose. Narration in front of it goes, paragraph by paragraph.
+    _started = true;
+    std::string_view rest = _kept;
+    for (;;)
+    {
+        std::size_t const gap = rest.find("\n\n");
+        if (gap == std::string_view::npos || IsBlank(rest.substr(gap)) || !IsNarration(rest.substr(0, gap)))
+            break;
+
+        Drop(rest.substr(0, gap));
+        rest = rest.substr(rest.find_first_not_of('\n', gap));
+    }
+
+    std::string out(rest);
+    _kept.clear();
     return out;
 }
 
@@ -994,8 +1217,20 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(ExpandRows("R2-D2 is a pet.\nUse R1 rank 4 of R77.", book)
         == "R2-D2 is a pet.\nUse [[npc:1]] rank 4 of R77.",
         "words that look like handles stay");
-    expect(ExpandRows("R4 here", book) == "R4 here", "a row without a link is not put into a sentence");
+    expect(ExpandRows("R4 here", book) == "plain text row here", "a row without a link lends its words");
     expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
+    expect(ExpandRows("R1-R3 are close.", book) == "[[npc:1]], [[item:2]], [[quest:3]] are close.",
+        "a range in a sentence becomes its links");
+    expect(ExpandRows("R1-R2\nDone.", book) == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\nDone.",
+        "a range on its own line becomes its rows");
+    expect(ExpandRows("R2 to R3.", book) == "[[item:2]] - upgrade\n[[quest:3]] - [[npc:9]] - 12 yd S",
+        "a range in words works too");
+    expect(ExpandRows("R1-R90 stays", book) == "R1-R90 stays", "a range that is none stays");
+    expect(ExpandRows("R3-R2 are both fine.", book) == "[[item:2]], [[quest:3]] are both fine.",
+        "a range written downwards works too");
+    expect(ExpandRows("R1\nR2\nR1 and R2 are the nearest.", book)
+        == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\n[[npc:1]] and [[item:2]] are the nearest.",
+        "a sentence that starts with two handles stays a sentence");
 
     RowBook ranked;
     std::string listing = "Header\n";
@@ -1051,7 +1286,32 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(CutAtLine("line one\nline two || handle R12\n", 30) == "line one\n", "a result is cut at a line break");
     expect(CutAtLine("short", 30) == "short", "a short result is left alone");
 
-    // The answer check sees through letter case, spaces and missing brackets.
+    // What the model says before its answer is dropped, and remembered.
+    expect(IsNarration("Let me check the quests.") && IsNarration("The player is in Booty Bay.")
+        && !IsNarration("Yes, it is an upgrade. Let me know if you want more."), "narration is told from an answer");
+    {
+        LeadTrimmer lead;
+        std::string out = lead.Feed("The tool only showed six.\n\n", book);
+        expect(out.empty(), "text before the answer is kept back");
+        out = lead.Feed("[[npc:7]] in Booty Bay\nR2\nR2 is best.\n", book);
+        expect(out == "[[npc:7]] in Booty Bay\nR2\nR2 is best.\n" && lead.Dropped().size() == 1,
+            "the list starts the answer; an entry the model wrote itself stays");
+        expect(lead.Feed("more\n", book) == "more\n" && lead.Finish().empty(), "after that nothing is held");
+
+        LeadTrimmer prose;
+        prose.Feed("Let me compare them.\n\nYes. It scores higher.\n", book);
+        expect(prose.Finish() == "Yes. It scores higher.\n" && prose.Dropped().size() == 1,
+            "narration before a prose answer is dropped");
+
+        LeadTrimmer only;
+        only.Feed("Let me check that.", book);
+        expect(only.Finish() == "Let me check that." && only.Dropped().empty(), "the last paragraph always stays");
+
+        LeadTrimmer unknown;
+        unknown.Feed("Hello.\nR99\n", book);
+        expect(unknown.Finish() == "Hello.\nR99\n", "a handle nobody gave out does not start a list");
+    }
+
     expect(UnbackedMarkers("[[Item:999]] [[item: 998]] item:997", shown).size() == 3,
         "made-up ids are found however they are written");
     expect(UnbackedMarkers("[[Item: 1234]]", shown).empty(), "a shown id passes however it is written");

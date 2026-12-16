@@ -110,6 +110,36 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
 // Whether a note says anything that `rowText` does not already say.
 bool NoteAddsSomething(std::string_view note, std::string_view rowText);
 
+// Whether a paragraph is the model talking to itself ("Let me check...", "The player is in...")
+// instead of to the player.
+bool IsNarration(std::string_view paragraph);
+
+// Keeps back the start of an answer until it is clear where the answer begins, and drops what
+// the model wrote before it. With rows the answer begins at the first entry (a line that is a
+// handle some lookup gave out): the style asks for the list first, so sentences in front of it
+// are the model thinking aloud. Short lines with a link of their own in front of it are entries
+// the model wrote itself and stay. Without any entry, leading paragraphs of narration go and the
+// rest is the answer; the last paragraph is never dropped.
+class LeadTrimmer
+{
+public:
+    // Takes the next complete lines and returns what may go on to the player.
+    std::string Feed(std::string_view lines, RowBook const& rows);
+
+    // Call once when the answer is over: returns what was still kept back, trimmed.
+    std::string Finish();
+
+    // What was dropped, a paragraph or line each, for judging afterwards whether it mattered.
+    std::vector<std::string> const& Dropped() const { return _dropped; }
+
+private:
+    void Drop(std::string_view text);
+
+    bool                     _started = false;
+    std::string              _kept;
+    std::vector<std::string> _dropped;
+};
+
 // ---------------------------------------------------------------------------------------------
 // Rules for the text of an answer
 // ---------------------------------------------------------------------------------------------

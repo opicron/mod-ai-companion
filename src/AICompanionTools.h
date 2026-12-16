@@ -59,6 +59,10 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
     bool* usable = nullptr, RowBook* rows = nullptr);
 
+// Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...";
+// empty when the data does not say. World thread only.
+std::string QuestTurnIn(uint32_t questId);
+
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "AICompanionSnapshot.h"
+#include "AICompanionTools.h"
 
 #include "CharacterCache.h"
 #include "DBCStores.h"
@@ -345,7 +346,11 @@ std::string BuildSnapshot(Player* player)
             SlotName(slot), proto->ItemId, proto->Name1, proto->ItemLevel, QualityName(proto->Quality));
     }
 
+    // Every quest says how it stands, and the heading says how many are finished: left to infer
+    // "not finished" from a missing note, the model looks each quest up instead.
     std::string quests;
+    uint32 questCount = 0;
+    uint32 readyCount = 0;
     for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
     {
         uint32 const questId = player->GetQuestSlotQuestId(slot);
@@ -356,12 +361,25 @@ std::string BuildSnapshot(Player* player)
         if (!quest)
             continue;
 
-        quests += Acore::StringFormat("- quest:{} {} (level {}{})\n", questId, quest->GetTitle(),
-            player->GetQuestLevel(quest),
-            player->GetQuestStatus(questId) == QUEST_STATUS_COMPLETE ? ", ready to turn in" : "");
+        std::string state = "in progress";
+        QuestStatus const status = player->GetQuestStatus(questId);
+        if (status == QUEST_STATUS_COMPLETE)
+        {
+            ++readyCount;
+            std::string const taker = QuestTurnIn(questId);
+            state = "ready to turn in" + (taker.empty() ? std::string() : " to " + taker);
+        }
+        else if (status == QUEST_STATUS_FAILED)
+            state = "failed";
+
+        ++questCount;
+        quests += Acore::StringFormat("- quest:{} {} (level {}) - {}\n", questId, quest->GetTitle(),
+            player->GetQuestLevel(quest), state);
     }
 
-    out += quests.empty() ? "Quest log: empty\n" : "Quest log:\n" + quests;
+    out += quests.empty() ? "Quest log: empty\n"
+        : Acore::StringFormat("Quest log ({} quests, {} ready to turn in):\n", questCount,
+              readyCount ? std::to_string(readyCount) : std::string("none")) + quests;
 
     std::string professions;
     for (auto const& [skillId, status] : player->GetSkillStatusMap())

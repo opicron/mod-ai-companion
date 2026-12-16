@@ -1332,7 +1332,12 @@ local function CreateUI()
         end
     end)
     input:SetScript("OnEnterPressed", Submit)
-    input:SetScript("OnEscapePressed", input.ClearFocus)
+    -- Escape closes the panel in one press, also while the cursor is in the box. What was typed
+    -- stays in the box for the next time.
+    input:SetScript("OnEscapePressed", function(self)
+        self:ClearFocus()
+        frame:Hide()
+    end)
 
     frame:SetScript("OnUpdate", function()
         if needsResize then

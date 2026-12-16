@@ -94,18 +94,17 @@ Then type `/ai hello` in game.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (26 read-only tools)</summary>
+<summary><b>What it can look up</b> (23 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
-| `lookup_item` | One item: stats, price, how many you own. |
+| `lookup_item` | One item: stats, price, how many you own, and for gear whether it is an upgrade over what you wear. |
 | `find_items` | Items by slot, type, stat, quality or level, sorted by score for your character. |
-| `compare_item` | Is this an upgrade over what you wear? |
 | `item_sources` | Where an item comes from: vendors, quests, drops, crafting. |
 | `loot_table` | What a creature or a dungeon's bosses drop. |
 | `list_inventory` | Your bags and bank. |
 | `lookup_quest` | Objectives, who gives and takes it, rewards, your progress. |
-| `find_quests` | Quests you can pick up now, nearby or in a zone. |
+| `find_quests` | Quests you can pick up now, nearby or in a zone, nearest first or by level. |
 | `quest_chain` | The whole chain a quest belongs to, and where you are in it. |
 | `lookup_npc` | An NPC's level, role and location. |
 | `lookup_object` | Altars, chests and other objects a quest sends you to. |
@@ -113,15 +112,14 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `class_spells` | What your class trainer teaches now, next, or at a given level. |
 | `find_nearby` | The closest vendor, trainer, innkeeper and so on. |
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |
-| `lookup_dungeon` | Group size, enemy levels, bosses, entry requirements. |
+| `lookup_dungeon` | Group size, enemy levels, bosses, entry requirements; on request, whether your group is ready. |
 | `profession_info` | Your recipes, reagents, and what you can craft now. |
 | `party_status` | Bag space, durability and quest differences of your group. |
-| `flight_paths` | Your faction's flight points, known or not, and the flights to take to a town. |
+| `flight_paths` | Your faction's flight points, known or not, the flights to take to a town, and the boats and zeppelins that stop there. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
 | `zone_info` | A zone's level range and the zones that fit your level. |
-| `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame. |
+| `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
-| `rare_spawns` | Rare creatures of a zone. |
 | `read_guide` | Opens one of your own guide files. |
 
 </details>
