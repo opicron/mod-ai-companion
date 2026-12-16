@@ -180,6 +180,30 @@ private:
     bool        _started = false;
 };
 
+// ---------------------------------------------------------------------------------------------
+// Turning a name in the answer into a link: which thing was meant
+// ---------------------------------------------------------------------------------------------
+
+// How much of `text` from `at` is the known `name`: its length, one more for a plural the name does
+// not have ("Uncracked Scarab Shells" for "Uncracked Scarab Shell", when `plural` allows it), or 0
+// when the name does not stand there as whole words.
+std::size_t NameLengthAt(std::string_view text, std::size_t at, std::string_view name, bool plural);
+
+// Whether the name starting at `at` is only the tail of a longer name the model wrote: the word in
+// front of it is capitalised in the middle of a sentence ("Uncracked Scarab Shells" for the quest
+// "Scarab Shells"). Such a fragment is not linked.
+bool IsTailOfLongerName(std::string_view text, std::size_t at);
+
+// A quest and an item (or an NPC, an object...) can share a name. `targets` holds the candidates as
+// "quest:2768|item:8548", the first seen first. Returns the one meant where the name stands in
+// `text` (`begin` to `end`):
+// 1. the one whose id the model wrote right after the name, as in "Divino-matic Rod (item:8548)";
+// 2. else the kind the words around it speak of ("the quest ...", "turn in ..." against "bring 5 ...",
+//    "... drops from"); of several the one nearest to the name;
+// 3. else the first.
+std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std::size_t end,
+    std::string_view targets);
+
 // Where the marker that opens at `at` ("[[") closes: the position of its "]]", or npos when it does
 // not close on the same line within a marker's length. An unclosed "[[" is then ordinary text.
 std::size_t MarkerEnd(std::string_view text, std::size_t at);

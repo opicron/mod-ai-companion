@@ -842,6 +842,34 @@ std::string PlainLocation(std::string text)
     return text;
 }
 
+// The dungeon or raid whose encounters include killing this creature, by name; empty when none
+// does. Built once from the encounter lists of every instance map.
+std::string EncounterDungeon(uint32 entry)
+{
+    static std::unordered_map<uint32, std::string> const byBoss = []
+    {
+        std::unordered_map<uint32, std::string> out;
+        for (uint32 i = 0; i < sMapStore.GetNumRows(); ++i)
+        {
+            MapEntry const* map = sMapStore.LookupEntry(i);
+            if (!map || !map->Instanceable() || !map->name[LOCALE_enUS])
+                continue;
+
+            for (uint32 difficulty = 0; difficulty < MAX_DIFFICULTY; ++difficulty)
+                if (DungeonEncounterList const* encounters =
+                        sObjectMgr->GetDungeonEncounterList(map->MapID, Difficulty(difficulty)))
+                    for (DungeonEncounter const* encounter : *encounters)
+                        if (encounter->creditType == ENCOUNTER_CREDIT_KILL_CREATURE)
+                            out.emplace(encounter->creditEntry, map->name[LOCALE_enUS]);
+        }
+
+        return out;
+    }();
+
+    auto const found = byBoss.find(entry);
+    return found == byBoss.end() ? std::string() : found->second;
+}
+
 // Where a creature spawns, e.g. "Tanaris (Gadgetzan) 51.2, 28.6"; empty when it has no static spawn.
 // Cached: spawn data does not change while the server runs, and the scan is long.
 std::string const& NpcLocation(uint32 entry)
@@ -890,6 +918,12 @@ std::string const& NpcLocation(uint32 entry)
 
     if (spawns > MaxSpawnsListed)
         text += Acore::StringFormat(" ({} spawns in total)", spawns);
+
+    // A boss that a dungeon's script brings in has no spawn of its own, but the dungeon's list of
+    // encounters names it: that is where it is.
+    if (text.empty())
+        if (std::string const dungeon = EncounterDungeon(entry); !dungeon.empty())
+            text = dungeon + " (inside the dungeon; a boss that appears during the run, so it has no map position)";
 
     return cache.emplace(entry, std::move(text)).first->second;
 }
@@ -6279,8 +6313,15 @@ void CollectLinkNames(std::string_view text, LinkNames& names)
                 name = creature->Name;
 
             // Short names are too likely to be ordinary words; brackets would break the marker syntax.
-            if (name.size() >= MinLinkNameBytes && name.find_first_of("[]\n") == std::string::npos)
-                names.emplace(std::move(name), std::string(kind) + std::to_string(id));
+            if (name.size() < MinLinkNameBytes || name.find_first_of("[]|\n") != std::string::npos)
+                continue;
+
+            // A quest and the item it is about often share a name ("Divino-matic Rod"). Both are
+            // kept, one of each kind, and where the name is written decides which was meant.
+            std::string const target = std::string(kind) + std::to_string(id);
+            auto const [known, added] = names.emplace(std::move(name), target);
+            if (!added && ("|" + known->second + "|").find("|" + std::string(kind)) == std::string::npos)
+                known->second += "|" + target;
         }
 }
 
@@ -6406,24 +6447,31 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
             continue;
         }
 
+        // The longest known name that stands here, also with a plural "s" the name itself lacks
+        // ("Uncracked Scarab Shells"). Quest titles and group members are matched as written.
         std::string const* marker = nullptr;
         std::size_t length = 0;
         if (i == 0 || !IsWordChar(text[i - 1]))
             for (auto const& [name, target] : names)
-                if (name.size() > length && text.compare(i, name.size(), name) == 0
-                    && (i + name.size() == text.size() || !IsWordChar(text[i + name.size()])))
+            {
+                bool const plural = target.compare(0, 6, "quest:") != 0 && target.compare(0, 7, "member:") != 0;
+                std::size_t const matched = NameLengthAt(text, i, name, plural);
+                if (matched > length)
                 {
                     marker = &target;
-                    length = name.size();
+                    length = matched;
                 }
+            }
 
-        if (!marker)
+        // A name that is only the tail of a longer one the model wrote is not that thing: "Uncracked
+        // Scarab Shells" is not the quest "Scarab Shells".
+        if (!marker || IsTailOfLongerName(text, i))
         {
             linked += text[i++];
             continue;
         }
 
-        linked += "[[" + *marker + "]]";
+        linked += "[[" + std::string(ChooseLinkTarget(text, i, i + length, *marker)) + "]]";
         i += length;
     }
 
@@ -6506,11 +6554,39 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
                 next = linked.find_first_not_of(' ', next + 1);
 
             if (next == std::string::npos || linked.compare(next, marker.size(), marker) != 0)
-                break;
+            {
+                // "[[quest:1]] quest ([[quest:1]])": the kind word may stand between the two.
+                std::size_t const word = bracketed ? std::string::npos : linked.find_first_not_of(' ', i);
+                std::size_t repeat = std::string::npos;
+                for (std::string_view const kindWord : { std::string_view("quest ("), std::string_view("item ("),
+                         std::string_view("chain (") })
+                    if (word != std::string::npos && linked.compare(word, kindWord.size(), kindWord) == 0)
+                        repeat = word + kindWord.size();
+
+                if (repeat == std::string::npos || linked.compare(repeat, marker.size(), marker) != 0
+                    || repeat + marker.size() >= linked.size() || linked[repeat + marker.size()] != ')')
+                    break;
+
+                // Keep " quest", drop " (the same link)".
+                out.append(linked, i, repeat - 2 - i);
+                i = repeat + marker.size() + 1;
+                continue;
+            }
 
             i = next + marker.size();
-            if (bracketed && i < linked.size() && linked[i] == ')')
+            if (!bracketed)
+                continue;
+
+            if (i < linked.size() && linked[i] == ')')
                 ++i;
+            else
+            {
+                // "Scarabs ([[npc:1]], level 44)": the bracket says more than the id, so it stays open.
+                while (i < linked.size() && (linked[i] == ',' || linked[i] == ' '))
+                    ++i;
+
+                out += " (";
+            }
         }
     }
 

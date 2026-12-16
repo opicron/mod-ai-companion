@@ -1060,6 +1060,142 @@ std::string LeadTrimmer::Finish()
 }
 
 // ---------------------------------------------------------------------------------------------
+// Turning a name in the answer into a link: which thing was meant
+// ---------------------------------------------------------------------------------------------
+
+std::size_t NameLengthAt(std::string_view text, std::size_t at, std::string_view name, bool plural)
+{
+    if (name.empty() || text.compare(at, name.size(), name) != 0)
+        return 0;
+
+    std::size_t const end = at + name.size();
+    if (end == text.size() || !IsWord(text[end]))
+        return name.size();
+
+    // One "s" more than the name has, and then the word is over.
+    if (plural && text[end] == 's' && name.back() != 's' && (end + 1 == text.size() || !IsWord(text[end + 1])))
+        return name.size() + 1;
+
+    return 0;
+}
+
+bool IsTailOfLongerName(std::string_view text, std::size_t at)
+{
+    // "...Uncracked Scarab Shells": one space, and a word right before it.
+    if (at < 3 || text[at - 1] != ' ' || !IsWord(text[at - 2]))
+        return false;
+
+    std::size_t start = at - 1;
+    while (start && (IsWord(text[start - 1]) || text[start - 1] == '\'' || text[start - 1] == '-'))
+        --start;
+
+    // A capitalised word of more than one letter...
+    if (at - 1 - start < 2 || !std::isupper(static_cast<unsigned char>(text[start])))
+        return false;
+
+    // ...that does not merely open the sentence or the line ("Complete Scarab Shells first").
+    std::size_t before = start;
+    while (before && text[before - 1] == ' ')
+        --before;
+
+    return before && std::string_view(".!?:;\n-*(\"").find(text[before - 1]) == std::string_view::npos;
+}
+
+std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std::size_t end,
+    std::string_view targets)
+{
+    std::vector<std::string_view> candidates;
+    for (std::size_t start = 0; start <= targets.size();)
+    {
+        std::size_t const stop = std::min(targets.find('|', start), targets.size());
+        if (stop > start)
+            candidates.push_back(targets.substr(start, stop - start));
+
+        start = stop + 1;
+    }
+
+    if (candidates.size() < 2)
+        return candidates.empty() ? targets : candidates.front();
+
+    // 1. "Name (item:8548)", "Name [[item:8548]]", "Name - item:8548": the model said which.
+    std::string_view after = Trimmed(text.substr(std::min(end, text.size())));
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        for (std::string_view const mark : { std::string_view("("), std::string_view("-"), std::string_view(":"),
+                 std::string_view("[["), std::string_view(" ") })
+            if (StartsWith(after, mark))
+            {
+                after.remove_prefix(mark.size());
+                changed = true;
+            }
+    }
+
+    for (std::string_view const candidate : candidates)
+        if (StartsWith(after, candidate) && (after.size() == candidate.size() || !IsDigit(after[candidate.size()])))
+            return candidate;
+
+    // 2. The words around the name, within the sentence.
+    constexpr std::size_t window = 40;
+    std::size_t from = begin > window ? begin - window : 0;
+    for (std::size_t i = from; i < begin; ++i)
+        if (std::string_view(".!?\n").find(text[i]) != std::string_view::npos)
+            from = i + 1;
+
+    std::size_t to = std::min(text.size(), end + window);
+    for (std::size_t i = std::min(end, text.size()); i < to; ++i)
+        if (std::string_view(".!?\n").find(text[i]) != std::string_view::npos)
+            to = i;
+
+    std::string const before = " " + Lowered(text.substr(from, begin - from));
+    std::string const behind = Lowered(text.substr(std::min(end, text.size()), to - std::min(end, text.size()))) + " ";
+    static constexpr std::array<std::string_view, 12> questBefore =
+        { " quest ", " quests ", " chain ", " turn in ", " hand in ", " accept ", " complete ", " completed ",
+          " finish ", " finished ", " pick up ", " start " };
+    static constexpr std::array<std::string_view, 5> questBehind =
+        { " quest", " chain", " is ready", " is complete", " is in your log" };
+    static constexpr std::array<std::string_view, 14> thingBefore =
+        { " bring ", " need the ", " needs the ", " have the ", " get the ", " loot ", " use the ", " carry ",
+          " obtain ", " obtained the ", " the item ", " of the ", " retrieve ", " find the " };
+    static constexpr std::array<std::string_view, 6> thingBehind =
+        { " drops", " drop ", " dropped", " item", " from ", " in your bags" };
+    // The sign nearest to the name counts: in "the quest asks you to bring the Rod" it is "bring".
+    constexpr std::size_t none = std::string::npos;
+    auto const nearestBefore = [&before](auto const& cues)
+    {
+        std::size_t best = none;
+        for (std::string_view const cue : cues)
+            if (std::size_t const at = before.rfind(cue); at != std::string::npos)
+                best = std::min(best, before.size() - at - cue.size());
+
+        return best;
+    };
+    auto const nearestBehind = [&behind](auto const& cues)
+    {
+        std::size_t best = none;
+        for (std::string_view const cue : cues)
+            best = std::min(best, behind.find(cue));
+
+        return best;
+    };
+
+    std::size_t const quest = std::min(nearestBefore(questBefore), nearestBehind(questBehind));
+    std::size_t thing = std::min(nearestBefore(thingBefore), nearestBehind(thingBehind));
+
+    // "5 Scarab Shells": a number of them is a number of things.
+    if (begin >= 2 && text[begin - 1] == ' ' && IsDigit(text[begin - 2]))
+        thing = 0;
+
+    if (quest != thing)
+        for (std::string_view const candidate : candidates)
+            if (StartsWith(candidate, "quest:") == (quest < thing))
+                return candidate;
+
+    // 3. Whichever the model was shown first.
+    return candidates.front();
+}
+
+// ---------------------------------------------------------------------------------------------
 // Rules for the text of an answer
 // ---------------------------------------------------------------------------------------------
 
@@ -1474,6 +1610,42 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(WrapBareIds("a [[ b\nitem:7") == "a [[ b\n[[item:7]]", "an unclosed bracket does not hide a later id");
     expect(CutAtLine("line one\nline two || handle R12\n", 30) == "line one\n", "a result is cut at a line break");
     expect(CutAtLine("short", 30) == "short", "a short result is left alone");
+
+    // Names that become links: plurals, fragments of longer names, and a name two things share.
+    expect(NameLengthAt("5 Uncracked Scarab Shells to", 2, "Uncracked Scarab Shell", true) == 23
+        && NameLengthAt("5 Uncracked Scarab Shells to", 2, "Uncracked Scarab Shell", false) == 0
+        && NameLengthAt("the Scarab Shellsy", 4, "Scarab Shell", true) == 0
+        && NameLengthAt("a Scarab Shell.", 2, "Scarab Shell", true) == 12, "a plural the name lacks still matches");
+    expect(IsTailOfLongerName("bring 5 Uncracked Scarab Shells", 18)
+        && !IsTailOfLongerName("the Scarab Shells quest", 4) && !IsTailOfLongerName("Scarab Shells", 0)
+        && !IsTailOfLongerName("Done. Complete Scarab Shells first", 15)
+        && !IsTailOfLongerName("Quest: Scarab Shells", 7), "the tail of a longer name is told from a name");
+    {
+        std::string_view const both = "quest:2768|item:8548";
+        auto const chosen = [both](std::string_view text)
+        {
+            std::size_t const at = text.find("Divino-matic Rod");
+            return ChooseLinkTarget(text, at, at + 16, both);
+        };
+
+        expect(chosen("You need the Divino-matic Rod (item:8548), which drops there.") == "item:8548"
+            && chosen("Divino-matic Rod [[quest:2768]] is next.") == "quest:2768",
+            "an id written after the name decides between a quest and an item");
+        expect(chosen("The Divino-matic Rod drops from Sergeant Bly.") == "item:8548"
+            && chosen("Bring the Divino-matic Rod to Gadgetzan.") == "item:8548"
+            && chosen("You still have 2 Divino-matic Rod to find.") == "item:8548",
+            "words about a thing choose the item");
+        expect(chosen("Turn in Divino-matic Rod in Gadgetzan.") == "quest:2768"
+            && chosen("Your quest Divino-matic Rod is in your log.") == "quest:2768"
+            && chosen("The Divino-matic Rod quest sends you to Zul'Farrak.") == "quest:2768",
+            "words about a quest choose the quest");
+        expect(chosen("The quest asks you to bring the Divino-matic Rod to Gadgetzan.") == "item:8548"
+            && chosen("Bring it, then turn in Divino-matic Rod.") == "quest:2768",
+            "of two signs the one nearest to the name decides");
+        expect(chosen("Divino-matic Rod is one of them.") == "quest:2768"
+            && ChooseLinkTarget("Divino-matic Rod", 0, 16, "item:8548") == "item:8548",
+            "without a sign the first seen is taken; a single target is itself");
+    }
 
     // What the model says before its answer is dropped, and remembered.
     expect(IsNarration("Let me check the quests.") && IsNarration("The player is in Booty Bay.")
