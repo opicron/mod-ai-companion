@@ -84,7 +84,7 @@ Then type `/ai hello` in game.
 | `/ai <question>` | Ask. Or just type in the panel. |
 | `/ai stop` | Interrupt the answer. |
 | `/ai reset` | Clear the panel and the conversation. |
-| `/ai options` | Font, size, opacity, scale. Also the gear button in the panel. |
+| `/ai options` | Font, size, opacity, scale. Also the *Options* button in the panel. |
 | `/ai debug` | Show every lookup the model makes. |
 | `,` (comma) | Open the panel and start typing. Rebindable under *Key Bindings*. |
 | Enter | Send the question and give the cursor back to the game. |

@@ -679,12 +679,30 @@ local function ClearStatus()
     statusEntry = nil
 end
 
+-- The line ends in one to three dots that keep moving, so it is plain that something is happening.
+local statusText, statusDots, statusTick = "", 1, 0
+
+local function DrawStatus()
+    statusEntry.prefix = COLOR_NOTE .. statusText .. string.rep(".", statusDots) .. "|r"
+    Relayout()
+end
+
 local function SetStatus(text)
     if not statusEntry then
         statusEntry = AddEntry("", "")
     end
-    statusEntry.prefix = COLOR_NOTE .. text .. "|r"
-    Relayout()
+    statusText = text:gsub("%.+$", "")
+    DrawStatus()
+end
+
+-- Called every frame while the panel is shown.
+local function AnimateStatus()
+    if not statusEntry or GetTime() - statusTick < 0.4 then
+        return
+    end
+    statusTick = GetTime()
+    statusDots = statusDots % 3 + 1
+    DrawStatus()
 end
 
 local TOOL_STATUS = {
@@ -837,6 +855,8 @@ local function Ask(text)
     for i, piece in ipairs(pieces) do
         SendRaw("REQ~" .. id .. "~" .. i .. "/" .. #pieces .. "~" .. piece)
     end
+    -- Something to look at until the first lookup or the first line of the answer arrives.
+    SetStatus("Thinking")
 end
 
 local function Stop()
@@ -924,7 +944,8 @@ end
 
 -- Up and down in the input box walk through earlier questions, so one can be asked again or
 -- changed first. The questions are kept between sessions.
-local askKeyAt    -- when the ask key last put the cursor in the box
+local askKeyAt          -- when the ask key last put the cursor in the box
+local askTextBefore = "" -- what the box held at that moment
 
 local function RememberQuestion(text)
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
@@ -1295,10 +1316,12 @@ local function CreateUI()
     -- chat box with the slash already typed.
     input:SetScript("OnTextChanged", function(self, userInput)
         local text = self:GetText()
-        if userInput and askKeyAt and GetTime() - askKeyAt < 0.5 and #text == 1 then
-            -- The character of the key that opened the box (see AICompanion_Ask).
+        if userInput and askKeyAt and GetTime() - askKeyAt < 0.5 and text ~= askTextBefore then
+            -- The character of the key that opened the box (see AICompanion_Ask): back to the text
+            -- that was there, with the cursor at its end.
             askKeyAt = nil
-            self:SetText("")
+            self:SetText(askTextBefore)
+            self:SetCursorPosition(#askTextBefore)
         elseif text == HISTORY_END then
             -- Down past the newest question (or up past the oldest): an empty box.
             self:SetText("")
@@ -1318,6 +1341,7 @@ local function CreateUI()
             child:SetWidth(frame:GetWidth() - TEXT_MARGIN)
             Relayout()
         end
+        AnimateStatus()
         UpdatePendingTooltip()
         ResumeLinkTooltip()
         if hoverOwner and GameTooltip:IsOwned(hoverOwner) then
@@ -1460,9 +1484,13 @@ function AICompanion_Ask()
     if not frame:IsShown() then
         frame:Show()
     end
-    input:SetFocus()
     -- The key that got us here is also delivered to the box as a character, now that it has the
-    -- cursor; OnTextChanged drops that one character.
+    -- cursor; OnTextChanged puts back what was in the box before. Taking the cursor selects the
+    -- whole text (so typing would replace it), which is undone here.
+    askTextBefore = input:GetText()
+    input:SetFocus()
+    input:HighlightText(0, 0)
+    input:SetCursorPosition(#askTextBefore)
     askKeyAt = GetTime()
 end
 

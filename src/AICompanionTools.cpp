@@ -2813,8 +2813,10 @@ std::string ShortSource(ItemTemplate const& proto, Player* player)
     std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
     std::pair<char const*, std::string> const sections[] =
     {
-        { "vendor", VendorSources(proto) },
-        { "quest", QuestSources(proto.ItemId, player) },
+        // No word in front of a vendor or a quest: the link's own tooltip says what it is (a
+        // merchant's trade, a quest).
+        { "", VendorSources(proto) },
+        { "", QuestSources(proto.ItemId, player) },
         { "crafted", CraftSources(index, proto.ItemId) },
         { "", CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", proto.ItemId, references) }
     };
