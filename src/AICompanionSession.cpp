@@ -70,6 +70,7 @@ constexpr uint32 MaxRounds = 6;
 constexpr uint32 MinRoundSeconds = 3; // with less time left than this a model call is not started
 constexpr uint32 MaxRetryPause = 10;  // seconds
 constexpr uint32 MaxLookupsPerQuestion = 8;
+constexpr uint32 MaxMissedRounds = 2;  // rounds of lookups finding nothing before the server says so itself
 constexpr double SlowLookupMs = 50.0; // a lookup slower than this is logged as a warning
 constexpr std::size_t MinMemberLinkBytes = 5;
 constexpr std::size_t MaxLinkNamesKept = 2000; // CollectLinkNames stops at 3000
@@ -105,6 +106,15 @@ struct Job
     // The line rules' memory for the answer being streamed. World thread only.
     LineTidier Tidy;
     bool       Finished = false; // the last piece of the answer has been prepared for sending
+
+    // A replayed question: no character is involved. The state it was asked in and the results of
+    // its lookups come from a recording, so the model and the answer rules can be tested on the
+    // same data every time. World thread only, except Replay itself, which never changes.
+    bool           Replay = false;
+    std::string    Character;                          // who asked (for the record)
+    std::string    Snapshot;                           // the character state the model was given
+    nlohmann::json Recorded = nlohmann::json::array(); // recorded lookups: name, arguments, result
+    std::vector<bool> RecordedUsed;
 
     // Finished lines the lookups of this question registered; the model refers to them by handle
     // ("R3") and the server puts them in. Only used by styles that ask for rows. World thread only.
@@ -256,6 +266,8 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
         session.Links.clear();
 
     std::string const snapshot = BuildSnapshot(player);
+    job->Snapshot = snapshot;
+    job->Character = player->GetName();
     CollectLinkNames(snapshot, session.Links);
 
     CollectDungeonNames(session.Links);
@@ -440,6 +452,30 @@ void Note(Job& job, Config const& config, std::string text)
     job.Checks.push_back(std::move(text));
 }
 
+// The name a failed lookup was looking for, from its arguments ("query", "name", "item", "npc"...);
+// empty when the lookups were not about a named thing.
+std::string NamedTarget(std::vector<ToolCall> const& calls)
+{
+    for (ToolCall const& call : calls)
+    {
+        nlohmann::json const arguments = nlohmann::json::parse(call.Arguments, nullptr, false);
+        if (!arguments.is_object())
+            continue;
+
+        for (char const* const key : { "query", "name", "item", "npc", "dungeon", "faction" })
+            if (auto const found = arguments.find(key); found != arguments.end() && found->is_string())
+            {
+                // An id is not a name anyone asked about.
+                std::string const& text = found->get_ref<std::string const&>();
+                if (text.size() >= 3 && text.size() <= 80 && text.find(':') == std::string::npos
+                    && text.find_first_not_of("0123456789 ") != std::string::npos)
+                    return text;
+            }
+    }
+
+    return {};
+}
+
 // The whole conversation with the model for one request: generate, answer any
 // tool calls, generate again, until the model produces a plain answer.
 //
@@ -451,6 +487,8 @@ void RunJob(Job& job)
     Config const config = GetConfig();
     nlohmann::json const tools = nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false);
     bool sawContent = false;
+    uint32 missedRounds = 0;  // rounds of lookups in a row that found nothing
+    std::string missedName;   // the name the first of them looked for
     bool verified = false;    // at least one lookup returned something usable
     bool checkedOnce = false; // the unbacked-answer check already ran, so it is not repeated
     bool retriedEmpty = false;
@@ -646,6 +684,24 @@ void RunJob(Job& job)
         bool const anyUsable = std::any_of(result.ToolCalls.begin(), result.ToolCalls.end(),
             [](ToolCall const& call) { return call.Usable; });
         verified = verified || anyUsable;
+
+        // Nothing has been found in two rounds of lookups for a named thing. Left to itself the
+        // model now tends to fill the gap from memory, so the server says what is true and stops.
+        if (!verified && missedName.empty())
+            missedName = NamedTarget(result.ToolCalls);
+
+        if (!verified && ++missedRounds >= MaxMissedRounds && !missedName.empty())
+        {
+            Note(job, config, "nothing was found in " + std::to_string(missedRounds)
+                + " rounds of lookups; the server answered that itself");
+            ReleaseHeld(job, false);
+            std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+            job.Sink.Pending += "I can't find \"" + missedName + "\" in this server's data. It may be spelled "
+                                "differently, or it does not exist on this server.";
+            sawContent = true;
+            break;
+        }
+
         if (!verified)
         {
             Note(job, config, "no lookup has returned anything usable yet");
@@ -695,6 +751,42 @@ void WorkerLoop()
     }
 }
 
+// In a replay: the recorded result of the same lookup. First one asked with the same arguments,
+// then any recorded call of that tool not yet handed out; a tool the recording never called has
+// nothing to give.
+std::string RecordedResult(Job& job, ToolCall& call)
+{
+    job.RecordedUsed.resize(job.Recorded.size(), false);
+    nlohmann::json const wanted = nlohmann::json::parse(call.Arguments, nullptr, false);
+    std::size_t found = job.Recorded.size();
+    for (int pass = 0; pass < 3 && found == job.Recorded.size(); ++pass)
+        for (std::size_t i = 0; i < job.Recorded.size(); ++i)
+        {
+            nlohmann::json const& lookup = job.Recorded[i];
+            if (lookup.value("name", std::string()) != call.Name)
+                continue;
+
+            bool const sameArguments =
+                nlohmann::json::parse(lookup.value("arguments", std::string()), nullptr, false) == wanted;
+            if ((pass == 0 && sameArguments) || (pass == 1 && !job.RecordedUsed[i]) || pass == 2)
+            {
+                found = i;
+                break;
+            }
+        }
+
+    if (found == job.Recorded.size())
+    {
+        call.Usable = false;
+        return "Not available: this is a replay of a recorded question, and " + call.Name + " was not called in "
+               "the recording. Answer from the lookups that are available.";
+    }
+
+    job.RecordedUsed[found] = true;
+    call.Usable = job.Recorded[found].value("usable", true);
+    return job.Recorded[found].value("result", std::string());
+}
+
 // Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread.
 void ServeTools(Player* player, Session& session, Job& job, Config const& config)
 {
@@ -712,8 +804,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
     for (ToolCall& call : calls)
     {
         std::size_t offset = 0;
-        Send(player, "T~" + job.Id + "~"
-            + TakeEscapedPiece(call.Name + " " + call.Arguments, offset, MaxReasonBytes, true));
+        if (player)
+            Send(player, "T~" + job.Id + "~"
+                + TakeEscapedPiece(call.Name + " " + call.Arguments, offset, MaxReasonBytes, true));
         double lookupMs = 0.0;
 
         // The same lookup that already failed in this request would fail again: say so instead.
@@ -730,6 +823,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             call.Result = "This exact lookup was already tried for this question and found nothing, so it was not "
                           "run again. Change the query, use a different tool, or tell the player what could not "
                           "be found.";
+        }
+        else if (job.Replay)
+        {
+            call.Result = RecordedResult(job, call);
+            if (!call.Usable)
+                job.FailedLookups.insert(key);
         }
         else
         {
@@ -840,8 +939,7 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
 }
 
 // One line of JSON per console question, for comparing answer styles afterwards.
-void WriteEvalRecord(Config const& config, Player* player, Job const& job, Session const& session,
-    std::string const& error)
+void WriteEvalRecord(Config const& config, Job const& job, Session const& session, std::string const& error)
 {
     if (config.evalFile.empty())
         return;
@@ -849,12 +947,14 @@ void WriteEvalRecord(Config const& config, Player* player, Job const& job, Sessi
     // What the player would see: the reply with every known name turned into a link marker.
     std::string const& shown = session.Shown;
     nlohmann::json const record = {
-        { "character", player->GetName() },
+        { "character", job.Character },
+        { "replay", job.Replay },
+        { "snapshot", job.Snapshot },
         { "style", job.Style.Name },
         { "question", job.UserText },
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
-        { "rows", job.Rows.Size() },
+        { "rows", job.Rows.All() },
         { "checks", job.Checks },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
                      { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
@@ -879,8 +979,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (!session.Active)
         return true;
 
+    // A replayed question has no player behind it: nothing is sent, the outcome is only recorded.
     Player* player = ObjectAccessor::FindConnectedPlayer(guid);
-    if (!player)
+    if (!player && !session.Active->Replay)
     {
         Abort(session);
         return false;
@@ -935,31 +1036,38 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             session.Shown.pop_back();
     }
 
-    session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done));
+    if (player)
+        session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done));
+    else
+        session.Outbox.clear();
+
     if (!done || !session.Outbox.empty())
         return true;
 
     if (job.Eval)
-        WriteEvalRecord(config, player, job, session, error);
+        WriteEvalRecord(config, job, session, error);
 
     if (!error.empty())
     {
-        LOG_WARN("module.aicompanion", "mod-ai-companion: request for {} failed: {}", player->GetName(), error);
+        LOG_WARN("module.aicompanion", "mod-ai-companion: request for {} failed: {}", job.Character, error);
 
         // Players get a plain sentence; the backend's own words go to staff and to the log.
         bool const detail = config.debug || job.PublicError.empty()
-            || player->GetSession()->GetSecurity() >= SEC_GAMEMASTER;
-        SendError(player, job.Id, detail ? error : job.PublicError);
+            || (player && player->GetSession()->GetSecurity() >= SEC_GAMEMASTER);
+        if (player)
+            SendError(player, job.Id, detail ? error : job.PublicError);
     }
     else
     {
-        Send(player, "END~" + job.Id);
+        if (player)
+            Send(player, "END~" + job.Id);
+
         if (config.debug)
-            LOG_INFO("module.aicompanion", "mod-ai-companion: answered {}: {}", player->GetName(), session.Shown);
+            LOG_INFO("module.aicompanion", "mod-ai-companion: answered {}: {}", job.Character, session.Shown);
 
         if (config.debug)
             LOG_INFO("module.aicompanion", "mod-ai-companion: usage for {}: {} model call(s), {} prompt tokens "
-                "({} cached), {} completion tokens, {} bytes of reasoning, {:.1f} s", player->GetName(),
+                "({} cached), {} completion tokens, {} bytes of reasoning, {:.1f} s", job.Character,
                 job.ModelCalls, job.PromptTokens, job.CachedTokens, job.CompletionTokens, job.ReasoningBytes,
                 std::chrono::duration<double>(Clock::now() - job.Started).count());
 
@@ -972,11 +1080,14 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         }
     }
 
+    bool const replay = job.Replay;
     session.Active.reset();
     session.Outbox.clear();
     session.Reply.clear();
     session.Shown.clear();
-    return true;
+
+    // A replay's session exists only for that one question.
+    return !replay;
 }
 }
 
@@ -1207,6 +1318,88 @@ std::string AskFromConsole(Player* player, std::string const& style, std::string
     Submit(player, session, config, "e" + std::to_string(++counter % 100000), style == "default" ? config.style : style,
         true);
     return session.Active ? "Queued." : "The request queue is full.";
+}
+
+std::string ReplayFromConsole(std::string const& style, uint32 line, std::string path)
+{
+    Config const config = GetConfig();
+    if (!config.enabled)
+        return "The companion is switched off (AICompanion.Enable).";
+
+    // By default the recordings to replay sit next to the evaluation file.
+    if (path.empty())
+    {
+        std::size_t const slash = config.evalFile.rfind('/');
+        if (slash == std::string::npos)
+            return "Give the path of a recording, or set AICompanion.EvalFile so the default folder is known.";
+
+        path = config.evalFile.substr(0, slash + 1) + "aicompanion-replay.jsonl";
+    }
+
+    std::ifstream file(path);
+    if (!file)
+        return "Cannot read " + path + ".";
+
+    std::string text;
+    for (uint32 i = 0; i < line && std::getline(file, text); ++i)
+    {
+        if (i + 1 < line)
+            text.clear();
+    }
+
+    nlohmann::json const record = nlohmann::json::parse(text, nullptr, false);
+    if (!line || !record.is_object())
+        return Acore::StringFormat("Line {} of {} is not a recorded question.", line, path);
+
+    if (!record.contains("snapshot") || !record["snapshot"].is_string() || !record.contains("question"))
+        return "That recording has no character state: it was made before replay existed. Record the question "
+               "again with .aicompanion ask.";
+
+    auto job = std::make_shared<Job>();
+    static uint32 counter = 0;
+    job->Id = "r" + std::to_string(++counter % 100000);
+    job->UserText = record.value("question", std::string());
+    job->Style = LoadStyle(config.stylesDir, style == "default" ? config.style : style);
+    job->Eval = true;
+    job->Replay = true;
+    job->Started = Clock::now();
+    job->Character = record.value("character", std::string("replay"));
+    job->Snapshot = record["snapshot"].get<std::string>();
+    if (auto const lookups = record.find("lookups"); lookups != record.end() && lookups->is_array())
+        job->Recorded = *lookups;
+
+    // The handles in the recorded results refer to the rows of the recording.
+    if (auto const rows = record.find("rows"); rows != record.end() && rows->is_array())
+    {
+        std::vector<std::string> lines;
+        for (auto const& row : *rows)
+            lines.push_back(row.is_string() ? row.get<std::string>() : std::string());
+
+        job->Rows.Load(std::move(lines));
+    }
+
+    std::lock_guard<std::mutex> guard(SessionMutex);
+
+    // A session of its own under an id no character has, dropped when the answer is recorded.
+    Session& session = Sessions[ObjectGuid::Create<HighGuid::Player>(0x7FF00000u + counter % 100000)];
+    if (session.Active)
+        return "Still busy with an earlier replay under the same number; try again in a moment.";
+
+    CollectLinkNames(job->Snapshot, session.Links);
+    CollectDungeonNames(session.Links);
+    job->Messages = BuildMessages(config, session, job->Snapshot, job->UserText, job->Style.Rules);
+
+    {
+        std::lock_guard<std::mutex> queueGuard(QueueMutex);
+        if (!Running || Queue.size() >= config.maxQueue)
+            return "The request queue is full.";
+
+        Queue.push_back(job);
+    }
+
+    QueueSignal.notify_one();
+    session.Active = std::move(job);
+    return "Queued.";
 }
 
 std::string ToolFromConsole(Player* player, std::string const& name, std::string const& argumentsJson)

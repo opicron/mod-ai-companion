@@ -83,6 +83,11 @@ public:
 
     std::size_t Size() const { return _rows.size(); }
 
+    // Every row in handle order, a withdrawn one as an empty string: for saving a question and
+    // loading it again.
+    std::vector<std::string> const& All() const { return _rows; }
+    void Load(std::vector<std::string> rows) { _rows = std::move(rows); }
+
 private:
     std::vector<std::string> _rows; // a withdrawn row is empty
 };

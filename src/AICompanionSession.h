@@ -33,8 +33,14 @@ void OnLogout(Player* player);
 // Returns a line for the caller; the answer itself arrives later. World thread only.
 std::string AskFromConsole(Player* player, std::string const& style, std::string const& question);
 
-// Runs one lookup tool for an online character and returns its raw result, without the model.
-// For testing the tools. World thread only.
+// Asks a recorded question again with nobody online: the character state and the results of the
+// lookups come from line `line` (counted from 1) of the recording at `path`, or of
+// aicompanion-replay.jsonl next to AICompanion.EvalFile when `path` is empty. The outcome is
+// appended to AICompanion.EvalFile like any console question. World thread only.
+std::string ReplayFromConsole(std::string const& style, uint32 line, std::string path);
+
+// Runs one lookup tool and returns its raw result, without the model. With no player only the
+// lookups about the world work. For testing the tools. World thread only.
 std::string ToolFromConsole(Player* player, std::string const& name, std::string const& argumentsJson);
 
 // Forgets the character's conversation, as "/ai reset" does. World thread only.

@@ -34,7 +34,8 @@ public:
             { "reset",    HandleReset,    SEC_ADMINISTRATOR, Console::Yes },
             { "tool",     HandleTool,     SEC_ADMINISTRATOR, Console::Yes },
             { "selftest", HandleSelfTest, SEC_ADMINISTRATOR, Console::Yes },
-            { "reload",   HandleReload,   SEC_ADMINISTRATOR, Console::Yes }
+            { "reload",   HandleReload,   SEC_ADMINISTRATOR, Console::Yes },
+            { "replay",   HandleReplay,   SEC_ADMINISTRATOR, Console::Yes }
         };
 
         static ChatCommandTable commandTable =
@@ -65,12 +66,21 @@ public:
     }
 
     // .aicompanion tool <character> <tool> [arguments as JSON]: the raw result of one lookup.
+    // .aicompanion replay <style> <line> [path]: ask a recorded question again, with nobody online.
+    static bool HandleReplay(ChatHandler* handler, std::string style, uint32 line, Tail path)
+    {
+        handler->SendSysMessage(AICompanion::ReplayFromConsole(style, line, std::string(path)));
+        return true;
+    }
+
+    // "-" as the character runs a lookup about the world with nobody online.
     static bool HandleTool(ChatHandler* handler, std::string character, std::string tool, Tail arguments)
     {
-        Player* player = ObjectAccessor::FindPlayerByName(character);
-        if (!player)
+        Player* player = character == "-" ? nullptr : ObjectAccessor::FindPlayerByName(character);
+        if (!player && character != "-")
         {
-            handler->SendErrorMessage("{} is not online.", character);
+            handler->SendErrorMessage("{} is not online. Use - as the character for a lookup about the world.",
+                character);
             return false;
         }
 

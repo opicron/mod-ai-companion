@@ -18,7 +18,7 @@ It works with the language model you choose: a hosted provider with an API key, 
 - **It knows where you are.** "Nearest repair vendor" comes with distance and direction.
 - **Your party counts.** "Can we do Zul'Farrak?" gets a real answer, bots included.
 - **Teach it your server.** Drop a text file about your rules or commands in a folder and it reads it.
-- **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it, and the server tidies every answer: no repeated names, no duplicate lines.
+- **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it, and the server tidies every answer: no repeated names, no duplicate lines. When something is simply not in your server's data, the server says so itself instead of letting the model fill the gap.
 - **It looks, but does not touch.** It never sells, equips or abandons anything.
 
 ## Examples
@@ -86,6 +86,9 @@ Then type `/ai hello` in game.
 | `/ai reset` | Clear the panel and the conversation. |
 | `/ai options` | Font, size, opacity, scale. Also the *Options* button in the panel. |
 | `/ai debug` | Show every lookup the model makes. |
+| `,` (comma) | Open the panel and start typing. Rebindable under *Key Bindings*. |
+| Enter | Send the question and give the cursor back to the game. |
+| `/` in an empty box | Switches to the normal chat box for a slash command. |
 | Up / Down in the input box | Recall one of your last 30 questions, to ask again or change. |
 
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
@@ -226,7 +229,8 @@ The `.conf.dist` file documents each one in full.
 <summary><b>Tests</b></summary>
 
 - The answer checks test themselves at every server start: look for `self-test: N checks passed` in the log, or run `.aicompanion selftest`.
-- `.aicompanion tool <character> <tool> <json>` returns one lookup's raw result, without the model.
+- `.aicompanion tool <character> <tool> <json>` returns one lookup's raw result, without the model. With `-` as the character, lookups about the world (items, NPCs, objects, quests, spells) run with nobody online.
+- `.aicompanion replay <style> <line>` asks a recorded question again with nobody online: the character state and the lookup results come from the recording, so two runs see identical data.
 - [`tests/tools_test.py`](tests/tools_test.py) runs every lookup that way against a live server:
   ```bash
   SOAP_AUTH=admin:password python3 tests/tools_test.py <online character>

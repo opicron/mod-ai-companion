@@ -924,6 +924,8 @@ end
 
 -- Up and down in the input box walk through earlier questions, so one can be asked again or
 -- changed first. The questions are kept between sessions.
+local askKeyAt    -- when the ask key last put the cursor in the box
+
 local function RememberQuestion(text)
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
     if text == "" then
@@ -940,9 +942,12 @@ local function RememberQuestion(text)
     db.inputHistory = history
 end
 
+-- Enter behaves as in the chat box: it sends what was typed, if anything, and gives the cursor
+-- back to the game either way.
 local function Submit()
     local text = input:GetText()
     input:SetText("")
+    input:ClearFocus()
     RememberQuestion(text)
     Ask(text)
 end
@@ -1290,7 +1295,11 @@ local function CreateUI()
     -- chat box with the slash already typed.
     input:SetScript("OnTextChanged", function(self, userInput)
         local text = self:GetText()
-        if text == HISTORY_END then
+        if userInput and askKeyAt and GetTime() - askKeyAt < 0.5 and #text == 1 then
+            -- The character of the key that opened the box (see AICompanion_Ask).
+            askKeyAt = nil
+            self:SetText("")
+        elseif text == HISTORY_END then
             -- Down past the newest question (or up past the oldest): an empty box.
             self:SetText("")
         elseif userInput and text == "/" then
@@ -1382,6 +1391,11 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
                 db[key] = value
             end
         end
+        -- The comma asks the AI, unless the player gave the action another key or uses the comma
+        -- for something else. Set for this session only; the player's saved bindings are untouched.
+        if not GetBindingKey("AICOMPANION_ASK") and (GetBindingAction(",") or "") == "" then
+            SetBinding(",", "AICOMPANION_ASK")
+        end
         if db.keepTranscript and db.transcript then
             -- What the links in the saved text need for their tooltips.
             npcInfo = db.npcInfo or npcInfo
@@ -1436,6 +1450,21 @@ end)
 -- Key binding (Key Bindings -> AI Companion); see Bindings.xml.
 BINDING_HEADER_AICOMPANION = "AI Companion"
 BINDING_NAME_AICOMPANION_TOGGLE = "Show or hide the AI Companion panel"
+BINDING_NAME_AICOMPANION_ASK = "Ask the AI Companion (open the panel and type)"
+
+-- Opens the panel if it is closed and puts the cursor in its input box.
+function AICompanion_Ask()
+    if not frame then
+        return
+    end
+    if not frame:IsShown() then
+        frame:Show()
+    end
+    input:SetFocus()
+    -- The key that got us here is also delivered to the box as a character, now that it has the
+    -- cursor; OnTextChanged drops that one character.
+    askKeyAt = GetTime()
+end
 
 function AICompanion_Toggle()
     if not frame then

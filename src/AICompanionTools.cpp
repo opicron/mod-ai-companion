@@ -590,6 +590,61 @@ float WeaponDps(ItemTemplate const& proto)
 }
 
 // Everything the tooltip would say that matters for advice.
+std::string const& ObjectLocation(uint32 entry);
+std::string NpcRef(uint32 entry);
+std::string ItemRef(uint32 entry);
+
+// What using an item does and, above all, where it has to be used: many quest items only work at
+// one object in the world (an altar, a forge, a brazier), which the item's use-spell names.
+std::string ItemUse(ItemTemplate const& proto)
+{
+    std::string out;
+    for (_Spell const& use : proto.Spells)
+    {
+        SpellInfo const* spell = use.SpellId > 0 && use.SpellTrigger == ITEM_SPELLTRIGGER_ON_USE
+            ? sSpellMgr->GetSpellInfo(use.SpellId) : nullptr;
+        if (!spell)
+            continue;
+
+        if (spell->RequiresSpellFocus)
+        {
+            // The objects that count as that place.
+            std::string places;
+            std::size_t found = 0;
+            for (auto const& [entry, object] : *sObjectMgr->GetGameObjectTemplates())
+                if (object.type == GAMEOBJECT_TYPE_SPELL_FOCUS && object.spellFocus.focusId == spell->RequiresSpellFocus
+                    && !object.name.empty() && ++found <= MaxSpawnsListed)
+                {
+                    std::string const& location = ObjectLocation(entry);
+                    places += Acore::StringFormat("{}object:{} {}{}", places.empty() ? "" : "; ", entry, object.name,
+                        location.empty() ? std::string(" (not placed in the open world)") : ", " + location);
+                }
+
+            out += places.empty()
+                ? std::string("  use: only works at a special object, which this database does not name\n")
+                : Acore::StringFormat("  use: only works when standing at {}{}\n", places,
+                      found > MaxSpawnsListed ? Acore::StringFormat(" (and {} more)", found - MaxSpawnsListed)
+                                              : std::string());
+        }
+
+        for (SpellEffectInfo const& effect : spell->Effects)
+        {
+            if ((effect.Effect == SPELL_EFFECT_CREATE_ITEM || effect.Effect == SPELL_EFFECT_CREATE_ITEM_2)
+                && effect.ItemType)
+                out += "  using it creates: " + ItemRef(effect.ItemType) + "\n";
+            else if (effect.Effect == SPELL_EFFECT_SUMMON && effect.MiscValue > 0
+                && sObjectMgr->GetCreatureTemplate(effect.MiscValue))
+                out += "  using it summons: " + NpcRef(effect.MiscValue) + "\n";
+        }
+    }
+
+    if (proto.StartQuest)
+        if (Quest const* quest = sObjectMgr->GetQuestTemplate(proto.StartQuest))
+            out += Acore::StringFormat("  starts the quest: quest:{} {}\n", proto.StartQuest, quest->GetTitle());
+
+    return out;
+}
+
 std::string ItemDetails(ItemTemplate const& proto, Player* player)
 {
     std::string out = ItemBrief(proto) + "\n";
@@ -616,10 +671,11 @@ std::string ItemDetails(ItemTemplate const& proto, Player* player)
     if (!proto.Description.empty())
         out += "  description: " + proto.Description + "\n";
 
+    out += ItemUse(proto);
     out += proto.SellPrice ? "  vendor sell price: " + Money(proto.SellPrice) + "\n" : "  cannot be sold to vendors\n";
 
-    uint32 const carried = player->GetItemCount(proto.ItemId, false);
-    uint32 const withBank = player->GetItemCount(proto.ItemId, true);
+    uint32 const carried = player ? player->GetItemCount(proto.ItemId, false) : 0;
+    uint32 const withBank = player ? player->GetItemCount(proto.ItemId, true) : 0;
     if (withBank)
         out += Acore::StringFormat("  the player has {} (equipped or in bags) and {} in the bank\n",
             carried, withBank - carried);
@@ -1218,14 +1274,21 @@ std::string Shorten(std::string const& text)
 std::unordered_map<uint32, std::vector<uint32>> const& QuestFollowers();
 std::unordered_map<uint32, std::vector<uint32>> const& QuestPredecessors();
 
+std::string QuestItemWhere(uint32 itemId);
+
 std::string QuestDetails(Quest const& quest, Player* player)
 {
     uint32 const id = quest.GetQuestId();
     std::string out = Acore::StringFormat("quest:{} {} (level {}, requires level {})\n", id, quest.GetTitle(),
-        player->GetQuestLevel(&quest), quest.GetMinLevel());
+        player ? player->GetQuestLevel(&quest) : quest.GetQuestLevel(), quest.GetMinLevel());
 
-    char const* status = "not started";
-    if (player->GetQuestRewardStatus(id))
+    // Without a character (a lookup made from the console with nobody online) only the quest's own
+    // data is known.
+    char const* status = player ? "not started" : "unknown: no character is online for this lookup";
+    if (!player)
+    {
+    }
+    else if (player->GetQuestRewardStatus(id))
         status = "already completed and turned in";
     else
     {
@@ -1250,16 +1313,31 @@ std::string QuestDetails(Quest const& quest, Player* player)
         if (!target || !quest.RequiredNpcOrGoCount[i])
             continue;
 
+        // Each objective comes with where it is, so "where do I find them" is answered from data.
         if (target > 0)
-            out += Acore::StringFormat("  needs: {}x {}\n", quest.RequiredNpcOrGoCount[i], NpcRef(target));
+        {
+            std::string const& location = NpcLocation(target);
+            out += Acore::StringFormat("  needs: {}x {} - {}\n", quest.RequiredNpcOrGoCount[i], NpcRef(target),
+                location.empty() ? std::string("no fixed spawn: summoned during the quest, or inside an instance")
+                                 : "found in " + location);
+        }
         else if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(-target))
-            out += Acore::StringFormat("  needs: {}x object {}\n", quest.RequiredNpcOrGoCount[i], object->name);
+        {
+            std::string const& location = ObjectLocation(-target);
+            out += Acore::StringFormat("  needs: {}x object:{} {} - {}\n", quest.RequiredNpcOrGoCount[i], -target,
+                object->name, location.empty() ? std::string("not placed in the open world") : "found in " + location);
+        }
     }
 
     for (uint32 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
         if (quest.RequiredItemId[i] && quest.RequiredItemCount[i])
-            out += Acore::StringFormat("  needs: {}x {}\n", quest.RequiredItemCount[i],
-                ItemRef(quest.RequiredItemId[i]));
+            out += Acore::StringFormat("  needs: {}x {} - {}\n", quest.RequiredItemCount[i],
+                ItemRef(quest.RequiredItemId[i]), QuestItemWhere(quest.RequiredItemId[i]));
+
+    // An item handed over when the quest is accepted is usually the tool for it: say where it is used.
+    if (uint32 const given = quest.GetSrcItemId())
+        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(given))
+            out += Acore::StringFormat("  given when accepted: {}\n{}", ItemRef(given), ItemUse(*proto));
 
     std::string const starters = JoinSources(QuestNpcs(sObjectMgr->GetCreatureQuestRelationMap(), id),
         QuestObjects(sObjectMgr->GetGOQuestRelationMap(), id));
@@ -1279,7 +1357,7 @@ std::string QuestDetails(Quest const& quest, Player* player)
         if (quest.RewardChoiceItemId[i])
             out += "  reward choice: " + ItemRef(quest.RewardChoiceItemId[i]) + "\n";
 
-    int32 const money = quest.GetRewOrReqMoney(player->GetLevel());
+    int32 const money = quest.GetRewOrReqMoney(player ? player->GetLevel() : uint8(quest.GetMinLevel()));
     if (money > 0)
         out += "  reward money: " + Money(static_cast<uint32>(money)) + "\n";
 
@@ -2649,6 +2727,56 @@ std::string CraftSources(SourceIndex const& index, uint32 itemId)
     }
 
     return out.empty() ? out : "Created by:\n" + out;
+}
+
+// For an item a quest asks for: where it is got, from the first entry of each kind of source.
+std::string QuestItemWhere(uint32 itemId)
+{
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
+    if (!proto)
+        return "unknown item";
+
+    SourceIndex const& index = Sources();
+    std::vector<uint32> const references = ReferencesContaining(index, itemId);
+    auto const objects = [&index](uint32 lootId)
+    {
+        std::vector<std::string> names;
+        if (auto const owners = index.Owners[LOOT_KIND_GAMEOBJECT].find(lootId);
+            owners != index.Owners[LOOT_KIND_GAMEOBJECT].end())
+            for (uint32 const entry : owners->second)
+                if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(entry))
+                {
+                    std::string const& location = ObjectLocation(entry);
+                    names.push_back(Acore::StringFormat("object:{} {}{}", entry, object->name,
+                        location.empty() ? std::string() : ", " + location));
+                }
+
+        return names;
+    };
+
+    std::string out;
+    for (std::string const& section : { CreatureSources(index, LOOT_KIND_CREATURE, "dropped by", itemId, references),
+             OtherSources(index, LOOT_KIND_GAMEOBJECT, "looted from", itemId, references, objects),
+             VendorSources(*proto), CraftSources(index, itemId) })
+    {
+        std::size_t const titleEnd = section.find(":\n- ");
+        if (titleEnd == std::string::npos)
+            continue;
+
+        std::size_t const entryStart = titleEnd + 4;
+        std::string entry = section.substr(entryStart, section.find('\n', entryStart) - entryStart);
+        if (entry.size() > MaxSourceHintBytes)
+        {
+            std::size_t const space = entry.rfind(' ', MaxSourceHintBytes);
+            entry = entry.substr(0, space == std::string::npos ? MaxSourceHintBytes : space) + "...";
+        }
+
+        out += (out.empty() ? "" : "; ") + section.substr(0, titleEnd) + ": " + entry;
+    }
+
+    return out.empty() ? "no drop, object, vendor or recipe is listed: it is handed over or made during the quest "
+                         "(look the item up with lookup_item)"
+                       : out;
 }
 
 // Where an item comes from, in one phrase: the first entry of each kind of source that has one.
@@ -5016,7 +5144,7 @@ std::string LookupSpell(Player* player, std::string_view query)
             origin.Talent ? Acore::StringFormat("talent (its row opens at level {}); not taught by a trainer",
                                 origin.Level)
                           : Acore::StringFormat("trainer spell, level {}, {}", origin.Level, Money(origin.Cost)),
-            player->HasSpell(spellId) ? ", the character knows it" : "");
+            player && player->HasSpell(spellId) ? ", the character knows it" : "");
     };
 
     uint32 id = 0;
@@ -5063,8 +5191,9 @@ std::string LookupSpell(Player* player, std::string_view query)
     KeepBest(matches, total);
     std::string out = total > matches.size()
         ? Acore::StringFormat("{} spells match; the {} closest. ", total, matches.size()) : std::string();
-    out += Acore::StringFormat("The character is a level {} {}.\n", player->GetLevel(),
-        ClassNameOf(player->getClass()));
+    if (player)
+        out += Acore::StringFormat("The character is a level {} {}.\n", player->GetLevel(),
+            ClassNameOf(player->getClass()));
     std::size_t lines = 0;
     for (NameMatch const& match : matches)
     {
@@ -5343,7 +5472,7 @@ std::string const& ToolDefinitionsJson()
 {
     static std::string const definitions = R"JSON([
 {"type":"function","function":{"name":"list_inventory","description":"List the items the player carries in bags and/or stores in the bank, with counts and item ids. Equipped gear is already in the character state.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all"],"description":"Which storage to list."},"filter":{"type":"string","description":"Optional: only items whose name contains this text."}},"required":["location"]}}},
-{"type":"function","function":{"name":"lookup_item","description":"Look up any item in the game by name (or part of it) or by item id. Returns stats, type, level requirement, vendor price and how many the player owns.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id."}},"required":["query"]}}},
+{"type":"function","function":{"name":"lookup_item","description":"Look up any item in the game by name (or part of it) or by item id. Returns stats, type, level requirement, vendor price, how many the player owns, and for an item that is used: where it has to be used (the altar, forge or other object, with its location), what using it creates or summons, and the quest it starts. Use it for 'where do I use X' and 'what does X do'; never guess that from the quest log.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot or type. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."}},"required":[]}}},
 {"type":"function","function":{"name":"item_sources","description":"Where an item comes from: vendors that sell it (with price and location), quests that reward it, creatures that drop it (with drop chance and zone), chests and containers, fishing, skinning, pickpocketing, and the profession spell that creates it. Use it for any 'where do I get' or 'how do I obtain' question.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Numeric item id (preferred, as in item:123) or the item's name."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_nearby","description":"NPCs closest to where the player is standing right now, with distance, compass direction, zone and map coordinates. Use it for every 'nearest', 'nearby', 'close by' or 'where can I ... around here' question (vendor, repair, trainer, innkeeper, flight master, bank). Never answer those from an earlier message or from memory.","parameters":{"type":"object","properties":{"role":{"type":"string","enum":["vendor","repairs","class trainer","profession trainer","flight master","innkeeper","banker","auctioneer","stable master","battlemaster","quest giver"],"description":"Service the NPC must offer."},"name":{"type":"string","description":"Optional words that must appear in the NPC's name or title, e.g. 'mining', 'reagent', 'rogue'. With role 'class trainer' and no name, only trainers for the player's own class are listed; give a class here only when the player asked about another class. For a profession trainer give the profession, e.g. 'tailoring'."}},"required":[]}}},
@@ -5363,7 +5492,7 @@ std::string const& ToolDefinitionsJson()
 {"type":"function","function":{"name":"zone_info","description":"A zone at a glance: its level range, whose territory it is, its flight points, and the zones that fit the character's level. With only a level: the zones for that level. Use it for 'what level is X', 'where should I go next', 'where do I level at 35'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name; leave out for the zone the player is in."},"level":{"type":"integer","description":"List zones for this level instead of the character's own."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_spell","description":"A class spell or talent by name or id: which class it belongs to, the level each rank is trained at and what it costs, or that it is a talent and not taught by a trainer, and whether this character knows it. Use it for 'when do I get X', 'what does rank 3 of X cost', 'is X a talent'. For everything a class learns at a level use class_spells.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Spell name, part of it, or numeric spell id."}},"required":["query"]}}},
 {"type":"function","function":{"name":"read_guide","description":"Open one of the server's guides (listed in the system prompt) and return its full text. Read the matching guide before answering any question on its subject.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Guide name exactly as listed, for example playerbots."}},"required":["name"]}}},
-{"type":"function","function":{"name":"lookup_quest","description":"Look up a quest by title (or part of it) or by quest id. Returns level, objectives, who gives it and takes it, rewards, and the player's progress on it.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Quest title, part of a title, or numeric quest id."}},"required":["query"]}}},
+{"type":"function","function":{"name":"lookup_quest","description":"Look up a quest by title (or part of it) or by quest id. Returns level, objectives with where each creature or object is and where each needed item comes from, any item handed over at the start with the place it has to be used, who gives the quest and takes it, rewards, and the player's progress. Use it for 'where do I find X for this quest' and 'how do I do this quest'; do not describe a quest from its title.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Quest title, part of a title, or numeric quest id."}},"required":["query"]}}},
 {"type":"function","function":{"name":"quest_chain","description":"The whole chain a quest belongs to, from its first stage to its last, with the character's status on every stage (done, in the log, can be picked up now, not yet and why) and the next step with who gives it or takes it. Use it for 'what comes after this quest', 'how many steps are left', 'why can I not get quest X', 'where am I in this chain'. lookup_quest gives one quest's details; this gives the order.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Quest id (as in quest:123) or the title of any stage."}},"required":["query"]}}},
 {"type":"function","function":{"name":"lookup_object","description":"Look up a game object by name (or part of it) or by id: altars, shrines, chests, books, forges, plants and other things a quest tells the player to find or use an item at. Returns where it is, with map coordinates. Use it when the player cannot find such a place; do not guess its location. Names can be spelled oddly in the data, so search with one distinctive word.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Object name, part of a name, or numeric id."}},"required":["query"]}}},
 {"type":"function","function":{"name":"lookup_npc","description":"Look up an NPC or creature by name (or part of it) or by id. Returns level, role (vendor, trainer, quest giver...) and the zone where it is found.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"NPC name, part of a name, or numeric NPC id."}},"required":["query"]}}}
@@ -5571,6 +5700,14 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
 
     if (!known)
         return Miss("There is no tool named " + name + ".");
+
+    // Lookups about the world work with nobody online; the ones about a character need one.
+    static constexpr std::array<std::string_view, 7> worldOnly =
+        { "lookup_item", "item_sources", "lookup_npc", "lookup_object", "lookup_quest", "lookup_spell", "read_guide" };
+    if (!player && std::find(worldOnly.begin(), worldOnly.end(), name) == worldOnly.end())
+        return Miss(name + " reads a character (position, bags, quests, group), and none is online for this "
+                           "lookup. Without one only these work: lookup_item, item_sources, lookup_npc, "
+                           "lookup_object, lookup_quest, lookup_spell, read_guide.");
 
     if (name == "find_items")
         return FindItems(player, arguments);

@@ -2,4 +2,7 @@
   <Binding name="AICOMPANION_TOGGLE" header="AICOMPANION">
     AICompanion_Toggle()
   </Binding>
+  <Binding name="AICOMPANION_ASK">
+    AICompanion_Ask()
+  </Binding>
 </Bindings>
