@@ -16,7 +16,7 @@
 --   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
 
 local PREFIX = "AICMP"
-local PROTOCOL = 2   -- 2: the server may send styled parts and money (see BuildLink)
+local PROTOCOL = 3   -- 2: styled parts and money (see BuildLink); 3: place links may carry a label
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -220,11 +220,13 @@ local function BuildLink(token)
         end
     elseif kind == "p" then
         -- A place on a zone map. Everything the click needs is in the link itself.
-        local zone, x, y, name = body:match("^(%d+)%^([%d%.]+)%^([%d%.]+)%^(.*)$")
+        local zone, x, y, name, label = body:match("^(%d+)%^([%d%.]+)%^([%d%.]+)%^([^%^]*)%^?(.*)$")
         if zone then
-            -- Only the coordinates are shown, to keep lines short; the zone is in the tooltip.
+            -- A row gives the place a name to show; otherwise only the coordinates are shown, to
+            -- keep lines short. The zone and the coordinates are in the tooltip either way.
             placeNames[zone] = name
-            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. "|h[" .. x .. ", " .. y .. "]|h|r"
+            local text = label ~= "" and Sanitize(label) or (x .. ", " .. y)
+            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. "|h[" .. text .. "]|h|r"
         end
     elseif kind == "d" then
         local id, name, kindText, entrance = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^(.*)$")

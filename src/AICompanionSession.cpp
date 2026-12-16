@@ -165,6 +165,7 @@ struct Session
     std::string          Reply;  // whole answer so far, as the model wrote it
     std::string          Shown;  // what was sent: rows in place of handles, links made, lines tidied
     bool                 Styled = true; // the addon draws styled parts (protocol 2); false: plain words
+    bool                 PlaceLabels = true; // the addon shows a place link's own label (protocol 3)
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
@@ -1048,7 +1049,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         // Exactly what goes to the player is what is remembered and recorded.
         session.Shown += tidy;
-        session.Outbox += session.Styled ? tidy : PlainStyles(tidy);
+        std::string const known = session.PlaceLabels ? tidy : UnlabelPlaces(tidy);
+        session.Outbox += session.Styled ? known : PlainStyles(known);
     }
 
     if (done && !job.Finished)
@@ -1292,6 +1294,7 @@ void HandleMessage(Player* player, std::string_view payload)
             std::lock_guard<std::mutex> guard(SessionMutex);
             Session& session = Sessions[player->GetGUID()];
             session.Styled = protocol >= 2;
+            session.PlaceLabels = protocol >= 3;
             remembers = !session.History.empty();
         }
 

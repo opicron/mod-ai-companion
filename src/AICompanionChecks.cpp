@@ -1199,6 +1199,36 @@ std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std:
 // Rules for the text of an answer
 // ---------------------------------------------------------------------------------------------
 
+std::string UnlabelPlaces(std::string_view text)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        std::size_t const close = text.compare(i, 6, "[[loc:") == 0 ? text.find("]]", i) : std::string_view::npos;
+        if (close == std::string_view::npos)
+        {
+            out += text[i++];
+            continue;
+        }
+
+        // loc:<zone>:<x>:<y>[:<label>]
+        std::string_view const body = text.substr(i + 2, close - i - 2);
+        std::size_t colon = 0;
+        for (int field = 0; field < 4 && colon != std::string_view::npos; ++field)
+            colon = body.find(':', colon + 1);
+
+        if (colon == std::string_view::npos)
+            out.append(text.substr(i, close + 2 - i));
+        else
+            out += "[[dim:" + std::string(Trimmed(body.substr(colon + 1))) + "]]  [["
+                + std::string(body.substr(0, colon)) + "]]";
+
+        i = close + 2;
+    }
+
+    return out;
+}
+
 std::size_t MarkerEnd(std::string_view text, std::size_t at)
 {
     std::size_t const close = text.find("]]", at + 2);
@@ -1646,6 +1676,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             && ChooseLinkTarget("Divino-matic Rod", 0, 16, "item:8548") == "item:8548",
             "without a sign the first seen is taken; a single target is itself");
     }
+
+    expect(UnlabelPlaces("[[npc:1]]  [[loc:440:58.9:53.0:The Noxious Lair]]  x [[loc:1:2.0:3.0]]")
+        == "[[npc:1]]  [[dim:The Noxious Lair]]  [[loc:440:58.9:53.0]]  x [[loc:1:2.0:3.0]]",
+        "a labelled place becomes a name and a plain place link for an older addon");
 
     // What the model says before its answer is dropped, and remembered.
     expect(IsNarration("Let me check the quests.") && IsNarration("The player is in Booty Bay.")

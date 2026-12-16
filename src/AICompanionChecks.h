@@ -204,6 +204,11 @@ bool IsTailOfLongerName(std::string_view text, std::size_t at);
 std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std::size_t end,
     std::string_view targets);
 
+// For an addon that does not know place links with a label (protocol 2 and older):
+// "[[loc:440:58.9:53.0:Tanaris]]" becomes "[[dim:Tanaris]]  [[loc:440:58.9:53.0]]", the name as a
+// plain part in front of the link, as rows were written before.
+std::string UnlabelPlaces(std::string_view text);
+
 // Where the marker that opens at `at` ("[[") closes: the position of its "]]", or npos when it does
 // not close on the same line within a marker's length. An unclosed "[[" is then ordinary text.
 std::size_t MarkerEnd(std::string_view text, std::size_t at);

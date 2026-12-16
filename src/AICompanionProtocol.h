@@ -59,7 +59,7 @@ namespace AICompanion
 {
 constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
-constexpr unsigned         ProtocolVersion = 2; // 2: styled parts and money tokens
+constexpr unsigned         ProtocolVersion = 3; // 2: styled parts and money tokens; 3: place links with a label
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

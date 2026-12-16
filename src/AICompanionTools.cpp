@@ -107,6 +107,8 @@ constexpr std::size_t MaxQueriesPerLookup = 6; // things one lookup may name, se
 constexpr std::size_t MaxRowsPerLookup = 6; // entries with a handle that one ranked lookup shows the model
 constexpr std::size_t MinRepeatedNameBytes = 3;
 constexpr std::size_t MaxRareDrops = 3;
+constexpr uint32 MaxDroppersOfOwnLoot = 5;      // an item more creatures than this drop is not a rare's own
+constexpr std::size_t MaxPlaceLabelBytes = 38;  // with the zone and coordinates it has to fit in a marker
 constexpr std::size_t MaxStyledPartBytes = 54; // a styled part with its brackets fits in a marker (64 bytes)
 constexpr float ShipStopRange = 800.0f;     // a dock or zeppelin tower is this close to its town's flight point
 constexpr float FlightMasterRange = 60.0f;  // a flight master stands this close to their flight point
@@ -3094,6 +3096,22 @@ std::string QuestTaker(uint32 questId)
     return out;
 }
 
+// A place as one link that shows `label` instead of its coordinates: "[[loc:440:58.9:53.0:Tanaris]]".
+// Without a map position for the point it is just the label, dimmed.
+std::string LabelledPlace(uint32 zoneId, float x, float y, std::string_view label)
+{
+    std::string clean;
+    for (char const c : label.substr(0, MaxPlaceLabelBytes))
+        if (c != ':' && c != '[' && c != ']' && c != '^' && c != '|' && c != '\n')
+            clean += c;
+
+    std::string const marker(Trim(ZoneCoordinates(zoneId, x, y)));
+    if (marker.size() < 4 || clean.empty())
+        return marker.empty() ? Dim(clean) : marker;
+
+    return marker.substr(0, marker.size() - 2) + ":" + clean + "]]";
+}
+
 // ", 120 yards north-east" from the player, or nothing when the point is on another map.
 std::string DistanceText(Player* player, SpawnPoint const& point)
 {
@@ -3991,6 +4009,24 @@ std::string FlightPointName(Player* player, TaxiNodesEntry const& node)
                           : Acore::StringFormat("{} (flight master {})", node.name[LOCALE_enUS], master);
 }
 
+// How many creature loot tables list an item directly. Counted once.
+uint32 CreaturesDropping(uint32 itemId)
+{
+    static std::unordered_map<uint32, uint32> const counts = []
+    {
+        std::unordered_map<uint32, uint32> out;
+        for (auto const& [lootId, rows] : Sources().Contents[LOOT_KIND_CREATURE])
+            for (LootContent const& row : rows)
+                if (row.Item)
+                    ++out[row.Item];
+
+        return out;
+    }();
+
+    auto const found = counts.find(itemId);
+    return found == counts.end() ? 0 : found->second;
+}
+
 // ---------------------------------------------------------------------------------------------
 // flight_paths: boats and zeppelins
 // ---------------------------------------------------------------------------------------------
@@ -4830,6 +4866,11 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
                 if (!proto || proto->Quality < ITEM_QUALITY_UNCOMMON)
                     continue;
 
+                // Not what half the zone drops as well (the distress beacons of Tanaris): that is no
+                // reason to look for this creature.
+                if (CreaturesDropping(row.Item) > MaxDroppersOfOwnLoot)
+                    continue;
+
                 char const* const verdict = ShortVerdict(UpgradeNote(player, scorer, *proto));
                 drops.emplace_back(proto->Quality, Acore::StringFormat("[[item:{}]] ({}{}{})", row.Item,
                     proto->Name1, *verdict ? ", " : "", verdict));
@@ -4857,8 +4898,7 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
             LevelText(*creature), PlaceText(*first), DistanceText(player, *first),
             count > 1 ? Acore::StringFormat(" ({} possible spawn points)", count) : std::string(),
             dropText.empty() ? std::string("; no uncommon or better drop of its own") : dropText,
-            DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry),
-                Dim(Acore::StringFormat("level {}", creature->minlevel)), Where(player, *first), rowDrop }))) });
+            DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry), Where(player, *first), rowDrop }))) });
     }
 
     if (rares.empty())
@@ -5242,10 +5282,12 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             pet.empty() ? std::string()
                         : Acore::StringFormat(" (tameable{}: {})", canTame ? "" : " only with exotic pets", pet),
             count, busiest->first + ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y))
-            + DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry), Dim("level " + LevelText(*creature)),
-                  Dim(busiest->first),
-                  std::string(Trim(ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y))),
-                  pet.empty() ? std::string() : Dim(pet.substr(0, pet.find(','))) })) });
+            // A question about pets needs the creature and where it is: the level and, when a family
+            // was asked for, the family are left out. The place is one link that shows its name.
+            + DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry),
+                  tameable || !family.empty() ? std::string() : Dim("level " + LevelText(*creature)),
+                  LabelledPlace(zone->ID, places[busiest->first].X, places[busiest->first].Y, busiest->first),
+                  pet.empty() || !family.empty() ? std::string() : Dim(pet.substr(0, pet.find(','))) })) });
     }
 
     std::string const range = minLevel || maxLevel
@@ -6189,8 +6231,14 @@ std::string ResolveLink(std::string_view marker)
         if (second == std::string_view::npos || !ParseId(Trim(rest.substr(0, first)), zoneId))
             return {};
 
+        // A row may give the link a label of its own, "loc:440:58.9:53.0:The Noxious Lair": the
+        // link then shows that name, and the coordinates stay in its tooltip.
+        std::size_t const third = rest.find(':', second + 1);
         std::string const x(Trim(rest.substr(first + 1, second - first - 1)));
-        std::string const y(Trim(rest.substr(second + 1)));
+        std::string const y(Trim(rest.substr(second + 1,
+            third == std::string_view::npos ? third : third - second - 1)));
+        std::string const label = third == std::string_view::npos ? std::string()
+                                                                  : CleanName(Trim(rest.substr(third + 1)), 40);
         AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId);
         auto const isNumber = [](std::string const& text)
         {
@@ -6201,7 +6249,8 @@ std::string ResolveLink(std::string_view marker)
         if (!zone || !zone->area_name[LOCALE_enUS] || !isNumber(x) || !isNumber(y))
             return {};
 
-        return Acore::StringFormat("\\Lp{}^{}^{}^{}\\E", zoneId, x, y, CleanName(zone->area_name[LOCALE_enUS], 60));
+        return Acore::StringFormat("\\Lp{}^{}^{}^{}{}\\E", zoneId, x, y, CleanName(zone->area_name[LOCALE_enUS], 60),
+            label.empty() ? std::string() : "^" + label);
     }
 
     if (kind == "dungeon")
