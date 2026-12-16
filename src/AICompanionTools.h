@@ -6,6 +6,7 @@
 // Read-only lookups the model can call, and the links it can ask for.
 // Everything here reads game state, so world thread only unless noted.
 
+#include "AICompanionChecks.h"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -51,18 +52,12 @@ struct AnswerStyle
 // the name is empty or the file cannot be used. Reads the file each time. World thread only.
 AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
 
-// Makes the list lookups add (or stop adding) a display row to each entry. World thread only.
-void SetDisplayRows(bool enabled);
-
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
 // With `rows`, list lookups register a finished line for each entry there and tag the entry with its
-// handle ("R3", counted over the whole question); only the first few entries of a lookup are shown.
+// handle; of a ranked list only the first few entries are shown, and only those can be used.
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
-    bool* usable = nullptr, std::vector<std::string>* rows = nullptr);
-
-// Replaces the handles in a piece of the model's answer (complete lines) with their finished lines.
-std::string ExpandRows(std::string_view text, std::vector<std::string> const& rows);
+    bool* usable = nullptr, RowBook* rows = nullptr);
 
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;
@@ -79,20 +74,6 @@ void CollectDungeonNames(LinkNames& names);
 // [[kind:id]] markers and a link written next to its own name is reduced to one
 // link. Unless `final`, stops at the last line or sentence end; `consumed` is how
 // much of `raw` the result covers. Reads the world data to check markers: world thread only.
-// Keeps what the line rules need to remember across the pieces of one answer as it is streamed:
-// which entries were listed already and how many.
-class LineTidier
-{
-public:
-    std::string Apply(std::string_view text);
-
-private:
-    std::unordered_set<std::string> _seen;
-    std::size_t _entries = 0;
-    std::size_t _blank = 0;
-    bool        _started = false;
-};
-
 // With `tidier`, `raw` must be complete lines of an answer that is still arriving (pass final = true
 // for each piece); without it, final = true means `raw` is the whole answer.
 std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed,
@@ -101,6 +82,10 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 // A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
 // evaluation record and for tests.
 std::string PlainAnswer(std::string_view linked);
+
+// The same text with styled parts and money written as plain words and every link marker kept: what
+// is sent to an addon that does not know styled parts yet (protocol 1).
+std::string PlainStyles(std::string_view linked);
 
 // Where a travel link leads.
 struct TravelTarget

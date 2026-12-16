@@ -14,6 +14,7 @@
 #include "httplib.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -89,7 +90,15 @@ public:
             if (!line.empty() && line.back() == '\r')
                 line.remove_suffix(1);
 
-            HandleLine(line);
+            // An event with a field of an unexpected type is skipped, not allowed to end the answer.
+            try
+            {
+                HandleLine(line);
+            }
+            catch (nlohmann::json::exception const&)
+            {
+            }
+
             start = end + 1;
         }
 
@@ -287,8 +296,10 @@ void Apply(Corrections const& corrections, nlohmann::json& body)
 }
 }
 
-StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds)
+StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
+    uint32_t totalSeconds)
 {
+    auto const stopAt = std::chrono::steady_clock::now() + std::chrono::seconds(totalSeconds);
     StreamResult out;
     ParsedUrl const url = ParseHttpUrl(config.url);
     if (!url.Valid)
@@ -327,6 +338,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
         client.set_write_timeout(timeoutSeconds);
 
         SseReader reader(sink);
+        bool timedOut = false;
 
         // Player text is not guaranteed to be valid UTF-8; replace rather than throw.
         httplib::Result const result = client.Post(url.Path, headers,
@@ -337,11 +349,27 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
                     return false;
 
                 reader.Feed(data, length);
-                return true;
+                if (std::chrono::steady_clock::now() < stopAt)
+                    return true;
+
+                timedOut = true;
+                return false;
             });
 
         if (sink.Cancel.load())
             return out;
+
+        if (timedOut)
+        {
+            reader.Finish();
+            out.TimedOut = true;
+            out.Content = std::move(reader.Content());
+            out.PromptTokens = reader.PromptTokens();
+            out.CachedTokens = reader.CachedTokens();
+            out.CompletionTokens = reader.CompletionTokens();
+            out.ReasoningBytes = reader.ReasoningBytes();
+            return out;
+        }
 
         out.Status = result ? result->status : 0;
         if (result && (result->status == 400 || result->status == 422) && attempt < 4)

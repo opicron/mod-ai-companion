@@ -4,6 +4,7 @@
 #define MOD_AI_COMPANION_CHECKS_H
 
 #include <nlohmann/json.hpp>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,6 +59,90 @@ std::string ArgumentProblem(nlohmann::json const& parameters, nlohmann::json con
 // Mistakes in the tool definitions themselves (a required field that is not declared, a tool
 // without a name, ...). Empty when they are sound.
 std::vector<std::string> ToolSchemaProblems(nlohmann::json const& definitions);
+
+// ---------------------------------------------------------------------------------------------
+// Rows: finished answer lines written by the server, which the model refers to by handle
+// ---------------------------------------------------------------------------------------------
+
+// What a lookup appends to an entry it has a row for, followed by the handle ("R3").
+inline constexpr std::string_view RowTag = " || handle ";
+
+// The rows of one question. A handle is "R" and the row's number, counted from 1 over all the
+// lookups of the question. Only rows the model was actually shown can be used.
+class RowBook
+{
+public:
+    // Registers a line and returns the tag to append to the entry: " || handle R3".
+    std::string Add(std::string line);
+
+    // Withdraws a row the model is not shown after all.
+    void Hide(std::size_t number);
+
+    // The line of a handle that was given out and not withdrawn, or nullptr.
+    std::string const* Find(std::size_t number) const;
+
+    std::size_t Size() const { return _rows.size(); }
+
+private:
+    std::vector<std::string> _rows; // a withdrawn row is empty
+};
+
+// Of the entries with a handle in a lookup result, keeps the first `max` lines and withdraws the
+// rows of the others, so the server decides which entries can be shown. Says how many were left out.
+std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows);
+
+// Puts the rows in place of the handles in a piece of the model's answer (complete lines).
+// "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
+// "R3, R5", becomes the row or rows. A handle inside a sentence becomes the row's link. A line
+// that is a handle nobody gave out is dropped; text that merely looks like one ("R2-D2") stays.
+//
+// Words of its own that the model adds after a handle ("R3: needs a group") are kept, dimmed and cut
+// to a few words, only when they say something the row does not. `plain` turns a row into the text
+// the player reads (link names included), for that comparison; without it the row's raw text is used.
+using RowPlainText = std::function<std::string(std::string const& row)>;
+std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {});
+
+// Whether a note says anything that `rowText` does not already say.
+bool NoteAddsSomething(std::string_view note, std::string_view rowText);
+
+// ---------------------------------------------------------------------------------------------
+// Rules for the text of an answer
+// ---------------------------------------------------------------------------------------------
+
+// Rules about whole lines: no bullet in front of an entry, no entry listed twice, no runs of blank
+// lines, no short line that only announces a lookup, and a backstop on the number of entries.
+// Works on complete lines and keeps its state between the pieces of one answer.
+class LineTidier
+{
+public:
+    std::string Apply(std::string_view text);
+
+    // Call once after the last piece: a line saying how many entries the backstop left out, or empty.
+    std::string Finish();
+
+private:
+    std::vector<std::string> _seen;
+    std::size_t _entries = 0;
+    std::size_t _dropped = 0;
+    std::size_t _blank = 0;
+    bool        _started = false;
+};
+
+// Where the marker that opens at `at` ("[[") closes: the position of its "]]", or npos when it does
+// not close on the same line within a marker's length. An unclosed "[[" is then ordinary text.
+std::size_t MarkerEnd(std::string_view text, std::size_t at);
+
+// For a marker of a kind that does not exist ("[[zone:Tanaris]]", "[[Tanaris]]"): the text to show
+// in its place. Empty for the kinds that do exist.
+std::string UnknownMarkerText(std::string_view marker);
+
+// "see quest:123 for that" becomes "see [[quest:123]] for that": an id written without its brackets
+// is still a reference. Ids inside markers are left alone.
+std::string WrapBareIds(std::string const& text);
+
+// At most `maxBytes` of `text`, ending at a line break when there is one, so nothing is cut in the
+// middle of a line (or of a handle, or of a UTF-8 sequence).
+std::string CutAtLine(std::string text, std::size_t maxBytes);
 
 // Runs the built-in checks of the functions above. Returns one line per failure; `passed` receives
 // the number of checks that held.

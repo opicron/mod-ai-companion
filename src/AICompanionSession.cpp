@@ -70,6 +70,9 @@ constexpr uint32 MaxRounds = 6;
 constexpr uint32 MinRoundSeconds = 3; // with less time left than this a model call is not started
 constexpr uint32 MaxRetryPause = 10;  // seconds
 constexpr uint32 MaxLookupsPerQuestion = 8;
+constexpr double SlowLookupMs = 50.0; // a lookup slower than this is logged as a warning
+constexpr std::size_t MinMemberLinkBytes = 5;
+constexpr std::size_t MaxLinkNamesKept = 2000; // CollectLinkNames stops at 3000
 constexpr std::size_t MaxToolResultBytes = 64000;
 
 struct Job
@@ -101,10 +104,11 @@ struct Job
 
     // The line rules' memory for the answer being streamed. World thread only.
     LineTidier Tidy;
+    bool       Finished = false; // the last piece of the answer has been prepared for sending
 
     // Finished lines the lookups of this question registered; the model refers to them by handle
     // ("R3") and the server puts them in. Only used by styles that ask for rows. World thread only.
-    std::vector<std::string> Rows;
+    RowBook Rows;
 
     // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
     // world thread only after the job is done.
@@ -141,7 +145,8 @@ struct Session
     std::string          Raw;    // text received from the worker, not yet checked for names to link
     std::string          Outbox; // linked text not yet sent
     std::string          Reply;  // whole answer so far, as the model wrote it
-    std::string          Shown;  // the same with row handles replaced by their lines, for the history
+    std::string          Shown;  // what was sent: rows in place of handles, links made, lines tidied
+    bool                 Styled = true; // the addon draws styled parts (protocol 2); false: plain words
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
@@ -245,14 +250,21 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
     job->Eval = eval;
     job->Started = Clock::now();
     ClearPartial(session);
+    // Names gathered over a long conversation are let go before the collection is full and stops
+    // taking new ones; the current state and the next lookups bring back the ones in use.
+    if (session.Links.size() > MaxLinkNamesKept)
+        session.Links.clear();
+
     std::string const snapshot = BuildSnapshot(player);
     CollectLinkNames(snapshot, session.Links);
 
     CollectDungeonNames(session.Links);
 
     // Group members too: their link shows level, class, spec and gear on hover.
+    // A short name ("Tank") would turn that word into a link wherever it is written.
     for (GroupMember const& member : GroupMembers(player))
-        session.Links.emplace(member.Name, "member:" + member.Name);
+        if (member.Name.size() >= MinMemberLinkBytes)
+            session.Links.emplace(member.Name, "member:" + member.Name);
     job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
 
     {
@@ -496,7 +508,7 @@ void RunJob(Job& job)
                 break;
             }
 
-            result = StreamChat(config, body, job.Sink, std::min(config.timeoutSeconds, left));
+            result = StreamChat(config, body, job.Sink, std::min(config.timeoutSeconds, left), left);
             ++job.ModelCalls;
             job.PromptTokens += result.PromptTokens;
             job.CachedTokens += result.CachedTokens;
@@ -517,6 +529,8 @@ void RunJob(Job& job)
         if (job.Sink.Cancel.load())
             break;
 
+        // Stopped in the middle of a stream with nothing to show for it.
+        outOfTime = outOfTime || (result.TimedOut && result.Content.empty());
         if (outOfTime)
         {
             Note(job, config, Acore::StringFormat("stopped after {} s (AICompanion.RequestDeadlineSeconds)",
@@ -545,13 +559,19 @@ void RunJob(Job& job)
             grown = true;
             maxTokens *= 2;
             ReleaseHeld(job, false);
+            if (!held && !result.Content.empty() && result.Content.back() != '\n')
+            {
+                std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+                job.Sink.Pending += "\n";
+            }
+
             Note(job, config, "a lookup request was cut off by the token limit; asked again with twice the room");
             continue;
         }
 
         if (result.ToolCalls.empty())
         {
-            if (result.Content.empty() && !retriedEmpty && !lastRound)
+            if (result.Content.empty() && !retriedEmpty && !lastRound && !result.TimedOut)
             {
                 retriedEmpty = true;
                 ReleaseHeld(job, false);
@@ -676,7 +696,7 @@ void WorkerLoop()
 }
 
 // Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread.
-void ServeTools(Player* player, Session& session, Job& job)
+void ServeTools(Player* player, Session& session, Job& job, Config const& config)
 {
     std::vector<ToolCall> calls;
     {
@@ -689,17 +709,21 @@ void ServeTools(Player* player, Session& session, Job& job)
 
     LinkNames& links = session.Links;
     ++job.Rounds;
-    SetDisplayRows(job.Style.Rows);
     for (ToolCall& call : calls)
     {
         std::size_t offset = 0;
         Send(player, "T~" + job.Id + "~"
             + TakeEscapedPiece(call.Name + " " + call.Arguments, offset, MaxReasonBytes, true));
+        double lookupMs = 0.0;
+
         // The same lookup that already failed in this request would fail again: say so instead.
         std::string const key = call.Name + "\n" + call.Arguments;
         if (++job.LookupCount > MaxLookupsPerQuestion)
+        {
+            call.Usable = false;
             call.Result = Acore::StringFormat("Not run: this question has used its {} lookups. Answer now from "
                 "what you have, and say what is still unknown.", MaxLookupsPerQuestion);
+        }
         else if (job.FailedLookups.count(key))
         {
             call.Usable = false;
@@ -709,22 +733,28 @@ void ServeTools(Player* player, Session& session, Job& job)
         }
         else
         {
+            // Lookups run on the thread that runs the game, so what they cost is watched.
+            Clock::time_point const began = Clock::now();
             call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
                 job.Style.Rows ? &job.Rows : nullptr);
+            lookupMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+            if (lookupMs > SlowLookupMs)
+                LOG_WARN("module.aicompanion", "mod-ai-companion: lookup {} {} took {:.0f} ms on the world thread",
+                    call.Name, call.Arguments, lookupMs);
+            else if (config.debug)
+                LOG_INFO("module.aicompanion", "mod-ai-companion: lookup {} took {:.1f} ms", call.Name, lookupMs);
             if (!call.Usable)
                 job.FailedLookups.insert(key);
         }
 
         CollectLinkNames(call.Result, links);
-        if (call.Result.size() > MaxToolResultBytes)
-            call.Result.resize(MaxToolResultBytes);
+        call.Result = CutAtLine(std::move(call.Result), MaxToolResultBytes);
 
         if (job.Eval)
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
-                                    { "usable", call.Usable }, { "result", call.Result } });
+                                    { "usable", call.Usable }, { "ms", lookupMs }, { "result", call.Result } });
     }
 
-    SetDisplayRows(false);
 
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
@@ -817,15 +847,14 @@ void WriteEvalRecord(Config const& config, Player* player, Job const& job, Sessi
         return;
 
     // What the player would see: the reply with every known name turned into a link marker.
-    std::size_t consumed = 0;
-    std::string const shown = Linkify(session.Shown, session.Links, true, consumed);
+    std::string const& shown = session.Shown;
     nlohmann::json const record = {
         { "character", player->GetName() },
         { "style", job.Style.Name },
         { "question", job.UserText },
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
-        { "rows", job.Rows.size() },
+        { "rows", job.Rows.Size() },
         { "checks", job.Checks },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
                      { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
@@ -858,7 +887,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     }
 
     Job& job = *session.Active;
-    ServeTools(player, session, job);
+    ServeTools(player, session, job, config);
 
     bool done = false;
     std::string error;
@@ -878,16 +907,33 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (ready)
     {
         // Handles the model wrote become the lines the lookups prepared, before links are made.
-        std::string const piece = ExpandRows(std::string_view(session.Raw).substr(0, ready), job.Rows);
-        session.Shown += piece;
+        // Only for styles that work with handles: elsewhere "R2" in an answer is just text. With
+        // such a style a handle no lookup gave out is dropped, never shown as a code.
+        std::string const piece = job.Style.Rows
+            ? ExpandRows(std::string_view(session.Raw).substr(0, ready), job.Rows,
+                  [](std::string const& row) { return PlainAnswer(row); })
+            : session.Raw.substr(0, ready);
         std::size_t linked = 0;
-        session.Outbox += Linkify(piece, session.Links, true, linked, &job.Tidy);
+        std::string const tidy = Linkify(piece, session.Links, true, linked, &job.Tidy);
         session.Raw.erase(0, ready);
+
+        // Exactly what goes to the player is what is remembered and recorded.
+        session.Shown += tidy;
+        session.Outbox += session.Styled ? tidy : PlainStyles(tidy);
     }
 
-    if (done)
+    if (done && !job.Finished)
+    {
+        job.Finished = true;
+        std::string const tail = job.Tidy.Finish();
+        session.Shown += tail;
+        session.Outbox += tail;
         while (!session.Outbox.empty() && session.Outbox.back() == '\n')
             session.Outbox.pop_back();
+
+        while (!session.Shown.empty() && session.Shown.back() == '\n')
+            session.Shown.pop_back();
+    }
 
     session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done));
     if (!done || !session.Outbox.empty())
@@ -1095,9 +1141,13 @@ void HandleMessage(Player* player, std::string_view payload)
         // a /reload; without it the addon marks its saved transcript as an earlier session.
         bool remembers = false;
         {
+            // The addon says which protocol it speaks; an older one gets rows as plain words.
+            uint32 protocol = 1;
+            ParseNumber(NextField(rest), protocol);
             std::lock_guard<std::mutex> guard(SessionMutex);
-            auto const found = Sessions.find(player->GetGUID());
-            remembers = found != Sessions.end() && !found->second.History.empty();
+            Session& session = Sessions[player->GetGUID()];
+            session.Styled = protocol >= 2;
+            remembers = !session.History.empty();
         }
 
         Send(player, !config.enabled ? std::string("OFF~disabled")

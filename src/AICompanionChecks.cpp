@@ -11,6 +11,32 @@ namespace AICompanion
 {
 namespace
 {
+constexpr std::size_t MaxMarkerBytes = 200;
+constexpr std::size_t MaxAnswerEntries = 12;      // backstop; lookups already limit what they show
+constexpr std::size_t MaxAnnouncementBytes = 80;  // a longer line says more than "let me check"
+constexpr std::size_t MaxNoteWords = 6;           // of the model's own words after a row
+
+bool IsWord(char c)
+{
+    return std::isalnum(static_cast<unsigned char>(c)) || static_cast<unsigned char>(c) >= 0x80;
+}
+
+std::string_view Trimmed(std::string_view text)
+{
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+        text.remove_prefix(1);
+
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+        text.remove_suffix(1);
+
+    return text;
+}
+
+bool StartsWith(std::string_view text, std::string_view prefix)
+{
+    return text.compare(0, prefix.size(), prefix) == 0;
+}
+
 bool IsDigit(char c)
 {
     return std::isdigit(static_cast<unsigned char>(c)) != 0;
@@ -57,32 +83,40 @@ bool IsAbsent(nlohmann::json const& value)
 }
 }
 
-std::vector<std::string> UnbackedMarkers(std::string_view answer, std::string_view shown)
+std::vector<std::string> UnbackedMarkers(std::string_view rawAnswer, std::string_view shown)
 {
     static constexpr std::array<std::string_view, 7> kinds =
         { "item", "quest", "npc", "dungeon", "object", "spell", "loc" };
+
+    // An id written without brackets is turned into a link later, so it counts here too.
+    std::string const answer = WrapBareIds(std::string(rawAnswer));
     std::vector<std::string> out;
-    for (std::size_t at = answer.find("[["); at != std::string_view::npos; at = answer.find("[[", at + 2))
+    for (std::size_t at = answer.find("[["); at != std::string::npos; at = answer.find("[[", at + 2))
     {
         std::size_t const close = answer.find("]]", at);
-        if (close == std::string_view::npos)
+        if (close == std::string::npos)
             break;
 
-        std::string_view const body = answer.substr(at + 2, close - at - 2);
+        std::string_view const body = std::string_view(answer).substr(at + 2, close - at - 2);
         std::size_t const colon = body.find(':');
-        if (colon == std::string_view::npos
-            || std::find(kinds.begin(), kinds.end(), body.substr(0, colon)) == kinds.end())
+        if (colon == std::string_view::npos)
+            continue;
+
+        // As the link resolver reads it: any letter case, spaces around the parts.
+        std::string const kind = Lowered(Trimmed(body.substr(0, colon)));
+        std::string_view const target = Trimmed(body.substr(colon + 1));
+        if (std::find(kinds.begin(), kinds.end(), kind) == kinds.end())
             continue;
 
         // A marker with a name instead of an id is resolved by name later; only ids can be made up.
-        std::string_view const target = body.substr(colon + 1);
-        if (body.substr(0, colon) != "loc" && !IsNumber(target))
+        if (kind != "loc" && !IsNumber(target))
             continue;
 
-        if (ContainsReference(shown, body) || std::find(out.begin(), out.end(), body) != out.end())
+        std::string const reference = kind + ":" + std::string(target);
+        if (ContainsReference(shown, reference) || std::find(out.begin(), out.end(), reference) != out.end())
             continue;
 
-        out.emplace_back(body);
+        out.push_back(reference);
     }
 
     return out;
@@ -344,6 +378,496 @@ std::vector<std::string> ToolSchemaProblems(nlohmann::json const& definitions)
     return out;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+// Reads a handle at the start of `text`: "R" and digits standing alone. "R2-D2" and "R2D2" are
+// words, not handles.
+bool ReadHandle(std::string_view text, std::size_t& number, std::size_t& length)
+{
+    if (text.size() < 2 || text[0] != 'R' || !IsDigit(text[1]))
+        return false;
+
+    length = 1;
+    number = 0;
+    while (length < text.size() && IsDigit(text[length]) && number < 100000)
+        number = number * 10 + static_cast<std::size_t>(text[length++] - '0');
+
+    if (length < text.size() && IsWord(text[length]))
+        return false;
+
+    return !(length + 1 < text.size() && text[length] == '-' && IsWord(text[length + 1]));
+}
+
+// Removes what models put in front of a list entry: a bullet, a list number, emphasis, brackets.
+std::string_view StripEntryStart(std::string_view text)
+{
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        text = Trimmed(text);
+        for (std::string_view const mark : { std::string_view("- "), std::string_view("* "),
+                 std::string_view("\xE2\x80\xA2 "), std::string_view("**"), std::string_view("`"),
+                 std::string_view("[["), std::string_view("[") })
+            if (StartsWith(text, mark))
+            {
+                text.remove_prefix(mark.size());
+                changed = true;
+            }
+
+        // "1. " and "2) "
+        std::size_t digits = 0;
+        while (digits < text.size() && IsDigit(text[digits]))
+            ++digits;
+
+        if (digits && digits + 1 < text.size() && (text[digits] == '.' || text[digits] == ')')
+            && text[digits + 1] == ' ')
+        {
+            text.remove_prefix(digits + 2);
+            changed = true;
+        }
+    }
+
+    return text;
+}
+
+// Removes what closes that decoration after a handle.
+std::string_view StripEntryEnd(std::string_view text)
+{
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        for (std::string_view const mark : { std::string_view("**"), std::string_view("`"), std::string_view("]]"),
+                 std::string_view("]") })
+            if (StartsWith(text, mark))
+            {
+                text.remove_prefix(mark.size());
+                changed = true;
+            }
+    }
+
+    return text;
+}
+
+// The link a row starts with, for a handle used inside a sentence; empty when it starts with text.
+std::string_view RowLink(std::string const& row)
+{
+    if (!StartsWith(row, "[["))
+        return {};
+
+    std::size_t const close = row.find("]]");
+    return close == std::string::npos ? std::string_view() : std::string_view(row).substr(0, close + 2);
+}
+
+// At most `count` words of `text`.
+std::string FirstWords(std::string_view text, std::size_t count)
+{
+    std::size_t end = 0;
+    for (std::size_t words = 0; words < count && end < text.size(); ++words)
+    {
+        end = text.find_first_not_of(' ', end);
+        if (end == std::string_view::npos)
+            return std::string(text);
+
+        end = std::min(text.find(' ', end), text.size());
+    }
+
+    return std::string(Trimmed(text.substr(0, end)));
+}
+
+// Text that can stand inside a styled part: no brackets, which would end the marker early.
+std::string CleanPart(std::string_view text)
+{
+    std::string out;
+    for (char const c : text)
+        if (c != '[' && c != ']')
+            out += c;
+
+    return out;
+}
+
+// Handles inside ordinary text become the link of their row. A handle nobody gave out stays as it
+// is: it is more likely a word ("R1 rank") than a reference.
+std::string InlineHandles(std::string_view text, RowBook const& rows)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        std::size_t number = 0;
+        std::size_t length = 0;
+        std::string const* row = nullptr;
+        if ((i == 0 || !IsWord(text[i - 1])) && ReadHandle(text.substr(i), number, length))
+            row = rows.Find(number);
+
+        std::string_view const link = row ? RowLink(*row) : std::string_view();
+        if (link.empty())
+        {
+            out += text[i++];
+            continue;
+        }
+
+        // "[[R3]]" and "**R3**": the decoration goes with the handle.
+        for (std::string_view const mark : { std::string_view("[["), std::string_view("**"), std::string_view("[") })
+            if (out.size() >= mark.size() && out.compare(out.size() - mark.size(), mark.size(), mark) == 0)
+            {
+                out.erase(out.size() - mark.size());
+                break;
+            }
+
+        out += link;
+        i += length;
+        i += text.size() - i - StripEntryEnd(text.substr(i)).size();
+    }
+
+    return out;
+}
+}
+
+std::string RowBook::Add(std::string line)
+{
+    _rows.push_back(std::move(line));
+    return std::string(RowTag) + "R" + std::to_string(_rows.size());
+}
+
+void RowBook::Hide(std::size_t number)
+{
+    if (number >= 1 && number <= _rows.size())
+        _rows[number - 1].clear();
+}
+
+std::string const* RowBook::Find(std::size_t number) const
+{
+    return number >= 1 && number <= _rows.size() && !_rows[number - 1].empty() ? &_rows[number - 1] : nullptr;
+}
+
+std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows)
+{
+    std::string out;
+    std::size_t shown = 0;
+    std::size_t hidden = 0;
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string_view const line = std::string_view(result).substr(start, end - start);
+        start = end + 1;
+
+        std::size_t const tag = line.rfind(RowTag);
+        if (tag != std::string_view::npos && ++shown > max)
+        {
+            // The row goes too: a handle the model was not shown must not work.
+            std::size_t number = 0;
+            std::size_t length = 0;
+            if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
+                rows.Hide(number);
+
+            ++hidden;
+            continue;
+        }
+
+        out.append(line);
+        out += '\n';
+    }
+
+    if (hidden)
+        out += "(" + std::to_string(hidden) + " more entries rank lower and are not shown. Answer from the ones "
+               "above; if the player wants others, call the lookup again with narrower arguments.)\n";
+
+    return out;
+}
+
+bool NoteAddsSomething(std::string_view note, std::string_view rowText)
+{
+    static constexpr std::array<std::string_view, 22> filler =
+    {
+        "the", "and", "for", "from", "with", "you", "your", "this", "that", "its", "has", "have", "can", "are",
+        "drop", "drops", "dropped", "best", "good", "also", "here", "there"
+    };
+
+    std::string const row = Lowered(rowText);
+    std::string const lowered = Lowered(note);
+    for (std::size_t i = 0; i < lowered.size();)
+    {
+        if (!IsWord(lowered[i]))
+        {
+            ++i;
+            continue;
+        }
+
+        std::size_t end = i;
+        while (end < lowered.size() && (IsWord(lowered[end]) || lowered[end] == '\''))
+            ++end;
+
+        std::string_view const word = std::string_view(lowered).substr(i, end - i);
+        i = end;
+        if (word.size() < 3 || std::find(filler.begin(), filler.end(), word) != filler.end())
+            continue;
+
+        if (row.find(word) == std::string::npos)
+            return true;
+    }
+
+    return false;
+}
+
+std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain)
+{
+    std::string out;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        bool const hasBreak = end < text.size();
+        std::string_view const line = text.substr(start, end - start);
+        start = end + 1;
+
+        // Is the line an entry: a handle, possibly decorated, then nothing, a separator or more handles?
+        std::string_view rest = StripEntryStart(line);
+        std::size_t number = 0;
+        std::size_t length = 0;
+        bool entry = ReadHandle(rest, number, length);
+        if (entry)
+        {
+            // "R1 and R2" lists two entries; "R1 and the vendor next to it" is a sentence.
+            std::string_view after = Trimmed(StripEntryEnd(rest.substr(length)));
+            bool const separated = after.empty()
+                || std::string_view(":-,.;").find(after.front()) != std::string_view::npos;
+            if (StartsWith(after, "and "))
+                after = Trimmed(after.substr(4));
+
+            entry = separated || ReadHandle(StripEntryStart(after), number, length);
+            ReadHandle(rest, number, length);
+        }
+
+        if (!entry)
+        {
+            out += InlineHandles(line, rows);
+            if (hasBreak)
+                out += '\n';
+
+            continue;
+        }
+
+        // One or more handles ("R3, R5"), then an optional note of the model's own.
+        std::vector<std::string const*> found;
+        bool unknown = false;
+        for (;;)
+        {
+            std::string const* row = rows.Find(number);
+            unknown = unknown || !row;
+            if (row)
+                found.push_back(row);
+
+            rest = StripEntryEnd(rest.substr(length));
+            std::string_view next = Trimmed(rest);
+            while (!next.empty() && (next.front() == ',' || next.front() == ';'))
+                next = Trimmed(next.substr(1));
+
+            if (StartsWith(next, "and "))
+                next = Trimmed(next.substr(4));
+
+            next = StripEntryStart(next);
+            if (!ReadHandle(next, number, length))
+                break;
+
+            rest = next;
+        }
+
+        // A handle nobody gave out takes its line with it; nothing sensible can be shown for it.
+        if (found.empty())
+            continue;
+
+        std::string_view note = Trimmed(rest);
+        while (!note.empty() && std::string_view(":-,.;").find(note.front()) != std::string_view::npos)
+            note = Trimmed(note.substr(1));
+
+        if (std::none_of(note.begin(), note.end(), IsWord))
+            note = {};
+
+        for (std::size_t i = 0; i < found.size(); ++i)
+        {
+            out += *found[i];
+
+            // The model's own words go at the end, dimmed, and only when they say something the
+            // row does not: "R3: upgrade, drops in Zul'Farrak" on a row that says so adds nothing.
+            if (i + 1 == found.size() && !note.empty()
+                && NoteAddsSomething(note, plain ? plain(*found[i]) : *found[i]))
+            {
+                // An id in the note ("quest:1446") is a reference too, and a link cannot sit inside a
+                // dimmed part, so such a note is shown as ordinary text.
+                std::string const words = WrapBareIds(FirstWords(InlineHandles(note, rows), MaxNoteWords));
+                out += "  " + (words.find("[[") == std::string::npos ? "[[dim:" + CleanPart(words) + "]]" : words);
+            }
+
+            if (i + 1 < found.size() || hasBreak)
+                out += '\n';
+        }
+    }
+
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rules for the text of an answer
+// ---------------------------------------------------------------------------------------------
+
+std::size_t MarkerEnd(std::string_view text, std::size_t at)
+{
+    std::size_t const close = text.find("]]", at + 2);
+    if (close == std::string_view::npos || close - at > MaxMarkerBytes)
+        return std::string_view::npos;
+
+    return text.substr(at, close - at).find('\n') == std::string_view::npos ? close : std::string_view::npos;
+}
+
+std::string UnknownMarkerText(std::string_view marker)
+{
+    static constexpr std::array<std::string_view, 13> kinds =
+        { "item", "quest", "npc", "dungeon", "object", "spell", "member", "loc", "dim", "good", "warn", "bad",
+          "money" };
+    std::string_view const body = marker.substr(2, marker.size() - 4);
+    std::size_t const colon = body.find(':');
+    if (colon == std::string_view::npos)
+    {
+        std::string_view const text = Trimmed(body);
+        return std::string(text.empty() ? std::string_view(" ") : text);
+    }
+
+    if (std::find(kinds.begin(), kinds.end(), Lowered(Trimmed(body.substr(0, colon)))) != kinds.end())
+        return {};
+
+    std::string_view const text = Trimmed(body.substr(colon + 1));
+    return std::string(text.empty() ? std::string_view(" ") : text);
+}
+
+std::string WrapBareIds(std::string const& text)
+{
+    static constexpr std::array<std::string_view, 6> kinds = { "item", "quest", "npc", "dungeon", "object", "spell" };
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (text.compare(i, 2, "[[") == 0)
+        {
+            std::size_t const close = MarkerEnd(text, i);
+            std::size_t const end = close == std::string::npos ? i + 2 : close + 2;
+            out.append(text, i, end - i);
+            i = end;
+            continue;
+        }
+
+        // Not after "[[": that is a marker the model did not finish, not a bare id.
+        bool wrapped = false;
+        if ((i == 0 || !IsWord(text[i - 1])) && !(i >= 2 && text.compare(i - 2, 2, "[[") == 0))
+            for (std::string_view const kind : kinds)
+            {
+                if (text.compare(i, kind.size(), kind) != 0 || i + kind.size() >= text.size()
+                    || text[i + kind.size()] != ':')
+                    continue;
+
+                std::size_t end = i + kind.size() + 1;
+                while (end < text.size() && IsDigit(text[end]))
+                    ++end;
+
+                if (end == i + kind.size() + 1)
+                    continue;
+
+                out += "[[" + text.substr(i, end - i) + "]]";
+                i = end;
+                wrapped = true;
+                break;
+            }
+
+        if (!wrapped)
+            out += text[i++];
+    }
+
+    return out;
+}
+
+std::string CutAtLine(std::string text, std::size_t maxBytes)
+{
+    if (text.size() <= maxBytes)
+        return text;
+
+    std::size_t const line = text.rfind('\n', maxBytes);
+    if (line != std::string::npos)
+    {
+        text.resize(line + 1);
+        return text;
+    }
+
+    // One enormous line: at least do not end inside a UTF-8 sequence.
+    std::size_t cut = maxBytes;
+    while (cut && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+        --cut;
+
+    text.resize(cut);
+    return text;
+}
+
+std::string LineTidier::Apply(std::string_view text)
+{
+    std::string out;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        std::string_view line = text.substr(start, end - start);
+        start = end + 1;
+
+        std::string_view trimmed = Trimmed(line);
+        if (trimmed.empty())
+        {
+            if (++_blank <= 1 && _started)
+                out += '\n';
+
+            continue;
+        }
+
+        // "- [[item:1]] ..." and "* [[item:1]] ..." are entries with a bullet nobody asked for.
+        if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' '
+            && StartsWith(Trimmed(trimmed.substr(2)), "[["))
+            line = trimmed = Trimmed(trimmed.substr(2));
+
+        // An entry is a line that starts with a link followed by nothing, by " - " or by another
+        // marker (a row). A sentence that merely begins with a link ("[[item:5]] is the best of
+        // these.") is not one.
+        std::size_t const close = StartsWith(trimmed, "[[") ? MarkerEnd(trimmed, 0) : std::string_view::npos;
+        std::string_view const after = close == std::string_view::npos ? std::string_view()
+                                                                      : Trimmed(trimmed.substr(close + 2));
+        if (close != std::string_view::npos && (after.empty() || after.front() == '-' || StartsWith(after, "[[")))
+        {
+            std::string key(trimmed.substr(0, close + 2));
+            if (std::find(_seen.begin(), _seen.end(), key) != _seen.end())
+                continue;
+
+            _seen.push_back(std::move(key));
+            if (++_entries > MaxAnswerEntries)
+            {
+                ++_dropped;
+                continue;
+            }
+        }
+        else if (trimmed.size() <= MaxAnnouncementBytes && AnnouncesLookup(trimmed))
+            // "Let me check that." between lookups is not part of an answer.
+            continue;
+
+        _blank = 0;
+        _started = true;
+        out.append(line);
+        out += '\n';
+    }
+
+    return out;
+}
+
+std::string LineTidier::Finish()
+{
+    std::size_t const dropped = _dropped;
+    _dropped = 0;
+    return dropped ? "(" + std::to_string(dropped) + " more not shown)\n" : std::string();
+}
+
 std::vector<std::string> RunSelfTests(std::size_t& passed)
 {
     std::vector<std::string> failures;
@@ -435,6 +959,102 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(!ToolSchemaProblems(nlohmann::json::parse(R"([{"type":"function","function":{"name":"a",)"
         R"("description":"d","parameters":{"type":"object","properties":{},"required":["x"]}}}])")).empty(),
         "a required argument that is not declared is reported");
+    // Rows and handles.
+    RowBook book;
+    expect(book.Add("[[npc:1]] - 80 yd N") == " || handle R1", "the first row gets handle R1");
+    book.Add("[[item:2]] - upgrade");
+    book.Add("[[quest:3]] - [[npc:9]] - 12 yd S");
+    book.Add("plain text row");
+    expect(ExpandRows("Two vendors.\nR1\nR2: best\nDone.", book)
+        == "Two vendors.\n[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\nDone.",
+        "handles become rows, and a note that adds nothing is dropped");
+    expect(ExpandRows("R2: needs a group of five players or more people", book)
+        == "[[item:2]] - upgrade  [[dim:needs a group of five players]]", "a note that adds something is kept, short");
+    expect(ExpandRows("- R1\n1. R2\n**R3**\n[[R1]]\nR2.", book)
+        == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\n[[quest:3]] - [[npc:9]] - 12 yd S\n[[npc:1]] - 80 yd N\n"
+           "[[item:2]] - upgrade", "decorated handles become rows");
+    expect(ExpandRows("R1, R2", book) == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade",
+        "two handles on a line become two rows");
+    expect(ExpandRows("R1 and R2: both fine", book)
+        == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade  [[dim:both fine]]", "handles joined by 'and' keep the note");
+    expect(ExpandRows("R1: better than R2", book) == "[[npc:1]] - 80 yd N  better than [[item:2]]",
+        "a handle inside a note becomes a link");
+    expect(ExpandRows("R2: already on quest:1446", book) == "[[item:2]] - upgrade  already on [[quest:1446]]",
+        "an id in a note becomes a link");
+    expect(!NoteAddsSomething("upgrade, Zul'Farrak drops", "Spellshock Leggings upgrade Zul'Farrak")
+        && !NoteAddsSomething("the best", "x") && NoteAddsSomething("needs a group", "Kilt level 50"),
+        "a note is judged by whether its words are new");
+    expect(ExpandRows("R2: Upgrade from the dungeon", book, [](std::string const& row) { return row + " dungeon"; })
+        == "[[item:2]] - upgrade", "the note is compared with the row as the player reads it");
+    expect(ExpandRows("R2 is the best pick.", book) == "[[item:2]] is the best pick.",
+        "a handle that starts a sentence becomes a link");
+    expect(ExpandRows("Take [[R2]] or (R3).", book) == "Take [[item:2]] or ([[quest:3]]).",
+        "handles in a sentence become links");
+    expect(ExpandRows("Intro\nR9: nice\nEnd", book) == "Intro\nEnd", "a handle nobody gave out takes its line");
+    expect(ExpandRows("R2-D2 is a pet.\nUse R1 rank 4 of R77.", book)
+        == "R2-D2 is a pet.\nUse [[npc:1]] rank 4 of R77.",
+        "words that look like handles stay");
+    expect(ExpandRows("R4 here", book) == "R4 here", "a row without a link is not put into a sentence");
+    expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
+
+    RowBook ranked;
+    std::string listing = "Header\n";
+    for (int i = 1; i <= 5; ++i)
+        listing += "- entry " + std::to_string(i) + ranked.Add("row " + std::to_string(i)) + "\n";
+
+    std::string const kept = KeepTopRows(listing, 3, ranked);
+    expect(kept.find("entry 3") != std::string::npos && kept.find("entry 4") == std::string::npos
+        && kept.find("(2 more entries") != std::string::npos, "only the top entries are shown");
+    expect(ranked.Find(3) && !ranked.Find(4) && !ranked.Find(5), "rows that were not shown cannot be used");
+    expect(ExpandRows("R4", ranked).empty(), "a withdrawn handle shows nothing");
+
+    // Line rules.
+    auto const tidy = [](std::string_view text)
+    {
+        LineTidier tidier;
+        return tidier.Apply(text) + tidier.Finish();
+    };
+
+    expect(tidy("A.\n- [[item:1]] - x\n[[item:1]] - again\n[[item:2]] - y\n") == "A.\n[[item:1]] - x\n[[item:2]] - y\n",
+        "bullets go and an entry is listed once");
+    expect(tidy("[[item:1]] - x\n[[item:1]] is the best of these.\n")
+        == "[[item:1]] - x\n[[item:1]] is the best of these.\n",
+        "a sentence that starts with a listed link is kept");
+    expect(tidy("Let me check that.\nAnswer.\n") == "Answer.\n", "a short announcement is dropped");
+    expect(tidy("One moment please: the vendor is at the gate and sells arrows, bullets and three kinds of food "
+                "for a few copper each.\n").size() > 40, "a long line with facts is kept");
+    expect(tidy("\n\nA\n\n\n\nB\n") == "A\n\nB\n", "blank lines are collapsed");
+    expect(tidy("[[npc:1]]  [[dim:repairs]]  [[dim:80 yd N]]\n[[npc:1]]  [[dim:repairs]]\n")
+        == "[[npc:1]]  [[dim:repairs]]  [[dim:80 yd N]]\n", "a row of styled parts is an entry too");
+    {
+        std::string many;
+        for (int i = 1; i <= 14; ++i)
+            many += "[[item:" + std::to_string(i) + "]] - x\n";
+
+        std::string const cut = tidy(many);
+        expect(cut.find("[[item:12]]") != std::string::npos && cut.find("[[item:13]]") == std::string::npos
+            && cut.find("(2 more not shown)") != std::string::npos, "the backstop says what it left out");
+    }
+
+    // Markers.
+    expect(MarkerEnd("[[item:5]] x", 0) == 8, "a marker closes on its line");
+    expect(MarkerEnd("Use [[ to open\nBuy [[item:5]]", 4) == std::string_view::npos,
+        "an unclosed bracket does not reach into the next line");
+    expect(UnknownMarkerText("[[zone:Tanaris]]") == "Tanaris" && UnknownMarkerText("[[Tanaris]]") == "Tanaris"
+        && UnknownMarkerText("[[item:5]]").empty() && UnknownMarkerText("[[Item: 5]]").empty()
+        && UnknownMarkerText("[[dim:80 yd N]]").empty() && UnknownMarkerText("[[money:26000]]").empty(),
+        "unknown kinds of marker become text, known ones stay");
+    expect(WrapBareIds("see quest:123 and [[item:5]], npc:x, myitem:9")
+        == "see [[quest:123]] and [[item:5]], npc:x, myitem:9",
+        "bare ids become markers");
+    expect(WrapBareIds("a [[ b\nitem:7") == "a [[ b\n[[item:7]]", "an unclosed bracket does not hide a later id");
+    expect(CutAtLine("line one\nline two || handle R12\n", 30) == "line one\n", "a result is cut at a line break");
+    expect(CutAtLine("short", 30) == "short", "a short result is left alone");
+
+    // The answer check sees through letter case, spaces and missing brackets.
+    expect(UnbackedMarkers("[[Item:999]] [[item: 998]] item:997", shown).size() == 3,
+        "made-up ids are found however they are written");
+    expect(UnbackedMarkers("[[Item: 1234]]", shown).empty(), "a shown id passes however it is written");
     return failures;
 }
 }

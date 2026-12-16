@@ -41,6 +41,9 @@
 //   \Ld<id>^<name>^<type>^<entrance>\E                   dungeon or raid
 //   \Lo<entry>^<name>^<location>\E                       game object (altar, chest, ...)
 //   \Ls<id>^<name>\E                                     spell (the client has the tooltip)
+//   \Lt<style>^<text>\E                                  a styled part of a row; style is d (dim),
+//                                                        g (good), w (warn) or b (bad). Protocol 2.
+//   \L$<copper>\E                                        an amount of money, drawn as coins. Protocol 2.
 //   \Lp<zone id>^<x>^<y>^<zone name>\E                   place on a zone map (x, y in percent)
 //   \Lm<name>^<level>^<class>^<spec, role>^<item level>^<status>\E   character (group member)
 // The addon turns these into hyperlinks. A link is never split across messages.
@@ -56,7 +59,7 @@ namespace AICompanion
 {
 constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
-constexpr unsigned         ProtocolVersion = 1;
+constexpr unsigned         ProtocolVersion = 2; // 2: styled parts and money tokens
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

@@ -51,6 +51,10 @@ struct StreamResult
     bool   Transient = false;
     uint32_t RetryAfter = 0;
 
+    // The stream was stopped because the time allowed for the whole question ran out. What had
+    // arrived is in Content; a half-received lookup request is dropped.
+    bool TimedOut = false;
+
     // Token counts as the server reported them; zero when it reports none.
     uint32_t PromptTokens = 0;
     uint32_t CachedTokens = 0;
@@ -70,7 +74,10 @@ struct StreamResult
 // A request field the server rejects as unsupported (temperature, max_tokens,
 // stream_options) is dropped or renamed and the request sent again; the
 // correction is remembered for that endpoint and model. Worker threads only.
-StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds);
+// `timeoutSeconds` bounds the silence between two pieces; `totalSeconds` bounds the whole call,
+// however steadily data keeps arriving.
+StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
+    uint32_t totalSeconds);
 }
 
 #endif

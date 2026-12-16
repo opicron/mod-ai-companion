@@ -101,10 +101,8 @@ constexpr std::size_t MaxZoneCreatures = 60;
 constexpr std::size_t MaxFishListed = 15;
 constexpr std::size_t MaxSourceHints = 8;   // item rows of find_items that also say where the item comes from
 constexpr std::size_t MaxSourceHintBytes = 170;
-constexpr std::string_view RowTag = " || handle ";
-constexpr std::size_t MaxRowsPerLookup = 8; // entries with a handle that one lookup shows the model
+constexpr std::size_t MaxRowsPerLookup = 6; // entries with a handle that one ranked lookup shows the model
 constexpr std::size_t MinRepeatedNameBytes = 3;
-constexpr std::size_t MaxAnswerEntries = 8;  // entry lines of an answer; more are cut
 constexpr std::size_t MaxRareDrops = 3;
 constexpr float FlightMasterRange = 60.0f;  // a flight master stands this close to their flight point
 
@@ -112,7 +110,7 @@ constexpr float FlightMasterRange = 60.0f;  // a flight master stands this close
 // out the way it should be shown, for styles that tell the model to copy rows instead of writing them.
 // Where the lookups of the current tool call register finished answer lines ("rows"). Null when the
 // answer style does not use them. World thread only.
-std::vector<std::string>* ActiveRows = nullptr;
+RowBook* ActiveRows = nullptr;
 
 // Registers a finished line for an entry and returns the tag that tells the model its handle. The
 // model shows the entry by writing the handle; the server puts the line in its place, so the link,
@@ -122,8 +120,66 @@ std::string DisplayRow(std::string const& row)
     if (!ActiveRows)
         return {};
 
-    ActiveRows->push_back(row);
-    return Acore::StringFormat("{}R{}", RowTag, ActiveRows->size());
+    return ActiveRows->Add(row);
+}
+
+std::string_view Trim(std::string_view text);
+
+// The parts of a row. A row is the thing's link followed by at most three parts, always in the
+// order "what it is", "where", "the answer". The addon draws each kind of part its own way, so no
+// separators or filler words ("drops", "sold by") are written.
+std::string Styled(std::string_view kind, std::string_view text)
+{
+    std::string clean;
+    for (char const c : text)
+        if (c != '[' && c != ']' && c != '\n' && c != '\r' && c != '^')
+            clean += c;
+
+    std::string_view const trimmed = Trim(clean);
+    return trimmed.empty() ? std::string() : Acore::StringFormat("[[{}:{}]]", kind, trimmed);
+}
+
+std::string Dim(std::string_view text) { return Styled("dim", text); }   // what it is, where, counts
+std::string Good(std::string_view text) { return Styled("good", text); } // upgrade, known, done, fine
+std::string Warn(std::string_view text) { return Styled("warn", text); } // in progress, for later
+std::string Bad(std::string_view text) { return Styled("bad", text); }   // cannot use, missing, too low
+
+// An amount of money, drawn as coins. Nothing for zero.
+std::string Coins(uint32 copper)
+{
+    return copper ? Acore::StringFormat("[[money:{}]]", copper) : std::string();
+}
+
+std::string Parts(std::initializer_list<std::string> parts)
+{
+    std::string out;
+    for (std::string const& part : parts)
+        if (!part.empty())
+            out += (out.empty() ? "" : "  ") + part;
+
+    return out;
+}
+
+// The verdict of an item comparison as a row part.
+std::string VerdictPart(std::string_view verdict)
+{
+    if (verdict == "upgrade" || verdict == "fills an empty slot")
+        return Good(verdict == "upgrade" ? "upgrade" : "empty slot");
+
+    if (verdict == "cannot be used")
+        return Bad("cannot use");
+
+    if (verdict.compare(0, 9, "for later") == 0)
+        return Warn("for later");
+
+    return Dim(verdict == "already worn" ? "worn" : verdict);
+}
+
+// Of "quest giver, vendor, innkeeper" the one worth a row: the most specific, which is listed last.
+std::string MainRole(std::string const& roles)
+{
+    std::size_t const comma = roles.rfind(", ");
+    return comma == std::string::npos ? roles : roles.substr(comma + 2);
 }
 
 // Set when a lookup could not be carried out as asked: an unknown name or id, bad arguments. Such
@@ -639,7 +695,9 @@ std::string DescribeContainer(char const* title, std::map<uint32, uint32> const&
             break;
         }
 
-        out += Acore::StringFormat("- {}x {}\n", count, ItemBrief(*proto));
+        out += Acore::StringFormat("- {}x {}{}\n", count, ItemBrief(*proto),
+            DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", entry), Dim(Acore::StringFormat("{}x", count)),
+                Coins(proto->SellPrice * count) })));
         ++lines;
     }
 
@@ -879,6 +937,9 @@ char const* CompassDirection(float dx, float dy)
 
 std::string StringArgument(nlohmann::json const& arguments, char const* key);
 
+struct SpawnPoint;
+std::string Where(Player* player, SpawnPoint const& point);
+
 // "north-west" -> "NW", for rows.
 char const* ShortDirection(std::string_view direction)
 {
@@ -994,8 +1055,9 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
         out += Acore::StringFormat("- npc:{} {}{} ({}), {:.0f} yards {}, {}{}{}\n", data.id, creature->Name,
             creature->SubName.empty() ? "" : " <" + creature->SubName + ">", NpcRoles(creature->npcflag),
             sorted[i].first, direction, place, coordinates,
-            DisplayRow(Acore::StringFormat("[[npc:{}]] - {} - {:.0f} yd {}", data.id,
-                role.empty() ? NpcRoles(creature->npcflag) : role, sorted[i].first, ShortDirection(direction))));
+            DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", data.id),
+                Dim(role.empty() ? MainRole(NpcRoles(creature->npcflag)) : role),
+                Dim(Acore::StringFormat("{:.0f} yd {}", sorted[i].first, ShortDirection(direction))) })));
     }
 
     if (!listed)
@@ -1716,8 +1778,12 @@ std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
                 bossLevel - member.Level));
         }
 
-        out += Acore::StringFormat("    - {}: level {} {} ({}) - {}\n", member.Name, member.Level, member.Class, role,
-            level);
+        out += Acore::StringFormat("    - {}: level {} {} ({}) - {}{}\n", member.Name, member.Level, member.Class, role,
+            level, DisplayRow(Parts({ Acore::StringFormat("[[member:{}]]", member.Name),
+                Dim(Acore::StringFormat("{} {}", member.Level, member.Class)),
+                Dim(!member.Online ? std::string("offline") : member.Bot && !member.BotRole.empty() ? member.BotRole
+                    : member.Role),
+                level == "level is fine" ? Good("fine") : Warn(level) })));
         if (member.Role == "tank")
             tanks += (tanks.empty() ? "" : ", ") + member.Name;
         else if (member.Role == "tank or melee damage")
@@ -2040,7 +2106,7 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     std::string const name = Normalize(StringArgument(arguments, "name"));
     std::string const qualityText = Normalize(StringArgument(arguments, "min_quality"));
     if (category.empty() && slot.empty() && type.empty())
-        return "Give at least one of category, slot or type.";
+        return Miss("Give at least one of category, slot or type.");
 
     bool const usableOnly = BoolArgument(arguments, "usable_by_player");
     uint32 const minLevel = UIntArgument(arguments, "min_level", 0);
@@ -2151,9 +2217,9 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             note += " | the character already OWNS this item (bags or bank) and only has to equip it";
 
         char const* const verdict = ShortVerdict(note);
-        out += row + note + DisplayRow(Acore::StringFormat("[[item:{}]]{}{}{}", found[i]->ItemId,
-            *verdict ? " - " : "", verdict,
-            scored && i < MaxSourceHints ? " - " + ShortSource(*found[i], player) : std::string())) + "\n";
+        out += row + note + DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", found[i]->ItemId),
+            VerdictPart(verdict),
+            ActiveRows && scored && i < MaxSourceHints ? ShortSource(*found[i], player) : std::string() })) + "\n";
     }
 
     return out;
@@ -2417,15 +2483,77 @@ std::string OtherSources(SourceIndex const& index, LootKind kind, char const* ti
     return out + MoreLine(sources.size());
 }
 
+// Which vendors sell an item, and which quests hand it out: looked up for every row of an item
+// list, so both are indexed once instead of scanning every creature and quest each time.
+std::unordered_map<uint32, std::vector<uint32>> const& VendorsByItem()
+{
+    static std::unordered_map<uint32, std::vector<uint32>> const index = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> out;
+        for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
+            if (VendorItemData const* stock = sObjectMgr->GetNpcVendorItemList(entry))
+                for (VendorItem const* item : stock->m_items)
+                    out[item->item].push_back(entry);
+
+        for (auto& [item, vendors] : out)
+        {
+            std::sort(vendors.begin(), vendors.end());
+            vendors.erase(std::unique(vendors.begin(), vendors.end()), vendors.end());
+        }
+
+        return out;
+    }();
+    return index;
+}
+
+std::unordered_map<uint32, std::vector<uint32>> const& QuestsByItem()
+{
+    static std::unordered_map<uint32, std::vector<uint32>> const index = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> out;
+        auto const add = [&out](uint32 item, uint32 quest)
+        {
+            if (item && (out[item].empty() || out[item].back() != quest))
+                out[item].push_back(quest);
+        };
+
+        std::vector<uint32> ids;
+        for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+            ids.push_back(questId);
+
+        std::sort(ids.begin(), ids.end());
+        for (uint32 const questId : ids)
+        {
+            Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+            add(quest->GetSrcItemId(), questId);
+            for (uint32 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
+                add(quest->RewardChoiceItemId[i], questId);
+
+            for (uint32 i = 0; i < QUEST_REWARDS_COUNT; ++i)
+                add(quest->RewardItemId[i], questId);
+        }
+
+        return out;
+    }();
+    return index;
+}
+
 std::string VendorSources(ItemTemplate const& proto)
 {
     std::string out;
     std::size_t total = 0;
-    for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
+    auto const vendors = VendorsByItem().find(proto.ItemId);
+    if (vendors == VendorsByItem().end())
+        return {};
+
+    for (uint32 const entry : vendors->second)
     {
+        CreatureTemplate const* found = sObjectMgr->GetCreatureTemplate(entry);
         VendorItemData const* stock = sObjectMgr->GetNpcVendorItemList(entry);
-        if (!stock)
+        if (!found || !stock)
             continue;
+
+        CreatureTemplate const& creature = *found;
 
         auto const sold = std::find_if(stock->m_items.begin(), stock->m_items.end(),
             [&proto](VendorItem const* item) { return item->item == proto.ItemId; });
@@ -2450,8 +2578,16 @@ std::string QuestSources(uint32 itemId, Player* player = nullptr)
 {
     std::string out;
     std::size_t total = 0;
-    for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+    auto const quests = QuestsByItem().find(itemId);
+    if (quests == QuestsByItem().end())
+        return {};
+
+    for (uint32 const questId : quests->second)
     {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest)
+            continue;
+
         char const* how = quest->GetSrcItemId() == itemId ? "handed to you when you accept the quest" : nullptr;
         for (uint32 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
             if (quest->RewardChoiceItemId[i] == itemId)
@@ -2543,10 +2679,10 @@ std::string ShortSource(ItemTemplate const& proto, Player* player)
     std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
     std::pair<char const*, std::string> const sections[] =
     {
-        { "sold by ", VendorSources(proto) },
-        { "reward of ", QuestSources(proto.ItemId, player) },
-        { "crafted: ", CraftSources(index, proto.ItemId) },
-        { "drops from ", CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", proto.ItemId, references) }
+        { "vendor", VendorSources(proto) },
+        { "quest", QuestSources(proto.ItemId, player) },
+        { "crafted", CraftSources(index, proto.ItemId) },
+        { "", CreatureSources(index, LOOT_KIND_CREATURE, "Dropped by", proto.ItemId, references) }
     };
 
     for (auto const& [label, section] : sections)
@@ -2568,15 +2704,15 @@ std::string ShortSource(ItemTemplate const& proto, Player* player)
         }
 
         if (!isReference && section.find("world drop", entryStart) != std::string::npos)
-            return "world drop";
+            return Dim("world drop");
 
-        std::size_t const lineEnd = section.find('\n', entryStart);
-        bool const many = section.find("\n- ", lineEnd) != std::string::npos;
-        return Acore::StringFormat("{}{}{}", label, isReference ? "[[" + reference + "]]" : reference,
-            many ? " and others" : "");
+        if (!isReference)
+            return Dim(label);
+
+        return Parts({ Dim(label), "[[" + reference + "]]" });
     }
 
-    return "world drop or special source";
+    return Dim("special source");
 }
 
 std::string ItemSources(Player* player, std::string_view query)
@@ -2735,14 +2871,17 @@ std::string DistanceText(Player* player, SpawnPoint const& point)
         CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY()));
 }
 
-// For a row: "193 yd SW" from the player, or the place when it is on another map.
-std::string Near(Player* player, SpawnPoint const& point)
+// The "where" part of a row: "193 yd SW" when on the player's map, otherwise the place as a
+// clickable location (or its name when it has no map position).
+std::string Where(Player* player, SpawnPoint const& point)
 {
-    if (point.Map != player->GetMapId())
-        return PlaceText(point);
+    if (point.Map == player->GetMapId())
+        return Dim(Acore::StringFormat("{:.0f} yd {}", player->GetDistance(point.X, point.Y, point.Z),
+            ShortDirection(CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY()))));
 
-    return Acore::StringFormat("{:.0f} yd {}", player->GetDistance(point.X, point.Y, point.Z),
-        ShortDirection(CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY())));
+    std::string const place = PlaceText(point);
+    std::size_t const marker = place.find(" [[loc:");
+    return marker == std::string::npos ? Dim(place) : Parts({ Dim(place.substr(0, marker)), place.substr(marker + 1) });
 }
 
 // A top-level zone by area id or English name; several areas can share a name, a zone wins.
@@ -3001,9 +3140,9 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
         out += Acore::StringFormat("- quest:{} {} (level {}{}) from {}{}, {}{}\n", sorted[i].first,
             quest->GetTitle(), player->GetQuestLevel(quest), QuestTags(*quest), giver,
             DistanceText(player, offer.Where), place,
-            DisplayRow(Acore::StringFormat("[[quest:{}]] - {} - {}", sorted[i].first,
-                offer.Object ? std::string("from an object") : Acore::StringFormat("[[npc:{}]]", offer.Giver),
-                Near(player, offer.Where))));
+            DisplayRow(Parts({ Acore::StringFormat("[[quest:{}]]", sorted[i].first),
+                offer.Object ? Dim("object") : Acore::StringFormat("[[npc:{}]]", offer.Giver),
+                Where(player, offer.Where) })));
     }
 
     return out;
@@ -3067,8 +3206,8 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
         char const* const verdict = ShortVerdict(note);
         std::string const chance = ChanceText(items[i].second);
         out += Acore::StringFormat("  - {} - {}{}{}\n", ItemBrief(*items[i].first), chance, note,
-            DisplayRow(Acore::StringFormat("[[item:{}]] - {}{}{}", items[i].first->ItemId, chance,
-                *verdict ? " - " : "", verdict)));
+            DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", items[i].first->ItemId), Dim(chance),
+                VerdictPart(verdict) })));
     }
 
 
@@ -3232,11 +3371,13 @@ std::string NpcOffers(Player* player, std::string_view query, uint32 fromLevel, 
             if (!proto || ++listed > MaxStockListed)
                 continue;
 
-            out += Acore::StringFormat("- {} - {}{}{}\n", ItemBrief(*proto),
-                sold->ExtendedCost ? std::string("costs a special currency (honor, emblems or tokens)")
-                                   : Money(proto->BuyPrice),
+            std::string const price = sold->ExtendedCost ? std::string("special currency") : Money(proto->BuyPrice);
+            out += Acore::StringFormat("- {} - {}{}{}{}\n", ItemBrief(*proto),
+                sold->ExtendedCost ? std::string("costs a special currency (honor, emblems or tokens)") : price,
                 proto->BuyCount > 1 ? Acore::StringFormat(" for {}", proto->BuyCount) : std::string(),
-                sold->maxcount ? ", limited stock" : "");
+                sold->maxcount ? ", limited stock" : "",
+                DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", sold->item),
+                    sold->ExtendedCost ? Dim("special currency") : Coins(proto->BuyPrice) })));
         }
 
         if (listed > MaxStockListed)
@@ -3289,7 +3430,8 @@ std::string NpcOffers(Player* player, std::string_view query, uint32 fromLevel, 
 
             if (trainer->CanTeachSpell(player, &spell))
             {
-                now += Acore::StringFormat("- {} - {}\n", SpellLabel(spell.SpellId), Money(spell.MoneyCost));
+                now += Acore::StringFormat("- {} - {}{}\n", SpellLabel(spell.SpellId), Money(spell.MoneyCost),
+                    DisplayRow(Parts({ Acore::StringFormat("[[spell:{}]]", spell.SpellId), Coins(spell.MoneyCost) })));
                 cost += spell.MoneyCost;
                 continue;
             }
@@ -3470,20 +3612,24 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
 
         std::string const label = Acore::StringFormat("{} - {}", SpellRef(spellId), Money(spell->MoneyCost));
         if (range)
-            listed.push_back({ spell->ReqLevel, Acore::StringFormat("- level {}: {}{}\n", spell->ReqLevel, label,
-                has ? ", already known" : "") });
+            listed.push_back({ spell->ReqLevel, Acore::StringFormat("- level {}: {}{}{}\n", spell->ReqLevel, label,
+                has ? ", already known" : "", DisplayRow(Parts({ Acore::StringFormat("[[spell:{}]]", spellId),
+                    Dim(Acore::StringFormat("level {}", spell->ReqLevel)), Coins(spell->MoneyCost),
+                    has ? Good("known") : std::string() }))) });
         else if (has)
             continue;
         else if (teachable.count(spellId))
         {
             now.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {}){}\n", label, spell->ReqLevel,
-                DisplayRow(Acore::StringFormat("[[spell:{}]] - {}", spellId, Money(spell->MoneyCost)))) });
+                DisplayRow(Parts({ Acore::StringFormat("[[spell:{}]]", spellId), Coins(spell->MoneyCost) }))) });
             cost += spell->MoneyCost;
         }
         else if (spell->ReqLevel <= level)
             blocked.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {})\n", label, spell->ReqLevel) });
         else
-            later.push_back({ spell->ReqLevel, Acore::StringFormat("- level {}: {}\n", spell->ReqLevel, label) });
+            later.push_back({ spell->ReqLevel, Acore::StringFormat("- level {}: {}{}\n", spell->ReqLevel, label,
+                DisplayRow(Parts({ Acore::StringFormat("[[spell:{}]]", spellId),
+                    Dim(Acore::StringFormat("level {}", spell->ReqLevel)), Coins(spell->MoneyCost) }))) });
     }
 
     std::string out = own
@@ -3722,7 +3868,24 @@ std::string FlightRoute(Player* player, std::string const& to)
             out += Acore::StringFormat(" ({})", PlaceText({ stop->map_id, stop->x, stop->y, stop->z }));
     }
 
-    return out + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
+    // Two rows: where to start, with the flight master to talk to, and where the trip ends.
+    auto const town = [](TaxiNodesEntry const& node)
+    {
+        std::string_view const name = node.name[LOCALE_enUS];
+        return std::string(name.substr(0, name.find(',')));
+    };
+
+    std::string const master = FlightMasterAt(player, *start);
+    std::string const targetPlace = PlaceText({ target->map_id, target->x, target->y, target->z });
+    std::size_t const marker = targetPlace.find(" [[loc:");
+    std::string const rows = Acore::StringFormat("\nStart of the trip{}\nEnd of the trip{}\n",
+        DisplayRow(Parts({ master.empty() ? std::string() : "[[" + master.substr(0, master.find(' ')) + "]]",
+            master.empty() ? town(*start) : Dim(town(*start)),
+            Where(player, { start->map_id, start->x, start->y, start->z }) })),
+        DisplayRow(Parts({ town(*target), marker == std::string::npos ? std::string() : targetPlace.substr(marker + 1),
+            Dim(Acore::StringFormat("{} flight{}", hops.size(), hops.size() == 1 ? "" : "s")), Coins(total) })));
+
+    return out + rows + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
         "destination is picked on the flight map. Link the flight master the player has to talk to, and give "
         "the destination with its location marker. "
         "Price about {} before reputation discounts. Flying time is not "
@@ -3772,10 +3935,13 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         entry.Known = player->m_taxi.IsTaximaskNodeKnown(node->ID);
         entry.Distance = point.Map == player->GetMapId() ? player->GetDistance(point.X, point.Y, point.Z) : 0.0f;
         entry.Master = FlightMasterAt(player, *node);
-        entry.Row = Acore::StringFormat("{} - {} - {}", entry.Master.empty()
-                ? PlaceText(point)
-                : "[[" + entry.Master.substr(0, entry.Master.find(' ')) + "]] - " + node->name[LOCALE_enUS],
-            Near(player, point), entry.Known ? "known" : "not discovered");
+        // "Aerie Peak, The Hinterlands" -> "Aerie Peak": the zone is in the flight master's tooltip.
+        std::string const town(std::string_view(node->name[LOCALE_enUS]).substr(0,
+            std::string_view(node->name[LOCALE_enUS]).find(',')));
+        entry.Row = Parts({ entry.Master.empty() ? std::string()
+                                               : "[[" + entry.Master.substr(0, entry.Master.find(' ')) + "]]",
+            entry.Master.empty() ? town : Dim(town), Where(player, point),
+            entry.Known ? Good("known") : Warn("not discovered") });
         entry.Text = Acore::StringFormat("- {} - {}{} - {}", FlightPointName(player, *node), PlaceText(point),
             DistanceText(player, point), entry.Known ? "known" : "NOT discovered yet");
         known += entry.Known;
@@ -4107,10 +4273,15 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
                     ZoneCoordinates(zone->ID, place.X, place.Y), areas[i].first);
             }
 
-            out += Acore::StringFormat("- object:{} {} - needs skill {}{}, {} spawn points, most in {}\n", item.Entry,
+            out += Acore::StringFormat("- object:{} {} - needs skill {}{}, {} spawn points, most in {}{}\n", item.Entry,
                 object ? object->name : std::string("node"), item.Node.Level,
                 player->HasSkill(skill) && value < item.Node.Level ? " (too high for the character)" : "",
-                item.Points, where);
+                item.Points, where,
+                DisplayRow(Parts({ Acore::StringFormat("[[object:{}]]", item.Entry),
+                    Dim(Acore::StringFormat("skill {}", item.Node.Level)),
+                    areas.empty() ? std::string() : Dim(areas[0].second),
+                    areas.empty() ? std::string() : std::string(Trim(ZoneCoordinates(zone->ID,
+                        item.Places.at(areas[0].second).X, item.Places.at(areas[0].second).Y))) })));
         }
 
         if (!any)
@@ -4229,30 +4400,33 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         for (std::size_t i = 0; i < std::min(drops.size(), MaxRareDrops); ++i)
             dropText += (dropText.empty() ? "; own drops: " : ", ") + drops[i].second;
 
-        std::string rowDrops;
-        for (std::size_t i = 0; i < std::min<std::size_t>(drops.size(), 2); ++i)
+        // The row names the one best drop: its link, and "upgrade" when it is one.
+        std::string rowDrop;
+        if (!drops.empty())
         {
-            // "[[item:1]] (Name, upgrade)" -> "[[item:1]] (upgrade)" for the row.
-            std::string const& drop = drops[i].second;
-            std::size_t const linkEnd = drop.find("]]") + 2;
-            std::size_t const comma = drop.rfind(", ");
-            rowDrops += (rowDrops.empty() ? " - drops " : ", ") + drop.substr(0, linkEnd)
-                + (comma != std::string::npos && comma > linkEnd ? " (" + drop.substr(comma + 2) : std::string());
+            std::string const& drop = drops.front().second;
+            rowDrop = drop.substr(0, drop.find("]]") + 2);
+            if (drop.find(", upgrade)") != std::string::npos)
+                rowDrop += "  " + Good("upgrade");
         }
 
-        rares.push_back({ creature->minlevel, Acore::StringFormat("- {} - level {}, {}{}{}{}{}\n", NpcRef(entry),
+        // Closest to the character's level first: only the top of the list is shown.
+        uint32 const fit = creature->minlevel > player->GetLevel() ? creature->minlevel - player->GetLevel()
+                                                                   : player->GetLevel() - creature->minlevel;
+        rares.push_back({ fit, Acore::StringFormat("- {} - level {}, {}{}{}{}{}\n", NpcRef(entry),
             LevelText(*creature), PlaceText(*first), DistanceText(player, *first),
             count > 1 ? Acore::StringFormat(" ({} possible spawn points)", count) : std::string(),
             dropText.empty() ? std::string("; no uncommon or better drop of its own") : dropText,
-            DisplayRow(Acore::StringFormat("[[npc:{}]] - level {} - {}{}", entry, LevelText(*creature),
-                Near(player, *first), rowDrops))) });
+            DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry),
+                Dim(Acore::StringFormat("level {}", creature->minlevel)), Where(player, *first), rowDrop }))) });
     }
 
     if (rares.empty())
         return Acore::StringFormat("No rare creature has a spawn point in {}.", zone->area_name[LOCALE_enUS]);
 
     std::sort(rares.begin(), rares.end());
-    std::string out = Acore::StringFormat("Rare creatures with a spawn point in {} ({}), lowest level first. A rare "
+    std::string out = Acore::StringFormat("Rare creatures with a spawn point in {} ({}), closest to the "
+        "character's level first. A rare "
         "is often not up: after a kill it takes hours to return. Each line already names its best own drops and "
         "whether they are an upgrade; there is no need to call loot_table for each. When you mention a drop, copy "
         "its [[item:ID]] marker; never shorten the item's name into plain words.\n",
@@ -4477,9 +4651,15 @@ std::string QuestChain(Player* player, std::string_view query)
         if (open && !nextUp)
             nextUp = quest;
 
-        lines += Acore::StringFormat("{}. quest:{} {} (level {}) - {}{}\n", i + 1, stages[i], quest->GetTitle(),
+        lines += Acore::StringFormat("{}. quest:{} {} (level {}) - {}{}{}\n", i + 1, stages[i], quest->GetTitle(),
             quest->GetQuestLevel() > 0 ? std::to_string(quest->GetQuestLevel()) : std::string("scales"), status,
-            quest == asked ? " <- the quest asked about" : "");
+            quest == asked ? " <- the quest asked about" : "",
+            DisplayRow(Parts({ Acore::StringFormat("[[quest:{}]]", stages[i]),
+                Dim(Acore::StringFormat("step {}", i + 1)),
+                done ? Good("done") : status.find("ready to hand in") != std::string::npos ? Good("ready to hand in")
+                : status.find("in the log") != std::string::npos ? Warn("in progress")
+                : status == "can be picked up now" ? Good("available")
+                : Warn(status.compare(0, 9, "not yet: ") == 0 ? status.substr(9) : std::string("not yet")) })));
     }
 
     std::string out = Acore::StringFormat("Quest chain around quest:{} {}: {} linked stages, the character has "
@@ -4613,14 +4793,19 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
 
         auto const busiest = std::max_element(areas.begin(), areas.end(),
             [](auto const& a, auto const& b) { return a.second < b.second; });
-        rows.push_back({ creature->minlevel, Acore::StringFormat("- {} - level {}, {}{}, {} spawn points, most in {}\n",
+        // With a level range asked for, lowest first; otherwise what fits the character best first.
+        uint32 const fit = creature->minlevel > player->GetLevel() ? creature->minlevel - player->GetLevel()
+                                                                   : player->GetLevel() - creature->minlevel;
+        rows.push_back({ minLevel || maxLevel ? creature->minlevel : fit,
+            Acore::StringFormat("- {} - level {}, {}{}, {} spawn points, most in {}\n",
             NpcRef(entry), LevelText(*creature), CreatureTypeName(creature->type),
             pet.empty() ? std::string()
                         : Acore::StringFormat(" (tameable{}: {})", canTame ? "" : " only with exotic pets", pet),
             count, busiest->first + ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y))
-            + DisplayRow(Acore::StringFormat("[[npc:{}]] - level {} -{} - {}{}", entry, LevelText(*creature),
-                  ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y), busiest->first,
-                  pet.empty() ? std::string() : ", " + pet.substr(0, pet.find(','))) ) });
+            + DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry), Dim("level " + LevelText(*creature)),
+                  Dim(busiest->first),
+                  std::string(Trim(ZoneCoordinates(zone->ID, places[busiest->first].X, places[busiest->first].Y))),
+                  pet.empty() ? std::string() : Dim(pet.substr(0, pet.find(','))) })) });
     }
 
     std::string const range = minLevel || maxLevel
@@ -4633,9 +4818,10 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             family.empty() ? std::string() : " for pet family \"" + family + "\"");
 
     std::sort(rows.begin(), rows.end());
-    std::string out = Acore::StringFormat("Creatures{} in {} that the character can fight ({} kinds, lowest level "
-        "first; the character is level {}). Use loot_table for what one drops.\n", range,
-        zone->area_name[LOCALE_enUS], rows.size(), player->GetLevel());
+    std::string out = Acore::StringFormat("Creatures{} in {} that the character can fight ({} kinds, {} first; "
+        "the character is level {}). Use loot_table for what one drops.\n", range,
+        zone->area_name[LOCALE_enUS], rows.size(),
+        minLevel || maxLevel ? "lowest level" : "closest to the character's level", player->GetLevel());
     for (std::size_t i = 0; i < std::min(rows.size(), MaxZoneCreatures); ++i)
         out += rows[i].Text;
 
@@ -5337,43 +5523,10 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name)
     return style;
 }
 
-void SetDisplayRows(bool)
-{
-}
-
 std::string RunTool(Player* player, std::string const& name, std::string const& argumentsJson);
 
-// The server does the selecting: of the entries a lookup lists (best or nearest first), the model
-// only gets to see the first few with a handle. The rest are counted, not shown.
-std::string KeepTopRows(std::string const& result)
-{
-    std::string out;
-    std::size_t shown = 0;
-    std::size_t hidden = 0;
-    for (std::size_t start = 0; start < result.size();)
-    {
-        std::size_t const end = std::min(result.find('\n', start), result.size());
-        std::string_view const line = std::string_view(result).substr(start, end - start);
-        start = end + 1;
-        if (line.find(RowTag) != std::string_view::npos && ++shown > MaxRowsPerLookup)
-        {
-            ++hidden;
-            continue;
-        }
-
-        out.append(line);
-        out += '\n';
-    }
-
-    if (hidden)
-        out += Acore::StringFormat("({} more entries rank lower and are not shown. Answer from the ones above; if "
-            "the player wants others, call the lookup again with narrower arguments.)\n", hidden);
-
-    return out;
-}
-
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson, bool* usable,
-    std::vector<std::string>* rows)
+    RowBook* rows)
 {
     LastLookupMissed = false;
     ActiveRows = rows;
@@ -5382,85 +5535,13 @@ std::string ExecuteTool(Player* player, std::string const& name, std::string con
     if (usable)
         *usable = !LastLookupMissed;
 
-    return rows ? KeepTopRows(result) : result;
-}
-
-// Puts the finished lines in place of the handles the model wrote. A line that is just a handle,
-// optionally followed by a few words ("R3: best for your gear"), becomes that entry's line; a handle
-// inside a sentence becomes the entry's link. A handle that does not exist takes its line with it.
-std::string ExpandRows(std::string_view text, std::vector<std::string> const& rows)
-{
-    if (rows.empty())
-        return std::string(text);
-
-    auto const handleAt = [&](std::string_view from, std::size_t& length) -> std::string const*
-    {
-        if (from.size() < 2 || from[0] != 'R' || !std::isdigit(static_cast<unsigned char>(from[1])))
-            return nullptr;
-
-        length = 1;
-        std::size_t index = 0;
-        while (length < from.size() && std::isdigit(static_cast<unsigned char>(from[length])) && index < 100000)
-            index = index * 10 + (from[length++] - '0');
-
-        static std::string const missing;
-        if (length < from.size() && IsWordChar(from[length]))
-            return nullptr;
-
-        return index >= 1 && index <= rows.size() ? &rows[index - 1] : &missing;
-    };
-
-    std::string out;
-    for (std::size_t start = 0; start < text.size();)
-    {
-        std::size_t const end = std::min(text.find('\n', start), text.size());
-        bool const hasBreak = end < text.size();
-        std::string_view const line = text.substr(start, end - start);
-        start = end + 1;
-
-        std::string_view trimmed = Trim(line);
-        if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' ')
-            trimmed = Trim(trimmed.substr(2));
-
-        std::size_t length = 0;
-        if (std::string const* row = handleAt(trimmed, length))
-        {
-            // The whole line is an entry.
-            if (row->empty())
-                continue;
-
-            std::string_view note = Trim(trimmed.substr(length));
-            while (!note.empty() && (note.front() == ':' || note.front() == '-' || note.front() == ','))
-                note = Trim(note.substr(1));
-
-            out += *row;
-            if (!note.empty())
-                out += " - " + std::string(note);
-        }
-        else
-            for (std::size_t i = 0; i < line.size();)
-            {
-                std::string const* row = (i == 0 || !IsWordChar(line[i - 1])) ? handleAt(line.substr(i), length)
-                                                                              : nullptr;
-                if (!row)
-                {
-                    out += line[i++];
-                    continue;
-                }
-
-                // In a sentence only the entry's link fits.
-                std::size_t const linkEnd = row->compare(0, 2, "[[") == 0 ? row->find("]]") : std::string::npos;
-                if (linkEnd != std::string::npos)
-                    out.append(*row, 0, linkEnd + 2);
-
-                i += length;
-            }
-
-        if (hasBreak)
-            out += '\n';
-    }
-
-    return out;
+    // Only lists the lookup has ranked (best or nearest first) are cut to the top entries; a bag, a
+    // vendor's stock, a quest chain or a group is shown whole.
+    static constexpr std::array<std::string_view, 8> ranked =
+        { "find_items", "find_nearby", "find_quests", "loot_table", "rare_spawns", "zone_creatures", "flight_paths",
+          "gathering_spots" };
+    return rows && std::find(ranked.begin(), ranked.end(), name) != ranked.end()
+        ? KeepTopRows(result, MaxRowsPerLookup, *rows) : result;
 }
 
 std::string RunTool(Player* player, std::string const& name, std::string const& argumentsJson)
@@ -5571,6 +5652,28 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
 
 std::string LinkName(std::string_view body);
 
+// 'd', 'g', 'w' or 'b' for the kinds of marker that style a piece of text; 0 for anything else.
+char StyleLetter(std::string_view kind)
+{
+    return kind == "dim" ? 'd' : kind == "good" ? 'g' : kind == "warn" ? 'w' : kind == "bad" ? 'b' : '\0';
+}
+
+// "2g 60s" for an amount in copper: only the coins that are not zero.
+std::string ShortMoney(uint32 copper)
+{
+    std::string out;
+    if (copper / GOLD)
+        out += Acore::StringFormat("{}g", copper / GOLD);
+
+    if ((copper % GOLD) / SILVER)
+        out += Acore::StringFormat("{}{}s", out.empty() ? "" : " ", (copper % GOLD) / SILVER);
+
+    if (copper % SILVER || out.empty())
+        out += Acore::StringFormat("{}{}c", out.empty() ? "" : " ", copper % SILVER);
+
+    return out;
+}
+
 std::string ResolveLink(std::string_view marker)
 {
     std::size_t const colon = marker.find(':');
@@ -5578,6 +5681,22 @@ std::string ResolveLink(std::string_view marker)
         return {};
 
     std::string const kind = ToLower(Trim(marker.substr(0, colon)));
+
+    // Styled parts of a row: "\Lt<style>^<text>\E" with style d(im), g(ood), w(arn), b(ad), and
+    // money as "\L$<copper>\E".
+    if (StyleLetter(kind))
+    {
+        std::string const text = CleanName(Trim(marker.substr(colon + 1)), 120);
+        return text.empty() ? std::string() : Acore::StringFormat("\\Lt{}^{}\\E", StyleLetter(kind), text);
+    }
+
+    if (kind == "money")
+    {
+        uint32 copper = 0;
+        return ParseId(Trim(marker.substr(colon + 1)), copper) && copper
+            ? Acore::StringFormat("\\L${}\\E", copper) : std::string();
+    }
+
     if (kind == "member")
     {
         // A character by name: the group members the model was shown.
@@ -5769,9 +5888,38 @@ std::string PlainAnswer(std::string_view linked)
         if (body.compare(0, 4, "loc:") == 0)
             name = PlainLocation(" [[" + std::string(body) + "]]").substr(1);
 
-        // A link that resolves to nothing is not shown at all.
-        if (!name.empty())
+        // A link that resolves to nothing is not shown at all. A styled part or an amount of money
+        // is ordinary words; only links get brackets.
+        std::string const kind = ToLower(Trim(body.substr(0, body.find(':'))));
+        if (StyleLetter(kind) || kind == "money")
+            out += name;
+        else if (!name.empty())
             out += "[" + name + "]";
+
+        i = close + 2;
+    }
+
+    return out;
+}
+
+std::string PlainStyles(std::string_view linked)
+{
+    std::string out;
+    for (std::size_t i = 0; i < linked.size();)
+    {
+        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? MarkerEnd(linked, i) : std::string_view::npos;
+        if (close == std::string_view::npos)
+        {
+            out += linked[i++];
+            continue;
+        }
+
+        std::string_view const body = linked.substr(i + 2, close - i - 2);
+        std::string const kind = ToLower(Trim(body.substr(0, body.find(':'))));
+        if (StyleLetter(kind) || kind == "money")
+            out += LinkName(body);
+        else
+            out.append(linked.substr(i, close + 2 - i));
 
         i = close + 2;
     }
@@ -5806,6 +5954,9 @@ std::string LinkName(std::string_view body)
     // "\L<kind><field>^<field>...\E": the name is the third field of an item or quest, the first of
     // a member, the second of everything else.
     char const kind = token[2];
+    if (kind == '$')
+        return ShortMoney(static_cast<uint32>(std::strtoul(token.c_str() + 3, nullptr, 10)));
+
     std::size_t const wanted = kind == 'i' || kind == 'q' ? 2 : kind == 'm' ? 0 : kind == 'p' ? 3 : 1;
     std::string_view rest = std::string_view(token).substr(3, token.size() - 5);
     for (std::size_t field = 0;; ++field)
@@ -5821,120 +5972,6 @@ std::string LinkName(std::string_view body)
     }
 }
 
-bool IsLinkKind(std::string_view kind)
-{
-    static constexpr std::array<std::string_view, 8> kinds =
-        { "item", "quest", "npc", "dungeon", "object", "spell", "member", "loc" };
-    return std::find(kinds.begin(), kinds.end(), kind) != kinds.end();
-}
-
-// For a marker of a kind that does not exist ("[[zone:Tanaris]]", "[[Tanaris]]"): the text to show
-// in its place. Empty for the kinds that do exist.
-std::string UnknownMarkerText(std::string_view marker)
-{
-    std::string_view const body = marker.substr(2, marker.size() - 4);
-    std::size_t const colon = body.find(':');
-    if (colon == std::string_view::npos)
-        return std::string(Trim(body));
-
-    if (IsLinkKind(ToLower(Trim(body.substr(0, colon)))))
-        return {};
-
-    std::string_view const text = Trim(body.substr(colon + 1));
-    return std::string(text.empty() ? std::string_view(" ") : text);
-}
-
-// "see quest:123 for that" becomes "see [[quest:123]] for that": an id written without its brackets
-// is still a reference. Ids inside markers are left alone.
-std::string WrapBareIds(std::string const& text)
-{
-    static constexpr std::array<std::string_view, 6> kinds = { "item", "quest", "npc", "dungeon", "object", "spell" };
-    std::string out;
-    for (std::size_t i = 0; i < text.size();)
-    {
-        if (text.compare(i, 2, "[[") == 0)
-        {
-            std::size_t const close = text.find("]]", i);
-            std::size_t const end = close == std::string::npos ? text.size() : close + 2;
-            out.append(text, i, end - i);
-            i = end;
-            continue;
-        }
-
-        bool wrapped = false;
-        if (i == 0 || !IsWordChar(text[i - 1]))
-            for (std::string_view const kind : kinds)
-            {
-                if (text.compare(i, kind.size(), kind) != 0 || i + kind.size() >= text.size()
-                    || text[i + kind.size()] != ':')
-                    continue;
-
-                std::size_t end = i + kind.size() + 1;
-                while (end < text.size() && std::isdigit(static_cast<unsigned char>(text[end])))
-                    ++end;
-
-                if (end == i + kind.size() + 1)
-                    continue;
-
-                out += "[[" + text.substr(i, end - i) + "]]";
-                i = end;
-                wrapped = true;
-                break;
-            }
-
-        if (!wrapped)
-            out += text[i++];
-    }
-
-    return out;
-}
-
-// Rules about whole lines of an answer: no bullet in front of an entry, no entry listed twice, no
-// more entries than the panel is meant to hold, no runs of blank lines, no line that only announces
-// a lookup. `text` is one or more complete lines; the state carries over to the next piece.
-std::string LineTidier::Apply(std::string_view text)
-{
-    std::string out;
-    for (std::size_t start = 0; start < text.size();)
-    {
-        std::size_t const end = std::min(text.find('\n', start), text.size());
-        std::string_view line = text.substr(start, end - start);
-        start = end + 1;
-
-        std::string_view trimmed = Trim(line);
-        if (trimmed.empty())
-        {
-            if (++_blank <= 1 && _started)
-                out += '\n';
-
-            continue;
-        }
-
-        // "- [[item:1]] ..." and "* [[item:1]] ..." are entries with a bullet nobody asked for.
-        if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' '
-            && Trim(trimmed.substr(2)).compare(0, 2, "[[") == 0)
-            line = trimmed = Trim(trimmed.substr(2));
-
-        if (trimmed.compare(0, 2, "[[") == 0)
-        {
-            std::size_t const close = trimmed.find("]]");
-            std::string const key(trimmed.substr(0, close == std::string_view::npos ? trimmed.size() : close + 2));
-            if (!_seen.insert(key).second || ++_entries > MaxAnswerEntries)
-                continue;
-        }
-        else if (AnnouncesLookup(trimmed))
-            // "Let me check that." between lookups is not part of an answer.
-            continue;
-
-        _blank = 0;
-        _started = true;
-        out.append(line);
-        out += '\n';
-    }
-
-    return out;
-}
-
 std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed,
     LineTidier* tidier)
 
@@ -5948,8 +5985,9 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
     {
         if (text.compare(i, 2, "[[") == 0)
         {
-            std::size_t const close = text.find("]]", i);
-            std::size_t const end = close == std::string_view::npos ? text.size() : close + 2;
+            // A marker is copied whole; brackets that do not close on the line are just text.
+            std::size_t const close = MarkerEnd(text, i);
+            std::size_t const end = close == std::string_view::npos ? i + 2 : close + 2;
             linked.append(text.substr(i, end - i));
             i = end;
             continue;
@@ -5982,7 +6020,7 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
     std::string out;
     for (std::size_t i = 0; i < linked.size();)
     {
-        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? linked.find("]]", i) : std::string::npos;
+        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? MarkerEnd(linked, i) : std::string::npos;
         if (close == std::string::npos)
         {
             out += linked[i++];
@@ -5999,31 +6037,24 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
             continue;
         }
 
-        // A marker written with a name where the id belongs ("[[item:Some Sword]]") that cannot be
-        // resolved would show as raw brackets; show the name instead.
+        // A marker that resolves to nothing would reach the player as raw brackets. One written with
+        // a name where the id belongs ("[[item:Some Sword]]") is shown as that name; an id that does
+        // not exist or a placeholder ("??") is dropped, with the dash after it.
         std::string const body = marker.substr(2, marker.size() - 4);
-        std::size_t const colon = body.find(':');
-        if (colon != std::string::npos && colon + 1 < body.size()
-            && !std::isdigit(static_cast<unsigned char>(body[colon + 1])))
+        if (std::size_t const colon = body.find(':'); colon != std::string::npos && ResolveLink(body).empty())
         {
-            std::string const kind = ToLower(Trim(std::string_view(body).substr(0, colon)));
-            if ((kind == "item" || kind == "quest" || kind == "npc" || kind == "dungeon" || kind == "object"
-                    || kind == "spell") && ResolveLink(body).empty())
+            std::string_view const name = Trim(std::string_view(body).substr(colon + 1));
+            i = close + 2;
+            if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return std::isalpha(c) != 0; }))
+                out += std::string(name);
+            else
             {
-                // A name stays as text. A placeholder ("??", "...") is dropped, with the dash after it.
-                std::string_view const name = Trim(std::string_view(body).substr(colon + 1));
-                i = close + 2;
-                if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return std::isalpha(c) != 0; }))
-                    out += std::string(name);
-                else
-                {
-                    std::size_t const next = linked.find_first_not_of(' ', i);
-                    if (next != std::string::npos && linked[next] == '-')
-                        i = std::min(linked.find_first_not_of(' ', next + 1), linked.size());
-                }
-
-                continue;
+                std::size_t const next = linked.find_first_not_of(' ', i);
+                if (next != std::string::npos && linked[next] == '-')
+                    i = std::min(linked.find_first_not_of(' ', next + 1), linked.size());
             }
+
+            continue;
         }
 
         // Lookup results write "quest:123 Title"; a model that copies that leaves the bare id in front
@@ -6080,6 +6111,7 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 
     LineTidier whole;
     std::string tidy = whole.Apply(out);
+    tidy += whole.Finish();
     while (!tidy.empty() && tidy.back() == '\n')
         tidy.pop_back();
 

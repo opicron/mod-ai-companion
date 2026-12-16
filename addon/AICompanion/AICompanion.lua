@@ -16,7 +16,7 @@
 --   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
 
 local PREFIX = "AICMP"
-local PROTOCOL = 1
+local PROTOCOL = 2   -- 2: the server may send styled parts and money (see BuildLink)
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -64,6 +64,13 @@ local COLOR_PLACE = "|cff66ff99"
 local COLOR_MEMBER = "|cffffe566"
 local COLOR_OBJECT = "|cffd9b3ff"
 local COLOR_SPELL = "|cff71d5ff"
+-- Styled parts of a row the server wrote: what a thing is and where (dim), and verdicts.
+local STYLE_COLORS = {
+    d = "|cff9d9d9d",
+    g = "|cff40d040",
+    w = "|cffffd100",
+    b = "|cffff4040",
+}
 
 -- Shown between a transcript kept from an earlier session and what follows.
 local SESSION_DIVIDER = "--- earlier session above: not remembered by the AI ---"
@@ -177,6 +184,22 @@ local function BuildLink(token)
         if name and name ~= "" then
             memberInfo[name] = { level = level, class = class, spec = spec, itemLevel = itemLevel, status = status }
             return COLOR_MEMBER .. "|Haicmem:" .. name .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    elseif kind == "t" then
+        -- A styled part of a row: plain words in a colour that says what kind of fact they are.
+        local style, text = body:match("^(%a)%^(.*)$")
+        if style then
+            return (STYLE_COLORS[style] or COLOR_NOTE) .. Sanitize(text) .. "|r"
+        end
+    elseif kind == "$" then
+        -- An amount of money in copper, drawn as coins.
+        local copper = tonumber(body)
+        if copper then
+            if GetCoinTextureString then
+                return GetCoinTextureString(copper, 0)
+            end
+            local gold, silver = math.floor(copper / 10000), math.floor(copper % 10000 / 100)
+            return (gold > 0 and gold .. "g " or "") .. (silver > 0 and silver .. "s " or "") .. (copper % 100) .. "c"
         end
     elseif kind == "s" then
         -- A spell: the client knows it, so its own link and tooltip are used.
