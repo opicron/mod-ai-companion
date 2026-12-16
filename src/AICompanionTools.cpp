@@ -107,6 +107,7 @@ constexpr std::size_t MaxQueriesPerLookup = 6; // things one lookup may name, se
 constexpr std::size_t MaxRowsPerLookup = 6; // entries with a handle that one ranked lookup shows the model
 constexpr std::size_t MinRepeatedNameBytes = 3;
 constexpr std::size_t MaxRareDrops = 3;
+constexpr std::size_t MaxStyledPartBytes = 54; // a styled part with its brackets fits in a marker (64 bytes)
 constexpr float ShipStopRange = 800.0f;     // a dock or zeppelin tower is this close to its town's flight point
 constexpr float FlightMasterRange = 60.0f;  // a flight master stands this close to their flight point
 
@@ -143,7 +144,16 @@ std::string Styled(std::string_view kind, std::string_view text)
         if (c != '[' && c != ']' && c != '\n' && c != '\r' && c != '^')
             clean += c;
 
-    std::string_view const trimmed = Trim(clean);
+    // A marker longer than the wire format takes is sent as its raw brackets, so a part that is
+    // too long is cut at a word.
+    std::string_view trimmed = Trim(clean);
+    if (trimmed.size() > MaxStyledPartBytes)
+    {
+        trimmed = trimmed.substr(0, MaxStyledPartBytes);
+        if (std::size_t const space = trimmed.rfind(' '); space != std::string_view::npos && space > 0)
+            trimmed = Trim(trimmed.substr(0, space));
+    }
+
     return trimmed.empty() ? std::string() : Acore::StringFormat("[[{}:{}]]", kind, trimmed);
 }
 
@@ -3445,9 +3455,18 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
     {
         std::string const note = UpgradeNote(player, scorer, *items[i].first);
         char const* const verdict = ShortVerdict(note);
-        std::string const chance = ChanceText(items[i].second);
+        // The row gets the chance in a few words: the sentence for the model is too long for one.
+        Drop const& drop = items[i].second;
+        std::string const chance = ChanceText(drop);
+        std::string shortChance = drop.Chance > 0.0f ? Acore::StringFormat("{:.3g}%", drop.Chance) : std::string();
+        if (drop.Shared)
+            shortChance += shortChance.empty() ? "shared table" : ", shared table";
+
+        if (drop.Quest)
+            shortChance += shortChance.empty() ? "quest only" : ", quest only";
+
         out += Acore::StringFormat("  - {} - {}{}{}\n", ItemBrief(*items[i].first), chance, note,
-            DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", items[i].first->ItemId), Dim(chance),
+            DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", items[i].first->ItemId), Dim(shortChance),
                 VerdictPart(verdict) })));
     }
 

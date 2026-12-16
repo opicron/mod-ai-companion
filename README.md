@@ -23,14 +23,14 @@ It works with the language model you choose: a hosted provider with an API key, 
 
 ## Examples
 
-Answers are short on purpose: one line per item, quest, NPC or party member, each starting with a link you can hover or click, then one sentence with the verdict. The screenshots below were taken with the older `table` style; with the recommended `handles` style the lines are written by the server and look tidier.
+Answers are short on purpose: one line per item, quest, NPC or party member, each starting with a link you can hover or click, then one sentence with the verdict. The screenshots below were taken in game with the recommended `handles` style, where the server writes the lines.
 
 | | |
 |---|---|
 | **"Which legs would be an upgrade for me, and where do I get them?"**<br>![Gear upgrades with their sources](screenshots/gear-upgrade.jpg) | **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear](screenshots/dungeon-loot.jpg) |
 | **"What quests can I pick up around here?"**<br>![Available quests with giver, distance and direction](screenshots/quests-nearby.jpg) | **"Where are the nearest repair vendor, innkeeper and flight master?"**<br>![Nearest services with distance and direction](screenshots/nearest-services.jpg) |
-| **"How do I get to Booty Bay?"**<br>![A flight route over discovered flight points](screenshots/flight-route.jpg) | **"What should I train right now?"**<br>![Spells the trainer offers now, as spell links](screenshots/class-spells.jpg) |
-| **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby with what they drop](screenshots/rares.jpg) | **"Where can a hunter tame a wolf in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
+| **"How do I get to Booty Bay?"**<br>![The boat to take, found by the travel lookup](screenshots/flight-route.jpg) | **"What should I train right now?"**<br>![Spells the trainer offers now, as spell links](screenshots/class-spells.jpg) |
+| **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby with what they drop](screenshots/rares.jpg) | **"Where can a hunter tame a scorpid in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
 | **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's talents and the role it is set to](screenshots/bot-setup.jpg) |
 
 More things to ask:
