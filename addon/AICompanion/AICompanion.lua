@@ -68,9 +68,6 @@ local COLOR_PLACE = "|cff66ff99"
 local COLOR_MEMBER = "|cffffe566"
 local COLOR_OBJECT = "|cffd9b3ff"
 local COLOR_SPELL = "|cff71d5ff"
--- The cogwheel texture later clients have (UI-OptionsButton) does not exist in 3.3.5; this gear
--- icon does.
-local GEAR_TEXTURE = "Interface\\Icons\\INV_Misc_Gear_01"
 -- Styled parts of a row the server wrote: what a thing is and where (dim), and verdicts.
 local STYLE_COLORS = {
     d = "|cff9d9d9d",
@@ -1159,23 +1156,12 @@ local function CreateUI()
         Reset()
     end)
 
-    -- The options button is the gear most addons use, with its name on hover.
-    local options = CreateFrame("Button", nil, frame)
-    options:SetWidth(16)
-    options:SetHeight(16)
-    options:SetPoint("RIGHT", clear, "LEFT", -5, 0)
-    options:SetNormalTexture(GEAR_TEXTURE)
-    options:SetHighlightTexture(GEAR_TEXTURE, "ADD")
-    -- Icons come with a dark frame around them; show only the picture.
-    options:GetNormalTexture():SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    options:GetHighlightTexture():SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    local options = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    options:SetWidth(62)
+    options:SetHeight(18)
+    options:SetPoint("RIGHT", clear, "LEFT", -2, 0)
+    options:SetText("Options")
     options:SetScript("OnClick", OpenOptions)
-    options:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:SetText("Options")
-        GameTooltip:Show()
-    end)
-    options:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     scroll = CreateFrame("ScrollFrame", "AICompanionScroll", frame, "UIPanelScrollFrameTemplate")
     scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -30)
