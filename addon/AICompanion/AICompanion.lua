@@ -920,8 +920,8 @@ end
 -- Frame
 ----------------------------------------------------------------------
 
--- Up and down in the input box walk through earlier questions, as in the chat box, so one can be
--- asked again or changed first. They are kept between sessions.
+-- Up and down in the input box walk through earlier questions, so one can be asked again or
+-- changed first. The questions are kept between sessions.
 local function RememberQuestion(text)
     text = text:gsub("^%s+", ""):gsub("%s+$", "")
     if text == "" then
@@ -1272,9 +1272,22 @@ local function CreateUI()
     input:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 18, 13)
     input:SetPoint("BOTTOMRIGHT", button, "BOTTOMLEFT", -6, 1)
     input:SetMaxBytes(MAX_REQUEST_BYTES)
-    -- Plain up and down recall earlier questions (without this the client wants Alt held).
+    -- Up and down recall earlier questions, using the input box's own history (the client has no
+    -- arrow-key event to build one by hand). Without this call the client wants Alt held.
     input:SetAltArrowKeyMode(false)
     input:SetHistoryLines(INPUT_HISTORY)
+    for _, line in ipairs(db.inputHistory or {}) do
+        input:AddHistoryLine(line)
+    end
+    -- A slash as the first character means a chat command, not a question: hand over to the normal
+    -- chat box with the slash already typed.
+    input:SetScript("OnTextChanged", function(self, userInput)
+        if userInput and self:GetText() == "/" then
+            self:SetText("")
+            self:ClearFocus()
+            ChatFrame_OpenChat("/")
+        end
+    end)
     input:SetScript("OnEnterPressed", Submit)
     input:SetScript("OnEscapePressed", input.ClearFocus)
 
@@ -1356,12 +1369,6 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         for key, value in pairs(DEFAULTS) do
             if db[key] == nil then
                 db[key] = value
-            end
-        end
-        -- Earlier questions, for the up and down keys in the input box.
-        if input and db.inputHistory then
-            for _, line in ipairs(db.inputHistory) do
-                input:AddHistoryLine(line)
             end
         end
         if db.keepTranscript and db.transcript then
