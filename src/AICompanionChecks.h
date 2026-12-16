@@ -88,9 +88,19 @@ public:
     std::vector<std::string> const& All() const { return _rows; }
     void Load(std::vector<std::string> rows) { _rows = std::move(rows); }
 
+    // Renumbers the rows after the first `from`: `order` lists their present numbers in the order
+    // they are to have. A row it does not name is withdrawn.
+    void Reorder(std::size_t from, std::vector<std::size_t> const& order);
+
 private:
     std::vector<std::string> _rows; // a withdrawn row is empty
 };
+
+// Makes the handles of a lookup result count up in the order its lines are shown, so that "R4 to
+// R6" means lines that follow each other. A lookup may register its rows in another order (and
+// sort afterwards); `from` is how many rows the question had before this lookup. Returns the
+// result with the new handles.
+std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBook& rows);
 
 // Of the entries with a handle in a lookup result, keeps the first `max` lines and withdraws the
 // rows of the others, so the server decides which entries can be shown. Says how many were left out.
@@ -104,8 +114,15 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // Words of its own that the model adds after a handle ("R3: needs a group") are kept, dimmed and cut
 // to a few words, only when they say something the row does not. `plain` turns a row into the text
 // the player reads (link names included), for that comparison; without it the row's raw text is used.
+//
+// Handles joined into one word are read as well. "R10-R8-R6" is those three. "R2-R4", "R2 to R4"
+// and "R4 through R2" are a range. When both ends are entries the answer has listed, it is the
+// entries listed from the one to the other; otherwise every row from the one to the other, or
+// just the two ends when that is too many for a sentence. `listed` remembers the handles shown as
+// entries, so an answer that arrives in pieces is read as one; without it each call stands alone.
 using RowPlainText = std::function<std::string(std::string const& row)>;
-std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {});
+std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {},
+    std::vector<std::size_t>* listed = nullptr);
 
 // Whether a note says anything that `rowText` does not already say.
 bool NoteAddsSomething(std::string_view note, std::string_view rowText);

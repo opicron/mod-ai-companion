@@ -5897,8 +5897,14 @@ std::string ExecuteTool(Player* player, std::string const& name, std::string con
 {
     LastLookupMissed = false;
     ActiveRows = rows;
+    std::size_t const rowsBefore = rows ? rows->Size() : 0;
     std::string result = RunTool(player, name, argumentsJson);
     ActiveRows = nullptr;
+
+    // Some lookups register their rows before sorting the lines; the model reads the handles as
+    // line numbers ("R4 to R6"), so they are made to count up in the order shown.
+    if (rows)
+        result = NumberRowsAsShown(result, rowsBefore, *rows);
     if (usable)
         *usable = !LastLookupMissed;
 

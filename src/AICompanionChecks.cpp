@@ -404,41 +404,116 @@ bool ReadHandle(std::string_view text, std::size_t& number, std::size_t& length)
     return !(length + 1 < text.size() && text[length] == '-' && IsWord(text[length + 1]));
 }
 
-// Reads a run of handles written as a range at the start of `text`: "R2-R4", "R2 to R4" or
-// "R2 through R4", in either direction. Only a short run is one; anything longer is left to be
-// read as the words it probably is.
-bool ReadRange(std::string_view text, std::size_t& first, std::size_t& last, std::size_t& length)
+// Reads handles joined into one word at the start of `text`, as they were written: a pair
+// ("R2-R4", "R2 to R4", "R4 through R2") or three and more joined by dashes ("R10-R8-R6"). What
+// they stand for is worked out by RunMembers.
+bool ReadRange(std::string_view text, std::vector<std::size_t>& handles, std::size_t& length)
 {
-    if (text.size() < 2 || text[0] != 'R' || !IsDigit(text[1]))
-        return false;
+    handles.clear();
+    std::size_t at = 0;
+    bool spelled = false; // joined by "to" or "through", which only a pair can be
+    for (;;)
+    {
+        if (at + 1 >= text.size() || text[at] != 'R' || !IsDigit(text[at + 1]))
+            return false;
 
-    std::size_t at = 1;
-    first = 0;
-    while (at < text.size() && IsDigit(text[at]) && first < 100000)
-        first = first * 10 + static_cast<std::size_t>(text[at++] - '0');
+        std::size_t number = 0;
+        for (++at; at < text.size() && IsDigit(text[at]) && number < 100000; ++at)
+            number = number * 10 + static_cast<std::size_t>(text[at] - '0');
 
-    bool joined = false;
-    for (std::string_view const link : { std::string_view("-"), std::string_view("\xE2\x80\x93"),
-             std::string_view(" - "), std::string_view(" to "), std::string_view(" through ") })
-        if (!joined && StartsWith(text.substr(at), link))
+        handles.push_back(number);
+        std::size_t next = 0;
+        for (std::string_view const link : { std::string_view("-"), std::string_view("\xE2\x80\x93"),
+                 std::string_view(" - "), std::string_view(" to "), std::string_view(" through ") })
         {
-            at += link.size();
-            joined = true;
+            std::size_t const after = at + link.size();
+            if (!next && StartsWith(text.substr(at), link) && after + 1 < text.size() && text[after] == 'R'
+                && IsDigit(text[after + 1]))
+            {
+                next = after;
+                spelled = spelled || link == " to " || link == " through ";
+            }
         }
 
-    std::size_t lastLength = 0;
-    if (!joined || !ReadHandle(text.substr(at), last, lastLength) || last == first)
+        if (!next)
+            break;
+
+        at = next;
+    }
+
+    // "R2D2" and "R2-R4-D2" are words.
+    if ((at < text.size() && IsWord(text[at]))
+        || (at + 1 < text.size() && text[at] == '-' && IsWord(text[at + 1])))
         return false;
 
-    // "R10-R6" means the same entries as "R6-R10".
-    if (last < first)
-        std::swap(first, last);
-
-    if (last - first >= MaxRangeHandles)
+    if (handles.size() < 2 || (handles.size() > 2 && spelled))
         return false;
 
-    length = at + lastLength;
+    if (handles.size() == 2 && handles[0] == handles[1])
+        return false;
+
+    length = at;
     return true;
+}
+
+// The entries a joined run of handles stands for, among the rows that exist. Three or more are
+// just those. Two are a range, and a model means by it what it has in front of it:
+// - both ends are entries of its own list: the entries it listed from the one to the other, in
+//   that order. After listing R10, R8 and R6, "R10-R6" is those three, not R7 and R9.
+// - otherwise it points into the lookup's list, whose handles count up in the order shown: every
+//   row from the one to the other.
+// `tooLong` is set when that would be more rows than a sentence can carry; the result is then
+// only the two ends.
+std::vector<std::size_t> RunMembers(std::vector<std::size_t> const& written, RowBook const& rows,
+    std::vector<std::size_t> const* listed, bool& tooLong)
+{
+    tooLong = false;
+    std::vector<std::size_t> out;
+    auto const add = [&](std::size_t handle)
+    {
+        if (rows.Find(handle) && std::find(out.begin(), out.end(), handle) == out.end())
+            out.push_back(handle);
+    };
+
+    if (written.size() != 2)
+    {
+        for (std::size_t const handle : written)
+            add(handle);
+
+        return out;
+    }
+
+    // An end that is no row makes it something else than a range ("R1-R90" in a text about ranks).
+    if (!rows.Find(written[0]) || !rows.Find(written[1]))
+        return out;
+
+    if (listed)
+    {
+        auto const from = std::find(listed->begin(), listed->end(), written[0]);
+        auto const to = std::find(listed->begin(), listed->end(), written[1]);
+        if (from != listed->end() && to != listed->end())
+        {
+            for (auto at = std::min(from, to); at <= std::max(from, to); ++at)
+                add(*at);
+
+            return out;
+        }
+    }
+
+    std::size_t const first = std::min(written[0], written[1]);
+    std::size_t const last = std::max(written[0], written[1]);
+    if (last - first >= MaxRangeHandles)
+    {
+        tooLong = true;
+        add(first);
+        add(last);
+        return out;
+    }
+
+    for (std::size_t handle = first; handle <= last; ++handle)
+        add(handle);
+
+    return out;
 }
 
 // Removes what models put in front of a list entry: a bullet, a list number, emphasis, brackets.
@@ -530,7 +605,8 @@ std::string CleanPart(std::string_view text)
 
 // Handles inside ordinary text become the link of their row. A handle nobody gave out stays as it
 // is: it is more likely a word ("R1 rank") than a reference.
-std::string InlineHandles(std::string_view text, RowBook const& rows)
+std::string InlineHandles(std::string_view text, RowBook const& rows,
+    std::vector<std::size_t> const* listed = nullptr)
 {
     std::string out;
     for (std::size_t i = 0; i < text.size();)
@@ -539,18 +615,20 @@ std::string InlineHandles(std::string_view text, RowBook const& rows)
         std::size_t length = 0;
         std::string const* row = nullptr;
 
-        // "R2-R4 are the recipes": every handle of the range, as "R2, R3, R4", read again below.
-        std::size_t last = 0;
-        if ((i == 0 || !IsWord(text[i - 1])) && ReadRange(text.substr(i), number, last, length))
+        // "R2-R4 are the recipes": the entries the range stands for, as "R2, R3, R4", read again.
+        std::vector<std::size_t> run;
+        if ((i == 0 || !IsWord(text[i - 1])) && ReadRange(text.substr(i), run, length))
         {
-            std::string spelled;
-            for (std::size_t handle = number; handle <= last; ++handle)
-                if (rows.Find(handle))
-                    spelled += (spelled.empty() ? "R" : ", R") + std::to_string(handle);
+            // A range too long to spell out is named by its two ends.
+            bool tooLong = false;
+            std::string members;
+            for (std::size_t const handle : RunMembers(run, rows, listed, tooLong))
+                members += (members.empty() ? "" : tooLong ? " to " : ", ")
+                    + InlineHandles("R" + std::to_string(handle), rows);
 
-            if (!spelled.empty())
+            if (!members.empty())
             {
-                out += InlineHandles(spelled, rows);
+                out += members;
                 i += length;
                 continue;
             }
@@ -605,6 +683,49 @@ void RowBook::Hide(std::size_t number)
 std::string const* RowBook::Find(std::size_t number) const
 {
     return number >= 1 && number <= _rows.size() && !_rows[number - 1].empty() ? &_rows[number - 1] : nullptr;
+}
+
+void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
+{
+    std::vector<std::string> moved;
+    for (std::size_t const number : order)
+        moved.push_back(number > from && number <= _rows.size() ? std::move(_rows[number - 1]) : std::string());
+
+    // Rows the lookup registered but did not show cannot be referred to: they stay, withdrawn.
+    for (std::size_t i = from; i < _rows.size(); ++i)
+        _rows[i] = i - from < moved.size() ? std::move(moved[i - from]) : std::string();
+}
+
+std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBook& rows)
+{
+    std::vector<std::size_t> order; // the old number of each new handle, counted from `from` + 1
+    std::string out;
+    for (std::size_t at = 0; at < result.size();)
+    {
+        std::size_t const tag = result.find(RowTag, at);
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (tag == std::string::npos
+            || !ReadHandle(std::string_view(result).substr(tag + RowTag.size()), number, length) || number <= from)
+        {
+            std::size_t const end = tag == std::string::npos ? result.size() : tag + RowTag.size();
+            out.append(result, at, end - at);
+            at = end;
+            continue;
+        }
+
+        auto const known = std::find(order.begin(), order.end(), number);
+        std::size_t const position = static_cast<std::size_t>(known - order.begin());
+        if (known == order.end())
+            order.push_back(number);
+
+        out.append(result, at, tag + RowTag.size() - at);
+        out += "R" + std::to_string(from + position + 1);
+        at = tag + RowTag.size() + length;
+    }
+
+    rows.Reorder(from, order);
+    return out;
 }
 
 std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows)
@@ -679,25 +800,25 @@ bool NoteAddsSomething(std::string_view note, std::string_view rowText)
 namespace
 {
 // "R2, R3, R4" for a line that is nothing but a range of handles ("R2-R4", "- R2 to R4."); empty
-// for any other line.
-std::string SpellOutRange(std::string_view line)
+// for any other line, and when the range stands for no row.
+std::string SpellOutRange(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed)
 {
     std::string_view const rest = StripEntryStart(line);
-    std::size_t first = 0;
-    std::size_t last = 0;
+    std::vector<std::size_t> run;
     std::size_t length = 0;
-    if (!ReadRange(rest, first, last, length))
+    if (!ReadRange(rest, run, length))
         return {};
 
     std::string_view const after = Trimmed(StripEntryEnd(rest.substr(length)));
     if (after.find_first_not_of(".,;:") != std::string_view::npos)
         return {};
 
+    bool tooLong = false;
     std::string out;
-    for (std::size_t handle = first; handle <= last; ++handle)
+    for (std::size_t const handle : RunMembers(run, rows, listed, tooLong))
         out += (out.empty() ? "R" : ", R") + std::to_string(handle);
 
-    return out;
+    return tooLong ? std::string() : out;
 }
 
 // Is the line an entry: a handle, possibly decorated, then nothing, a separator or more handles?
@@ -735,8 +856,12 @@ bool ReadEntry(std::string_view line, std::string_view& rest, std::size_t& numbe
 }
 }
 
-std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain)
+std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain,
+    std::vector<std::size_t>* listed)
 {
+    // Without a memory of its own the caller's answer is this one piece.
+    std::vector<std::size_t> here;
+    std::vector<std::size_t>& shown = listed ? *listed : here;
     std::string out;
     for (std::size_t start = 0; start < text.size();)
     {
@@ -746,12 +871,12 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         start = end + 1;
 
         // "R2-R4" on a line of its own lists those entries.
-        std::string const spelled = SpellOutRange(line);
+        std::string const spelled = SpellOutRange(line, rows, &shown);
         if (!spelled.empty())
         {
-            std::string const listed = ExpandRows(spelled, rows, plain);
-            out += listed;
-            if (hasBreak && !listed.empty())
+            std::string const expanded = ExpandRows(spelled, rows, plain, &shown);
+            out += expanded;
+            if (hasBreak && !expanded.empty())
                 out += '\n';
 
             continue;
@@ -763,7 +888,7 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         bool const entry = ReadEntry(line, rest, number, length);
         if (!entry)
         {
-            out += InlineHandles(line, rows);
+            out += InlineHandles(line, rows, &shown);
             if (hasBreak)
                 out += '\n';
 
@@ -778,7 +903,10 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
             std::string const* row = rows.Find(number);
             unknown = unknown || !row;
             if (row)
+            {
                 found.push_back(row);
+                shown.push_back(number);
+            }
 
             rest = StripEntryEnd(rest.substr(length));
             std::string_view next = Trimmed(rest);
@@ -817,7 +945,7 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
             {
                 // An id in the note ("quest:1446") is a reference too, and a link cannot sit inside a
                 // dimmed part, so such a note is shown as ordinary text.
-                std::string const words = WrapBareIds(FirstWords(InlineHandles(note, rows), MaxNoteWords));
+                std::string const words = WrapBareIds(FirstWords(InlineHandles(note, rows, &shown), MaxNoteWords));
                 out += "  " + (words.find("[[") == std::string::npos ? "[[dim:" + CleanPart(words) + "]]" : words);
             }
 
@@ -876,7 +1004,7 @@ std::string LeadTrimmer::Feed(std::string_view lines, RowBook const& rows)
         std::string_view rest;
         std::size_t number = 0;
         std::size_t length = 0;
-        std::string const spelled = SpellOutRange(line);
+        std::string const spelled = SpellOutRange(line, rows, nullptr);
         if (ReadEntry(spelled.empty() ? line : std::string_view(spelled), rest, number, length) && rows.Find(number))
         {
             // Only now is it certain that the lines before were not the answer.
@@ -1228,6 +1356,67 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(ExpandRows("R1-R90 stays", book) == "R1-R90 stays", "a range that is none stays");
     expect(ExpandRows("R3-R2 are both fine.", book) == "[[item:2]], [[quest:3]] are both fine.",
         "a range written downwards works too");
+    // Ranges as the model really wrote them (taken from recorded answers), each with the entries
+    // it had listed before and what it meant by the range.
+    {
+        RowBook many;
+        for (int i = 1; i <= 36; ++i)
+            many.Add("[[item:" + std::to_string(i) + "]]");
+
+        auto const meant = [&many](std::vector<std::size_t> listed, char const* written)
+        {
+            return ExpandRows(written, many, {}, &listed);
+        };
+
+        expect(meant({ 31, 32, 33, 34, 35, 36 }, "R31 through R36 are low.")
+            == "[[item:31]], [[item:32]], [[item:33]], [[item:34]], [[item:35]], [[item:36]] are low.",
+            "real case: a range over six entries listed in a row");
+        expect(meant({ 10, 8, 6, 2 }, "R10-R6 are the Revered recipes; R2 is the trinket.")
+            == "[[item:10]], [[item:8]], [[item:6]] are the Revered recipes; [[item:2]] is the trinket.",
+            "real case: a range over listed entries skips rows in between that were not listed");
+        expect(meant({ 10, 8, 6, 2 }, "R10-R8-R6 are the Revered recipes.")
+            == "[[item:10]], [[item:8]], [[item:6]] are the Revered recipes.", "real case: three joined by dashes");
+        expect(meant({}, "the level 40-42 ones (R1-R5) give little.")
+            == "the level 40-42 ones ([[item:1]], [[item:2]], [[item:3]], [[item:4]], [[item:5]]) give little.",
+            "real case: a range before anything was listed is every row between its ends");
+        expect(meant({ 2, 3, 4 }, "(R4-R2)") == "([[item:2]], [[item:3]], [[item:4]])",
+            "a range written downwards gives the entries in the order they were listed");
+        expect(meant({ 3, 1, 2, 7 }, "R3-R2 fit.") == "[[item:3]], [[item:1]], [[item:2]] fit.",
+            "between two listed ends counts by place in the list, not by number");
+        expect(meant({ 1, 2, 3 }, "R1 through R9 cost 5g.")
+            == "[[item:1]], [[item:2]], [[item:3]], [[item:4]], [[item:5]], [[item:6]], [[item:7]], [[item:8]], "
+               "[[item:9]] cost 5g.", "an end that was not listed points into the lookup: every row between");
+        expect(meant({ 1, 2 }, "R1 through R30 cost 5g.") == "[[item:1]] to [[item:30]] cost 5g.",
+            "a range too long to spell out is named by its ends, never shown as codes");
+    }
+
+    // A lookup's handles count up in the order its lines are shown.
+    {
+        RowBook shuffled;
+        shuffled.Add("[[item:1]]");
+        std::string const result = "- a" + shuffled.Add("[[item:20]]") + "\n" + "x";
+        std::string const hidden = shuffled.Add("[[item:30]]");
+        std::string const text = "- c" + shuffled.Add("[[item:40]]") + "\n- a || handle R2\n";
+        expect(NumberRowsAsShown(text, 1, shuffled) == "- c || handle R2\n- a || handle R3\n"
+            && *shuffled.Find(2) == "[[item:40]]" && *shuffled.Find(3) == "[[item:20]]" && !shuffled.Find(4)
+            && *shuffled.Find(1) == "[[item:1]]" && !result.empty() && !hidden.empty(),
+            "handles are renumbered in the order shown; an unshown row is withdrawn; earlier rows stay");
+    }
+
+    expect(ExpandRows("R3\nR1\nR3-R1 are far.", book)
+        == "[[quest:3]] - [[npc:9]] - 12 yd S\n[[npc:1]] - 80 yd N\n[[quest:3]], [[npc:1]] are far.",
+        "a range means the listed entries between its ends, not rows that were never shown");
+    {
+        std::vector<std::size_t> listed;
+        ExpandRows("R1\nR3\n", book, {}, &listed);
+        expect(ExpandRows("R1 through R3 are far.", book, {}, &listed) == "[[npc:1]], [[quest:3]] are far.",
+            "the entries listed in an earlier piece of the answer count");
+    }
+
+    expect(ExpandRows("R3-R1-R2 are close.", book) == "[[quest:3]], [[npc:1]], [[item:2]] are close.",
+        "three handles joined by dashes are those three, not a range");
+    expect(ExpandRows("R1 - 80 yards away", book) == "[[npc:1]] - 80 yd N  [[dim:80 yards away]]"
+        || ExpandRows("R1 - 80 yards away", book).find("[[npc:1]]") == 0, "a dash after a handle is no range");
     expect(ExpandRows("R1\nR2\nR1 and R2 are the nearest.", book)
         == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\n[[npc:1]] and [[item:2]] are the nearest.",
         "a sentence that starts with two handles stays a sentence");

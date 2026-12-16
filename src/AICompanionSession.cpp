@@ -111,6 +111,10 @@ struct Job
     // what it dropped in front of it. Only used by styles that work with rows. World thread only.
     LeadTrimmer Lead;
 
+    // The handles the answer has shown as entries so far: a range ("R2-R6") means those of them
+    // that lie between its ends. World thread only.
+    std::vector<std::size_t> Listed;
+
     // A replayed question: no character is involved. The state it was asked in and the results of
     // its lookups come from a recording, so the model and the answer rules can be tested on the
     // same data every time. World thread only, except Replay itself, which never changes.
@@ -1037,7 +1041,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         // Only for styles that work with handles: elsewhere "R2" in an answer is just text. With
         // such a style a handle no lookup gave out is dropped, never shown as a code.
         std::string const piece = job.Style.Rows
-            ? ExpandRows(text, job.Rows, [](std::string const& row) { return PlainAnswer(row); }) : text;
+            ? ExpandRows(text, job.Rows, [](std::string const& row) { return PlainAnswer(row); }, &job.Listed)
+            : text;
         std::size_t linked = 0;
         std::string const tidy = Linkify(piece, session.Links, true, linked, &job.Tidy);
 
