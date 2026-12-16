@@ -39,6 +39,11 @@ std::string AskFromConsole(Player* player, std::string const& style, std::string
 // appended to AICompanion.EvalFile like any console question. World thread only.
 std::string ReplayFromConsole(std::string const& style, uint32 line, std::string path);
 
+// Runs one lookup for an online character and saves its result, with the rows it registered, to
+// the library (aicompanion-library.jsonl next to AICompanion.EvalFile). A replayed question can
+// use any lookup in the library that is asked with the same arguments. World thread only.
+std::string RecordFromConsole(Player* player, std::string const& name, std::string const& argumentsJson);
+
 // Runs one lookup tool and returns its raw result, without the model. With no player only the
 // lookups about the world work. For testing the tools. World thread only.
 std::string ToolFromConsole(Player* player, std::string const& name, std::string const& argumentsJson);

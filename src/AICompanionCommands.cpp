@@ -35,7 +35,8 @@ public:
             { "tool",     HandleTool,     SEC_ADMINISTRATOR, Console::Yes },
             { "selftest", HandleSelfTest, SEC_ADMINISTRATOR, Console::Yes },
             { "reload",   HandleReload,   SEC_ADMINISTRATOR, Console::Yes },
-            { "replay",   HandleReplay,   SEC_ADMINISTRATOR, Console::Yes }
+            { "replay",   HandleReplay,   SEC_ADMINISTRATOR, Console::Yes },
+            { "record",   HandleRecord,   SEC_ADMINISTRATOR, Console::Yes }
         };
 
         static ChatCommandTable commandTable =
@@ -70,6 +71,20 @@ public:
     static bool HandleReplay(ChatHandler* handler, std::string style, uint32 line, Tail path)
     {
         handler->SendSysMessage(AICompanion::ReplayFromConsole(style, line, std::string(path)));
+        return true;
+    }
+
+    // .aicompanion record <character> <tool> [arguments]: save one lookup to the replay library.
+    static bool HandleRecord(ChatHandler* handler, std::string character, std::string tool, Tail arguments)
+    {
+        Player* player = ObjectAccessor::FindPlayerByName(character);
+        if (!player)
+        {
+            handler->SendErrorMessage("{} is not online.", character);
+            return false;
+        }
+
+        handler->SendSysMessage(AICompanion::RecordFromConsole(player, tool, std::string(arguments)));
         return true;
     }
 

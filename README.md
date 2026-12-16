@@ -84,7 +84,7 @@ Then type `/ai hello` in game.
 | `/ai <question>` | Ask. Or just type in the panel. |
 | `/ai stop` | Interrupt the answer. |
 | `/ai reset` | Clear the panel and the conversation. |
-| `/ai options` | Font, size, opacity, scale. Also the *Options* button in the panel. |
+| `/ai options` | Font, size, opacity, scale. Also the gear button in the panel. |
 | `/ai debug` | Show every lookup the model makes. |
 | `,` (comma) | Open the panel and start typing. Rebindable under *Key Bindings*. |
 | Enter | Send the question and give the cursor back to the game. |
@@ -223,7 +223,6 @@ The `.conf.dist` file documents each one in full.
 - **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring and bots that travel with you. Without it, everything else still works.
 - **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
 - **Any model, fewer surprises.** A model that rejects `temperature` or `max_tokens` is handled automatically, reasoning in `<think>` tags is not shown, and failed calls are retried.
-- **Young project.** Built for and used daily on one private server, so expect a rough edge or two. Bug reports are welcome.
 
 <details>
 <summary><b>Tests</b></summary>
@@ -231,6 +230,7 @@ The `.conf.dist` file documents each one in full.
 - The answer checks test themselves at every server start: look for `self-test: N checks passed` in the log, or run `.aicompanion selftest`.
 - `.aicompanion tool <character> <tool> <json>` returns one lookup's raw result, without the model. With `-` as the character, lookups about the world (items, NPCs, objects, quests, spells) run with nobody online.
 - `.aicompanion replay <style> <line>` asks a recorded question again with nobody online: the character state and the lookup results come from the recording, so two runs see identical data.
+- `.aicompanion record <character> <tool> <json>` saves one lookup of an online character to a library that every replay can draw on.
 - [`tests/tools_test.py`](tests/tools_test.py) runs every lookup that way against a live server:
   ```bash
   SOAP_AUTH=admin:password python3 tests/tools_test.py <online character>

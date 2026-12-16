@@ -766,9 +766,12 @@ std::string RecordedResult(Job& job, ToolCall& call)
             if (lookup.value("name", std::string()) != call.Name)
                 continue;
 
+            // The question's own recording may stand in for a lookup asked a little differently; the
+            // library holds many lookups of each tool and only answers one asked the same way.
             bool const sameArguments =
                 nlohmann::json::parse(lookup.value("arguments", std::string()), nullptr, false) == wanted;
-            if ((pass == 0 && sameArguments) || (pass == 1 && !job.RecordedUsed[i]) || pass == 2)
+            bool const own = !lookup.value("library", false);
+            if ((pass == 0 && sameArguments) || (own && pass == 1 && !job.RecordedUsed[i]) || (own && pass == 2))
             {
                 found = i;
                 break;
@@ -777,9 +780,15 @@ std::string RecordedResult(Job& job, ToolCall& call)
 
     if (found == job.Recorded.size())
     {
+        // Lookups about the world need no character, so they are simply run.
+        std::string const live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable,
+            job.Style.Rows ? &job.Rows : nullptr);
+        if (live.find("reads a character") == std::string::npos)
+            return live;
+
         call.Usable = false;
-        return "Not available: this is a replay of a recorded question, and " + call.Name + " was not called in "
-               "the recording. Answer from the lookups that are available.";
+        return "Not available: this is a replay of a recorded question, and " + call.Name + " was not recorded "
+               "with these arguments. Answer from the lookups that are available.";
     }
 
     job.RecordedUsed[found] = true;
@@ -1320,6 +1329,8 @@ std::string AskFromConsole(Player* player, std::string const& style, std::string
     return session.Active ? "Queued." : "The request queue is full.";
 }
 
+void LoadLibrary(Config const& config, Job& job);
+
 std::string ReplayFromConsole(std::string const& style, uint32 line, std::string path)
 {
     Config const config = GetConfig();
@@ -1378,6 +1389,9 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
         job->Rows.Load(std::move(lines));
     }
 
+    // What the recorded question did not look up may still be in the library.
+    LoadLibrary(config, *job);
+
     std::lock_guard<std::mutex> guard(SessionMutex);
 
     // A session of its own under an id no character has, dropped when the answer is recorded.
@@ -1400,6 +1414,90 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
     QueueSignal.notify_one();
     session.Active = std::move(job);
     return "Queued.";
+}
+
+// The library of recorded lookups sits next to the evaluation file.
+std::string LibraryPath(Config const& config)
+{
+    std::size_t const slash = config.evalFile.rfind('/');
+    return slash == std::string::npos ? std::string()
+                                      : config.evalFile.substr(0, slash + 1) + "aicompanion-library.jsonl";
+}
+
+std::string RecordFromConsole(Player* player, std::string const& name, std::string const& argumentsJson)
+{
+    Config const config = GetConfig();
+    std::string const path = LibraryPath(config);
+    if (path.empty())
+        return "Set AICompanion.EvalFile; the library is kept next to it.";
+
+    // With rows, as an answer style that uses handles would get them.
+    RowBook rows;
+    bool usable = true;
+    std::string const arguments = argumentsJson.empty() ? std::string("{}") : argumentsJson;
+    std::string const result = ExecuteTool(player, name, arguments, &usable, &rows);
+    nlohmann::json const record = {
+        { "library", true }, { "character", player->GetName() }, { "name", name }, { "arguments", arguments },
+        { "usable", usable }, { "result", result }, { "rows", rows.All() }
+    };
+
+    std::ofstream file(path, std::ios::app);
+    file << record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
+    if (!file)
+        return "Cannot write " + path + ".";
+
+    return Acore::StringFormat("Recorded {} {}: {} bytes, {} rows, {}.", name, arguments, result.size(),
+        rows.Size(), usable ? "usable" : "not usable");
+}
+
+// Adds the library's lookups to a replayed question. Each was recorded with handles counted from
+// one; here they continue after the rows the question already has.
+void LoadLibrary(Config const& config, Job& job)
+{
+    std::ifstream file(LibraryPath(config));
+    std::string line;
+    while (file && std::getline(file, line))
+    {
+        nlohmann::json entry = nlohmann::json::parse(line, nullptr, false);
+        if (!entry.is_object() || !entry.contains("name") || !entry.contains("result"))
+            continue;
+
+        std::vector<std::string> rows;
+        if (auto const recorded = entry.find("rows"); recorded != entry.end() && recorded->is_array())
+            for (auto const& row : *recorded)
+                rows.push_back(row.is_string() ? row.get<std::string>() : std::string());
+
+        // "... || handle R3" -> the same row under its new number.
+        std::string const result = entry.value("result", std::string());
+        std::string renumbered;
+        for (std::size_t at = 0; at < result.size();)
+        {
+            std::size_t const tag = result.find(RowTag, at);
+            if (tag == std::string::npos)
+            {
+                renumbered.append(result, at, std::string::npos);
+                break;
+            }
+
+            std::size_t digits = tag + RowTag.size() + 1; // past the "R"
+            std::size_t number = 0;
+            while (digits < result.size() && std::isdigit(static_cast<unsigned char>(result[digits])))
+                number = number * 10 + static_cast<std::size_t>(result[digits++] - '0');
+
+            renumbered.append(result, at, tag - at);
+            std::string const row = number >= 1 && number <= rows.size() ? rows[number - 1] : std::string();
+            renumbered += job.Rows.Add(row);
+            if (row.empty())
+                job.Rows.Hide(job.Rows.Size());
+
+            at = digits;
+        }
+
+        entry["result"] = renumbered;
+        entry["library"] = true;
+        entry.erase("rows");
+        job.Recorded.push_back(std::move(entry));
+    }
 }
 
 std::string ToolFromConsole(Player* player, std::string const& name, std::string const& argumentsJson)
