@@ -54,6 +54,8 @@ local ENTRY_GAP = 8            -- pixels between transcript entries
 local BLANK_LINE_HEIGHT = 7    -- pixels a run of empty lines in an answer takes: enough to set the
                                -- closing sentence apart from the rows above it
 local INPUT_HISTORY = 30       -- questions the input box remembers for the up and down keys
+local HISTORY_RING = 200       -- size of the box's own history ring (see where it is set up)
+local HISTORY_END = "\226\128\139"  -- a zero-width space: the marker between newest and oldest
 
 local COLOR_YOU = "|cff7fbfff"
 local COLOR_AI = "|cffffd100"
@@ -1275,14 +1277,23 @@ local function CreateUI()
     -- Up and down recall earlier questions, using the input box's own history (the client has no
     -- arrow-key event to build one by hand). Without this call the client wants Alt held.
     input:SetAltArrowKeyMode(false)
-    input:SetHistoryLines(INPUT_HISTORY)
+    -- The box's history is a ring: down from the newest question wraps around to the oldest. An
+    -- invisible marker is put in as the oldest entry, so that wrap lands on the marker, and the
+    -- box is emptied when it shows up (see OnTextChanged below). The ring is made much larger
+    -- than the number of questions kept, so new questions do not push the marker out.
+    input:SetHistoryLines(HISTORY_RING)
+    input:AddHistoryLine(HISTORY_END)
     for _, line in ipairs(db.inputHistory or {}) do
         input:AddHistoryLine(line)
     end
     -- A slash as the first character means a chat command, not a question: hand over to the normal
     -- chat box with the slash already typed.
     input:SetScript("OnTextChanged", function(self, userInput)
-        if userInput and self:GetText() == "/" then
+        local text = self:GetText()
+        if text == HISTORY_END then
+            -- Down past the newest question (or up past the oldest): an empty box.
+            self:SetText("")
+        elseif userInput and text == "/" then
             self:SetText("")
             self:ClearFocus()
             ChatFrame_OpenChat("/")

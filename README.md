@@ -23,7 +23,7 @@ It works with the language model you choose: a hosted provider with an API key, 
 
 ## Examples
 
-Answers are short on purpose: one sentence, then one line per item, quest, NPC or party member, each starting with a link you can hover or click.
+Answers are short on purpose: one line per item, quest, NPC or party member, each starting with a link you can hover or click, then one sentence with the verdict. The screenshots below were taken with the older `table` style; with the recommended `handles` style the lines are written by the server and look tidier.
 
 | | |
 |---|---|
@@ -69,6 +69,8 @@ More things to ask:
    AICompanion.Url    = https://your-provider.example/v1/chat/completions
    AICompanion.Model  = your-model-name
    AICompanion.ApiKey = your-key        # leave empty for a local server
+   AICompanion.StylesDir = /path/to/mod-ai-companion/styles
+   AICompanion.Style  = handles         # recommended answer style
    ```
 3. Copy `addon/AICompanion` into the client's `Interface/AddOns`.
 
@@ -84,6 +86,7 @@ Then type `/ai hello` in game.
 | `/ai reset` | Clear the panel and the conversation. |
 | `/ai options` | Font, size, opacity, scale. Also the *Options* button in the panel. |
 | `/ai debug` | Show every lookup the model makes. |
+| Up / Down in the input box | Recall one of your last 30 questions, to ask again or change. |
 
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
@@ -154,13 +157,14 @@ Set `AICompanion.GuidesDir` to a folder and put one `.md` or `.txt` file per sub
 
 How an answer is laid out is a plain text file, not code. Point `AICompanion.StylesDir` at a folder, set `AICompanion.Style` to a file name without `.txt`, and edits apply to the next question.
 
-Three styles are included in [`styles/`](styles):
+Four styles are included in [`styles/`](styles):
 
-- `table` – for a narrow panel (about 70 characters): one short sentence, then one line per entry, link first.
+- `handles` – **recommended.** The server writes each entry line itself (the link, what it is, where, the key fact) and the model only says which entries to show, then adds one closing sentence. Names, distances, prices and sources on those lines are therefore never retyped by the model. The addon draws the parts dimmed or coloured and money as coins.
+- `table` – the model writes the lines: one short sentence, then one line per entry, link first.
 - `columns` – the same idea with room for longer lines.
 - `terse` – as few words as possible.
 
-`table` came out best in a test of 124 questions for short, consistent, accurate answers.
+In a test of 90 questions, `handles` answered in 4 seconds on average against 6 for `table`.
 
 </details>
 
