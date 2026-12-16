@@ -6,8 +6,10 @@
 // Usable from the worldserver console and over SOAP.
 
 #include "AICompanionChecks.h"
+#include "AICompanionConfig.h"
 #include "AICompanionSession.h"
 #include "Chat.h"
+#include "Config.h"
 #include "ChatCommand.h"
 #include "CommandScript.h"
 #include "ObjectAccessor.h"
@@ -31,7 +33,8 @@ public:
             { "ask",      HandleAsk,      SEC_ADMINISTRATOR, Console::Yes },
             { "reset",    HandleReset,    SEC_ADMINISTRATOR, Console::Yes },
             { "tool",     HandleTool,     SEC_ADMINISTRATOR, Console::Yes },
-            { "selftest", HandleSelfTest, SEC_ADMINISTRATOR, Console::Yes }
+            { "selftest", HandleSelfTest, SEC_ADMINISTRATOR, Console::Yes },
+            { "reload",   HandleReload,   SEC_ADMINISTRATOR, Console::Yes }
         };
 
         static ChatCommandTable commandTable =
@@ -72,6 +75,18 @@ public:
         }
 
         handler->SendSysMessage(AICompanion::ToolFromConsole(player, tool, std::string(arguments)));
+        return true;
+    }
+
+    // .aicompanion reload: read the config files again and apply the module's settings, then say
+    // what is now in force, so a change that did not arrive is seen at once.
+    static bool HandleReload(ChatHandler* handler)
+    {
+        sConfigMgr->Reload();
+        AICompanion::LoadConfig();
+        AICompanion::Config const config = AICompanion::GetConfig();
+        handler->PSendSysMessage("AI companion settings reloaded: style \"{}\", temperature {}, thinking {}, model {}.",
+            config.style, config.temperature, config.thinking ? "on" : "off", config.model);
         return true;
     }
 

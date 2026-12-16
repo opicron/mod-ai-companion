@@ -125,6 +125,10 @@ std::string DisplayRow(std::string const& row)
 
 std::string_view Trim(std::string_view text);
 
+// A row says only what the reader needs. The normal, good state is not written out: an item on
+// an upgrade list is an upgrade, a group member without a remark is fine, a flight point without
+// one is known. Only what differs gets a word.
+//
 // The parts of a row. A row is the thing's link followed by at most three parts, always in the
 // order "what it is", "where", "the answer". The addon draws each kind of part its own way, so no
 // separators or filler words ("drops", "sold by") are written.
@@ -1783,7 +1787,7 @@ std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
                 Dim(Acore::StringFormat("{} {}", member.Level, member.Class)),
                 Dim(!member.Online ? std::string("offline") : member.Bot && !member.BotRole.empty() ? member.BotRole
                     : member.Role),
-                level == "level is fine" ? Good("fine") : Warn(level) })));
+                level == "level is fine" ? std::string() : Warn(level) })));
         if (member.Role == "tank")
             tanks += (tanks.empty() ? "" : ", ") + member.Name;
         else if (member.Role == "tank or melee damage")
@@ -2217,8 +2221,10 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             note += " | the character already OWNS this item (bags or bank) and only has to equip it";
 
         char const* const verdict = ShortVerdict(note);
+        // The list is sorted best first, so "upgrade" on every row says nothing. A row only carries
+        // a verdict when it is something else: for later, cannot use, already worn.
         out += row + note + DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", found[i]->ItemId),
-            VerdictPart(verdict),
+            std::string_view(verdict) == "upgrade" ? std::string() : VerdictPart(verdict),
             ActiveRows && scored && i < MaxSourceHints ? ShortSource(*found[i], player) : std::string() })) + "\n";
     }
 
@@ -3941,7 +3947,7 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         entry.Row = Parts({ entry.Master.empty() ? std::string()
                                                : "[[" + entry.Master.substr(0, entry.Master.find(' ')) + "]]",
             entry.Master.empty() ? town : Dim(town), Where(player, point),
-            entry.Known ? Good("known") : Warn("not discovered") });
+            entry.Known ? std::string() : Warn("not discovered") });
         entry.Text = Acore::StringFormat("- {} - {}{} - {}", FlightPointName(player, *node), PlaceText(point),
             DistanceText(player, point), entry.Known ? "known" : "NOT discovered yet");
         known += entry.Known;

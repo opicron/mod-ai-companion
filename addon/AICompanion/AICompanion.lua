@@ -51,7 +51,9 @@ local function ApplyFont(target)
     target:SetFont((FONTS[db.font] or FONTS[1]).path, db.fontSize)
 end
 local ENTRY_GAP = 8            -- pixels between transcript entries
-local BLANK_LINE_HEIGHT = 3    -- pixels a run of empty lines in an answer takes
+local BLANK_LINE_HEIGHT = 7    -- pixels a run of empty lines in an answer takes: enough to set the
+                               -- closing sentence apart from the rows above it
+local INPUT_HISTORY = 30       -- questions the input box remembers for the up and down keys
 
 local COLOR_YOU = "|cff7fbfff"
 local COLOR_AI = "|cffffd100"
@@ -918,9 +920,28 @@ end
 -- Frame
 ----------------------------------------------------------------------
 
+-- Up and down in the input box walk through earlier questions, as in the chat box, so one can be
+-- asked again or changed first. They are kept between sessions.
+local function RememberQuestion(text)
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if text == "" then
+        return
+    end
+    input:AddHistoryLine(text)
+    local history = db.inputHistory or {}
+    if history[#history] ~= text then
+        history[#history + 1] = text
+        while #history > INPUT_HISTORY do
+            table.remove(history, 1)
+        end
+    end
+    db.inputHistory = history
+end
+
 local function Submit()
     local text = input:GetText()
     input:SetText("")
+    RememberQuestion(text)
     Ask(text)
 end
 
@@ -1251,6 +1272,9 @@ local function CreateUI()
     input:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 18, 13)
     input:SetPoint("BOTTOMRIGHT", button, "BOTTOMLEFT", -6, 1)
     input:SetMaxBytes(MAX_REQUEST_BYTES)
+    -- Plain up and down recall earlier questions (without this the client wants Alt held).
+    input:SetAltArrowKeyMode(false)
+    input:SetHistoryLines(INPUT_HISTORY)
     input:SetScript("OnEnterPressed", Submit)
     input:SetScript("OnEscapePressed", input.ClearFocus)
 
@@ -1332,6 +1356,12 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         for key, value in pairs(DEFAULTS) do
             if db[key] == nil then
                 db[key] = value
+            end
+        end
+        -- Earlier questions, for the up and down keys in the input box.
+        if input and db.inputHistory then
+            for _, line in ipairs(db.inputHistory) do
+                input:AddHistoryLine(line)
             end
         end
         if db.keepTranscript and db.transcript then
