@@ -14,7 +14,7 @@ It works with the language model you choose: a hosted provider with an API key, 
 
 - **Stop alt-tabbing.** Items, quests, NPCs, vendors, trainers, dungeons and professions in one place.
 - **Advice for *your* character.** "Is this an upgrade?" is scored for your class and spec against what you wear.
-- **Everything is a link.** Items, quests, NPCs, spells, objects and map locations: hover for tooltips, and optionally Alt-click to travel there.
+- **Everything is a link.** Items, quests, NPCs, spells, objects and map locations: hover for tooltips, click an NPC, quest, object, dungeon or place to set a waypoint (with Zygor Guides Viewer or TomTom), and optionally Alt-click to travel there.
 - **It knows where you are.** "Nearest repair vendor" comes with distance and direction.
 - **Your party counts.** "Can we do Zul'Farrak?" gets a real answer, bots included.
 - **Teach it your server.** Drop a text file about your rules or commands in a folder and it reads it.
@@ -158,7 +158,7 @@ Set `AICompanion.GuidesDir` to a folder and put one `.md` or `.txt` file per sub
 
 How an answer is laid out is a plain text file, not code. Point `AICompanion.StylesDir` at a folder, set `AICompanion.Style` to a file name without `.txt`, and edits apply to the next question.
 
-Four styles are included in [`styles/`](styles):
+These styles are included in [`styles/`](styles):
 
 - `handles` – **recommended.** The server writes each entry line itself (the link, what it is, where, the key fact) and the model only says which entries to show, then adds one closing sentence. Names, distances, prices and sources on those lines are therefore never retyped by the model. The addon draws the parts dimmed or coloured and money as coins.
 - `table` – the model writes the lines: one short sentence, then one line per entry, link first.
@@ -166,6 +166,8 @@ Four styles are included in [`styles/`](styles):
 - `terse` – as few words as possible.
 
 In a test of 90 questions, `handles` answered in 4 seconds on average against 6 for `table`.
+
+`styles/examples.txt` is not a style: it holds worked examples, one per line, of the form `a question => the lookup that answers it`. For every question the server shows the model the few lines most like it, which makes a small model pick the right lookup more reliably. When the model picks a wrong lookup for some kind of question, adding a line there is the fix. Remove the file to switch this off. `form.txt` is an experiment that makes the final answer a forced tool call; it measured worse than `handles` and is not recommended.
 
 </details>
 
@@ -179,7 +181,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.Model` | `local-model` | Model name as your endpoint lists it. |
 | `AICompanion.ApiKey` | empty | API key, sent as a Bearer token. |
 | `AICompanion.MaxTokens` | `700` | Longest reply. |
-| `AICompanion.Temperature` | `0.5` | Sampling temperature. |
+| `AICompanion.Temperature` | `0` | Sampling temperature. 0 gives the most repeatable answers. |
 | `AICompanion.TimeoutSeconds` | `30` | Give up on one model call after this long. |
 | `AICompanion.RequestDeadlineSeconds` | `120` | The longest one question may take in total. |
 | `AICompanion.Retries` | `2` | Repeats after a timeout, rate limit or server error. |

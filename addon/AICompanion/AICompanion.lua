@@ -101,6 +101,14 @@ local dungeonInfo = {}
 -- Group member links, by character name, and zone names of location links, by zone id.
 local memberInfo = {}
 local placeNames = {}
+-- Where the thing behind a link stands, when the server sent that with the row: link key
+-- ("aicnpc:5411", "quest:2605") -> { zone, x, y, distance, area }. A click sets the waypoint from it.
+local wayInfo = {}
+-- The server writes a waypoint right after the link of the thing it belongs to. lastWayKey is that
+-- link on the line being decoded. (A server before that wrote the waypoint in front: pendingWay
+-- then waits for the next link.) trimNext: the spaces after a hidden waypoint are still to be
+-- skipped. A line can arrive in two messages, so these outlive one call.
+local pendingWay, trimNext, lastWayKey
 -- Game object links, by object id.
 local objectInfo = {}
 
@@ -161,7 +169,11 @@ local function RequestItem(id)
     scanTip:Hide()
 end
 
-local function BuildLink(token)
+-- Name of the last thing linked on the line being decoded. A place that follows it on that line
+-- ("[Krinkle Goodsteel] repairs [24 yd]") is where that thing is, so a waypoint gets its name.
+local lineSubject
+
+local function BuildLinkText(token)
     local kind, body = token:sub(1, 1), token:sub(2)
     if kind == "i" then
         local id, quality, name = body:match("^(%d+)%^(%d+)%^(.*)$")
@@ -225,8 +237,29 @@ local function BuildLink(token)
             -- A row gives the place a name to show; otherwise only the coordinates are shown, to
             -- keep lines short. The zone and the coordinates are in the tooltip either way.
             placeNames[zone] = name
+            local distance, area = label:match("^>([^;]*);?(.*)$")
+            if distance then
+                -- A waypoint: where the thing in the link before it stands. It is not shown: it
+                -- becomes what a click on that link does, and part of the link's tooltip.
+                local way = { zone = zone, x = x, y = y, distance = distance, area = area }
+                if lastWayKey then
+                    wayInfo[lastWayKey] = way
+                else
+                    pendingWay = way
+                end
+                trimNext = true
+                return ""
+            end
             local text = label ~= "" and Sanitize(label) or (x .. ", " .. y)
-            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. "|h[" .. text .. "]|h|r"
+            -- The waypoint's title rides in the link: the label when it is a name, the thing the
+            -- line is about when the label is only a distance.
+            local title = label
+            if title == "" or title:match("^%d+ yd$") then
+                title = lineSubject or ""
+            end
+            -- Link data stays one word: spaces come back on the click.
+            title = title:gsub("[|:_]", ""):gsub(" ", "_")
+            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. ":" .. title .. "|h[" .. text .. "]|h|r"
         end
     elseif kind == "d" then
         local id, name, kindText, entrance = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^(.*)$")
@@ -238,22 +271,72 @@ local function BuildLink(token)
     return ""
 end
 
+local SUBJECT_PATTERNS = { n = "^%d+%^([^%^]*)", o = "^%d+%^([^%^]*)", q = "^%d+%^%-?%d+%^(.*)$" }
+
+local WAY_KEYS = { n = "aicnpc:", o = "aicobj:", d = "aicdgn:", q = "quest:" }
+
+-- A waypoint that found no link to belong to on its line is shown as a place link of its own.
+local function LooseWaypoint()
+    local way = pendingWay
+    pendingWay, trimNext = nil, nil
+    if not way or (tonumber(way.x) == 0 and tonumber(way.y) == 0) then
+        return ""
+    end
+    return "  " .. COLOR_PLACE .. "|Haicloc:" .. way.zone .. ":" .. way.x .. ":" .. way.y .. ":|h["
+        .. (way.area ~= "" and Sanitize(way.area) or "map") .. "]|h|r"
+end
+
+local function BuildLink(token)
+    local text = BuildLinkText(token)
+    local prefix = WAY_KEYS[token:sub(1, 1)]
+    local id = token:sub(2):match("^(%d+)")
+    if prefix and id and text ~= "" then
+        lastWayKey = prefix .. id
+        if pendingWay then
+            wayInfo[lastWayKey] = pendingWay
+            pendingWay = nil
+        end
+    end
+    if text ~= "" then
+        trimNext = nil
+    end
+    local pattern = SUBJECT_PATTERNS[token:sub(1, 1)]
+    local name = pattern and text ~= "" and token:sub(2):match(pattern)
+    if name and name ~= "" then
+        lineSubject = name
+    end
+    return text
+end
+
 -- Turns wire text into display text. Links never span two messages, so each
 -- message decodes on its own.
 local function Decode(wire)
     local out = {}
     local position = 1
+    -- Plain text; the spaces that stood between a hidden waypoint and what follows it are skipped.
+    local function plain(text)
+        if trimNext and text ~= "" then
+            text = text:gsub("^ +", "")
+            if text ~= "" then
+                trimNext = nil
+            end
+        end
+        table.insert(out, Sanitize(text))
+    end
     while true do
         local slash = wire:find("\\", position, true)
         if not slash then
-            table.insert(out, Sanitize(wire:sub(position)))
+            plain(wire:sub(position))
             break
         end
-        table.insert(out, Sanitize(wire:sub(position, slash - 1)))
+        plain(wire:sub(position, slash - 1))
         local code = wire:sub(slash + 1, slash + 1)
         position = slash + 2
         if code == "n" then
+            table.insert(out, LooseWaypoint())
             table.insert(out, "\n")
+            lineSubject = nil
+            lastWayKey = nil
         elseif code == "\\" then
             table.insert(out, "\\")
         elseif code == "L" then
@@ -355,6 +438,157 @@ local function PlaceLinkTooltip()
     tip:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", left, bottom)
 end
 
+----------------------------------------------------------------------
+-- Waypoints
+----------------------------------------------------------------------
+
+-- The addon that can show a waypoint arrow: Zygor Guides Viewer first, then TomTom.
+local function WaypointAddon()
+    local zygor = ZygorGuidesViewer
+    if type(zygor) == "table" and type(zygor.Pointer) == "table" and zygor.Pointer.SetWaypoint then
+        return "Zygor"
+    end
+    if type(TomTom) == "table" and TomTom.AddZWaypoint then
+        return "TomTom"
+    end
+end
+
+-- Continent and zone number of a zone, as the world map counts them, from the zone's name.
+local function FindMapZone(name)
+    if not name or name == "" then
+        return
+    end
+    for continent = 1, select("#", GetMapContinents()) do
+        local zones = { GetMapZones(continent) }
+        for zone = 1, #zones do
+            if zones[zone] == name then
+                return continent, zone
+            end
+        end
+    end
+end
+
+local function WaypointMessage(text)
+    DEFAULT_CHAT_FRAME:AddMessage("|cff88ccffAI Companion:|r " .. text)
+end
+
+-- Points the arrow of Zygor or TomTom at a place: x, y are zone-map percent (0-100).
+local function SetWaypoint(zoneId, x, y, title)
+    local addon = WaypointAddon()
+    if not addon then
+        WaypointMessage("A waypoint needs Zygor Guides Viewer or TomTom.")
+        return
+    end
+    local zoneName = placeNames[zoneId]
+    local continent, zone = FindMapZone(zoneName)
+    x, y = tonumber(x), tonumber(y)
+    if not continent or not x or not y then
+        WaypointMessage("No world map found for " .. (zoneName or "that place") .. ".")
+        return
+    end
+    if not title or title == "" then
+        title = ("%s %.1f, %.1f"):format(zoneName, x, y)
+    end
+    local ok, result
+    if addon == "Zygor" then
+        -- The same kind of waypoint Zygor makes for a click on the world map: it replaces the
+        -- previous one of that kind and goes away on arrival. Fractions, so 0.8 is not read as 80.
+        local pointer = ZygorGuidesViewer.Pointer
+        ok, result = pcall(function()
+            if pointer.ClearWaypoints then
+                pointer:ClearWaypoints("manual")
+            end
+            return pointer:SetWaypoint(continent, zone, x / 100, y / 100,
+                { title = title, type = "manual", clearonarrival = true, overworld = true, onminimap = "always" })
+        end)
+    else
+        ok, result = pcall(function()
+            return TomTom:AddZWaypoint(continent, zone, x, y, title)
+        end)
+    end
+    if not ok then
+        WaypointMessage(addon .. " could not set the waypoint: " .. tostring(result))
+    elseif not result then
+        WaypointMessage(addon .. " could not set a waypoint in " .. zoneName .. ".")
+    end
+end
+
+-- The kind and id of a link that stands for something with a place, and what the server said
+-- about where it is, if it came with a row.
+local function WayFor(link)
+    local kind, id = "npc", link:match("^aicnpc:(%d+)")
+    if not id then
+        kind, id = "object", link:match("^aicobj:(%d+)")
+    end
+    if not id then
+        kind, id = "dungeon", link:match("^aicdgn:(%d+)")
+    end
+    if not id then
+        kind, id = "quest", link:match("^quest:(%d+)")
+    end
+    if not id then
+        return
+    end
+    local prefix = kind == "npc" and "aicnpc:" or kind == "object" and "aicobj:" or kind == "dungeon" and "aicdgn:"
+        or "quest:"
+    return kind, id, wayInfo[prefix .. id]
+end
+
+-- What a waypoint points at: the name in the link that follows the [>] on its line.
+local function WaypointSubject(block, link)
+    local text = block and block.shownText
+    local at = text and text:find("|H" .. link .. "|h", 1, true)
+    if not at then
+        return ""
+    end
+    local rest = text:sub(at + #link + 4):match("^[^\n]*")
+    return rest:match("|H[^|]*|h%[(.-)%]|h") or ""
+end
+
+-- The lines a link's tooltip gets for what a click does: how far the thing is and where (when the
+-- server sent that with the row), "Click for a waypoint", "Alt-click to travel there". Returns the
+-- text of the first line added, or nil.
+local function AddClickLines(link, travel)
+    local first
+    local function add(text, r, g, b)
+        GameTooltip:AddLine(text, r, g, b)
+        first = first or text
+    end
+    local wayKind, _, way = WayFor(link)
+    if way then
+        local yards, direction = way.distance:match("^(%d+) yd ?(.*)$")
+        if yards then
+            add(yards .. " yards " .. direction, 1, 1, 1)
+        end
+        local onMap = tonumber(way.x) ~= 0 or tonumber(way.y) ~= 0
+        -- An NPC's or an object's own tooltip already names the place.
+        if wayKind == "quest" or wayKind == "dungeon" then
+            local place = placeNames[way.zone] or ""
+            if way.area ~= "" then
+                place = place ~= "" and (way.area .. ", " .. place) or way.area
+            end
+            if onMap then
+                place = place .. " (" .. way.x .. ", " .. way.y .. ")"
+            end
+            if place ~= "" then
+                add(place, 0.7, 0.7, 0.7)
+            end
+        end
+        if onMap and WaypointAddon() then
+            add("Click for a waypoint", 0.5, 1, 0.5)
+        end
+    elseif wayKind and state.way and WaypointAddon() then
+        add("Click for a waypoint", 0.5, 1, 0.5)
+    end
+    if travel then
+        add("Alt-click to travel there", 0.5, 1, 0.5)
+    end
+    return first
+end
+
+-- Lines to put back on a quest tooltip once the client has filled it: { owner, link, travel, first, at }.
+local lateLines
+
 local function OnLinkEnter(self, link)
     if GetTime() - lastScrollTime < 0.3 then
         -- Not shown while the text is moving, but remembered: the client reports
@@ -373,7 +607,40 @@ local function OnLinkEnter(self, link)
     local placeZoneId, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
     local memberName = link:match("^aicmem:(.+)$")
     local objectId = link:match("^aicobj:(%d+)")
-    if objectId then
+    local wayZone, wayX, wayY, wayDistance, wayArea =
+        link:match("^aicway:(%d+):([%d%.]+):([%d%.]+):([^:]*):([^:]*)$")
+    -- Inside a dungeon a waypoint has no place on a map: 0, 0.
+    local wayOnMap = wayZone and (tonumber(wayX) ~= 0 or tonumber(wayY) ~= 0)
+    if wayZone then
+        -- Laid out the way TomTom and Zygor word their own waypoint tooltips: the name, how
+        -- far, then the place with its coordinates.
+        local zoneName = placeNames[wayZone]
+        local continent = FindMapZone(zoneName)
+        local title = WaypointSubject(self, link)
+        local area = wayArea:gsub("_", " ")
+        GameTooltip:AddLine(title ~= "" and title or "Waypoint", 1, 1, 1)
+        if wayDistance ~= "" then
+            local yards, direction = wayDistance:match("^(%d+)_yd_?(.*)$")
+            GameTooltip:AddLine(yards and (yards .. " yards " .. direction) or wayDistance:gsub("_", " "), 1, 1, 1)
+        end
+        local place = zoneName or ""
+        if area ~= "" then
+            place = place ~= "" and (area .. ", " .. place) or area
+        end
+        if wayOnMap then
+            place = place .. " (" .. wayX .. ", " .. wayY .. ")"
+        end
+        if place ~= "" then
+            GameTooltip:AddLine(place, 0.7, 0.7, 0.7)
+        end
+        local continentName = continent and select(continent, GetMapContinents())
+        if continentName then
+            GameTooltip:AddLine(continentName, 0.7, 0.7, 0.7)
+        end
+        if wayOnMap and WaypointAddon() then
+            GameTooltip:AddLine("Click for a waypoint", 0.5, 1, 0.5)
+        end
+    elseif objectId then
         local info = objectInfo[objectId]
         if not info then
             return
@@ -402,6 +669,9 @@ local function OnLinkEnter(self, link)
     elseif placeX then
         GameTooltip:AddLine(placeNames[placeZoneId] or "Map location", 1, 1, 1)
         GameTooltip:AddLine(placeX .. ", " .. placeY, 0.4, 0.8, 1)
+        if WaypointAddon() then
+            GameTooltip:AddLine("Click for a waypoint", 0.5, 1, 0.5)
+        end
     elseif dungeonId then
         local info = dungeonInfo[dungeonId]
         if not info then
@@ -437,14 +707,38 @@ local function OnLinkEnter(self, link)
     else
         GameTooltip:SetHyperlink(link)
     end
-    if state.travel and (npcId or dungeonId or placeX or objectId or link:match("^quest:")) then
-        GameTooltip:AddLine("Alt-click to travel there", 0.5, 1, 0.5)
+    local travel = state.travel and (npcId or dungeonId or placeX or objectId or wayOnMap or link:match("^quest:"))
+    local first = AddClickLines(link, travel)
+    -- The client fills a quest's tooltip a moment after it opens and drops what was added to it:
+    -- the lines are put back once that has happened.
+    lateLines = first and link:match("^quest:") and { owner = self, link = link, travel = travel, first = first,
+        at = GetTime() + 0.2 } or nil
+    GameTooltip:Show()
+    PlaceLinkTooltip()
+end
+
+local function UpdateLateLines()
+    local late = lateLines
+    if not late or GetTime() < late.at then
+        return
     end
+    lateLines = nil
+    if hoverLink ~= late.link or not GameTooltip:IsOwned(late.owner) then
+        return
+    end
+    for i = 1, GameTooltip:NumLines() do
+        local line = _G["GameTooltipTextLeft" .. i]
+        if line and line:GetText() == late.first then
+            return -- still there
+        end
+    end
+    AddClickLines(late.link, late.travel)
     GameTooltip:Show()
     PlaceLinkTooltip()
 end
 
 local function HideLinkTooltip()
+    lateLines = nil
     pendingLink, pendingOwner = nil, nil
     hoverOwner = nil
     hoverLink = nil
@@ -490,6 +784,19 @@ local function OnLinkClick(self, link, text, mouseButton)
     if link:match("^aicmem:") then
         return
     end
+    -- A plain click on something that has a place sets a waypoint to it: from what the server sent
+    -- with the row, or by asking the server where it is now. Shift, Ctrl and Alt keep their own use.
+    local wayKind, wayId, way = WayFor(link)
+    if wayKind and not IsAltKeyDown() and not IsShiftKeyDown() and not IsControlKeyDown() then
+        if way and (tonumber(way.x) ~= 0 or tonumber(way.y) ~= 0) then
+            SetWaypoint(way.zone, way.x, way.y, text and text:match("%[(.-)%]") or "")
+        elseif state.way then
+            SendAddonMessage(PREFIX, "WAY~" .. wayKind .. "~" .. wayId, "WHISPER", UnitName("player"))
+        elseif wayKind == "quest" then
+            SetItemRef(link, text, mouseButton)
+        end
+        return
+    end
     local objectId = link:match("^aicobj:(%d+)")
     if objectId then
         -- Objects are stored with their exact position, so this lands on the right level.
@@ -498,11 +805,21 @@ local function OnLinkClick(self, link, text, mouseButton)
         end
         return
     end
-    local placeZone, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
+    local placeZone, placeX, placeY, placeTitle = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+):?(.*)$")
+    if not placeZone then
+        placeZone, placeX, placeY = link:match("^aicway:(%d+):([%d%.]+):([%d%.]+):")
+        if placeZone and tonumber(placeX) == 0 and tonumber(placeY) == 0 then
+            -- Inside a dungeon: the tooltip says where, there is no map to point on.
+            return
+        end
+        placeTitle = placeZone and WaypointSubject(self, link) or placeTitle
+    end
     if placeZone then
         if IsAltKeyDown() and state.travel then
             SendAddonMessage(PREFIX, "GO~zonexy~" .. placeZone .. "~" .. placeX .. "~" .. placeY, "WHISPER",
                 UnitName("player"))
+        elseif not IsAltKeyDown() then
+            SetWaypoint(placeZone, placeX, placeY, (placeTitle:gsub("_", " ")))
         end
         return
     end
@@ -776,6 +1093,8 @@ end
 
 local function FinishAnswer()
     ClearStatus()
+    lineSubject = nil
+    pendingWay, trimNext, lastWayKey = nil, nil, nil
     if current then
         current.streaming = nil
         current = nil
@@ -893,6 +1212,7 @@ local function OnServerMessage(message)
         state.ready = true
         state.off = nil
         state.travel = rest:find("~travel", 1, true) ~= nil
+        state.way = rest:find("~way", 1, true) ~= nil
         -- The panel shows a saved transcript, but the server only remembers a
         -- conversation for as long as the character stays logged in. Mark where
         -- its memory starts, unless it says it still has the conversation (a
@@ -909,6 +1229,14 @@ local function OnServerMessage(message)
     elseif verb == "OFF" then
         state.ready = false
         state.off = rest
+        return
+    elseif verb == "WP" then
+        -- The answer to a click on a link: where it is, as zone id, x, y, zone name and a title.
+        local zone, x, y, zoneName, title = rest:match("^(%d+)~([%d%.]+)~([%d%.]+)~([^~]*)~(.*)$")
+        if zone then
+            placeNames[zone] = zoneName
+            SetWaypoint(zone, x, y, title)
+        end
         return
     elseif verb == "NOTE" then
         local text = Decode(rest)
@@ -965,14 +1293,18 @@ local function RememberQuestion(text)
     db.inputHistory = history
 end
 
--- Enter behaves as in the chat box: it sends what was typed, if anything, and gives the cursor
--- back to the game either way.
+-- Enter sends what was typed and leaves the cursor in the box for the next question. Enter on an
+-- empty box gives the cursor back to the game, as the chat box does.
 local function Submit()
     local text = input:GetText()
     input:SetText("")
-    input:ClearFocus()
+    if text:gsub("%s", "") == "" then
+        input:ClearFocus()
+        return
+    end
     RememberQuestion(text)
     Ask(text)
+    input:SetFocus()
 end
 
 -- Margins between the panel edge and the text: left inset, scrollbar, a little air.
@@ -1350,6 +1682,7 @@ local function CreateUI()
         end
         AnimateStatus()
         UpdatePendingTooltip()
+        UpdateLateLines()
         ResumeLinkTooltip()
         if hoverOwner and GameTooltip:IsOwned(hoverOwner) then
             -- Follows the cursor along the link, as ANCHOR_CURSOR did.
@@ -1433,6 +1766,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             dungeonInfo = db.dungeonInfo or dungeonInfo
             memberInfo = db.memberInfo or memberInfo
             placeNames = db.placeNames or placeNames
+            wayInfo = db.wayInfo or wayInfo
             objectInfo = db.objectInfo or objectInfo
             state.restoredEntries = #db.transcript > 0
             for _, saved in ipairs(db.transcript) do
@@ -1457,7 +1791,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         SendRaw("HELLO~" .. PROTOCOL)
     elseif event == "PLAYER_LOGOUT" then
         db.transcript, db.npcInfo, db.dungeonInfo, db.memberInfo, db.placeNames = nil, nil, nil, nil, nil
-        db.objectInfo = nil
+        db.objectInfo, db.wayInfo = nil, nil
         if db.keepTranscript then
             db.transcript = {}
             for _, entry in ipairs(state.entries) do
@@ -1469,6 +1803,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
             db.memberInfo, db.placeNames, db.objectInfo = memberInfo, placeNames, objectInfo
+            db.wayInfo = wayInfo
             -- And the place in it.
             db.atEnd = stickToEnd
             db.scrollOffset = (frame and frame:IsShown()) and scroll:GetVerticalScroll() or restoreOffset

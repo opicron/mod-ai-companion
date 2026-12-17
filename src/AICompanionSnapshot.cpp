@@ -404,9 +404,15 @@ std::string BuildSnapshot(Player* player)
     }
 
     out += professions.empty() ? "Professions: none\n" : "Professions:\n" + professions;
+    out += Acore::StringFormat("Free bag slots: {}\n", player->GetFreeInventorySpace());
 
+    // Cut at a line, and say so: half a line reads as a fact.
     if (out.size() > MaxSnapshotBytes)
+    {
         out.resize(MaxSnapshotBytes);
+        out.resize(out.rfind('\n') == std::string::npos ? 0 : out.rfind('\n') + 1);
+        out += "(the rest of the character state was left out for length)\n";
+    }
 
     return out;
 }

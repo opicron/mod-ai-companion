@@ -10,7 +10,9 @@
 #include "AICompanionTools.h"
 #include "Chat.h"
 #include "Group.h"
+#include "DBCStores.h"
 #include "Log.h"
+#include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectGuid.h"
 #include "Player.h"
@@ -252,10 +254,18 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
     // copy is ever sent: the history keeps the bare questions, so the request does not grow with
     // it. In the system prompt it lost against the model's own earlier answers: asked "what about
     // now?" after a bot joined, it repeated the old group instead of reading the new state.
+    // Worked examples of similar questions, picked for this one. After the character state, so the
+    // long unchanging start of the request stays the same from question to question.
+    std::string const examples = ExamplesFor(config.stylesDir, question);
     messages.push_back({ { "role", "user" },
                          { "content", "Character state right now (fresh with this message; it replaces whatever "
                                       "earlier messages said about the character, group, gear, quests or "
-                                      "location):\n" + snapshot + "\nQuestion: " + question } });
+                                      "location):\n" + snapshot
+                                      + (examples.empty() ? std::string()
+                                             : "\nSimilar questions and the lookup that answers each (the pattern "
+                                               "only: use the names and numbers of the present question and the "
+                                               "character state):\n" + examples)
+                                      + "\nQuestion: " + question } });
     return messages;
 }
 
@@ -402,6 +412,36 @@ bool RunTools(Job& job, std::vector<ToolCall>& calls)
     return true;
 }
 
+// What an "answer" form says, as the text the rest of the pipeline reads: one code a line, then
+// the sentence.
+std::string FormAnswer(std::string const& argumentsJson)
+{
+    nlohmann::json const form = nlohmann::json::parse(argumentsJson, nullptr, false);
+    if (!form.is_object())
+        return {};
+
+    std::string out;
+    if (auto const show = form.find("show"); show != form.end() && show->is_array())
+        for (auto const& code : *show)
+        {
+            std::string text = code.is_string() ? code.get<std::string>()
+                             : code.is_number_integer() ? "R" + std::to_string(code.get<long long>()) : std::string();
+            text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c) { return std::isspace(c) != 0; }),
+                text.end());
+            if (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front())))
+                text = "R" + text;
+
+            if (!text.empty())
+                out += text + "\n";
+        }
+
+    std::string sentence = form.value("sentence", std::string());
+    while (!sentence.empty() && std::isspace(static_cast<unsigned char>(sentence.back())))
+        sentence.pop_back();
+
+    return out + sentence;
+}
+
 // Everything the model has been shown for this request: the character state, the lookup results
 // and the earlier conversation. An id in the answer has to come from here.
 std::string ShownText(nlohmann::json const& messages)
@@ -495,6 +535,20 @@ void RunJob(Job& job)
 {
     Config const config = GetConfig();
     nlohmann::json const tools = nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false);
+
+    // A style that takes the final answer as a form: the model never writes free text. Every reply
+    // is a tool call, a lookup or "answer" with the entries to show and one sentence, and the
+    // server writes out what the form says.
+    nlohmann::json const answerTool = nlohmann::json::parse(R"({"type":"function","function":{"name":"answer",
+        "description":"Give the final answer to the player. Call it once, when you have what you need; the player sees nothing else you write.",
+        "parameters":{"type":"object","properties":{
+            "show":{"type":"array","items":{"type":"string"},"description":"The codes of the entries to show, in order, for example [\"R1\",\"R2\"]. Empty when the answer is not a list."},
+            "sentence":{"type":"string","description":"For a list: one closing sentence of at most 14 words with the verdict, or empty when one entry says it all. Without a list: the answer in one or two short sentences. A code may be used inside it: R4 is the best pick."}},
+            "required":["show","sentence"]}}})", nullptr, false);
+    nlohmann::json formTools = tools;
+    if (formTools.is_array())
+        formTools.push_back(answerTool);
+
     bool sawContent = false;
     uint32 missedRounds = 0;  // rounds of lookups in a row that found nothing
     std::string missedName;   // the name the first of them looked for
@@ -524,9 +578,15 @@ void RunJob(Job& job)
             body["chat_template_kwargs"] = { { "enable_thinking", true } };
 
         // The last round gets no tools, so the model has to answer with what it has.
-        if (!lastRound && tools.is_array())
+        if (job.Style.Form && formTools.is_array())
+        {
+            body["tools"] = lastRound ? nlohmann::json::array({ answerTool }) : formTools;
+            body["tool_choice"] = "required";
+        }
+        else if (!lastRound && tools.is_array())
             body["tools"] = tools;
-        else if (round)
+
+        if (lastRound && round)
             // Without this the model announces one more search and the reply ends there.
             body["messages"].push_back({ { "role", "user" },
                 { "content", "(system note: no more lookups are available for this question. Give your final "
@@ -535,8 +595,8 @@ void RunJob(Job& job)
         // Until a lookup has returned something usable, a round is kept back until it is over: its
         // text may be an answer from memory, to be checked first, or words said before a lookup,
         // which are not shown. After that the text is passed on as it arrives, line by line.
-        bool const held = !verified;
-        bool const check = held && !checkedOnce && !lastRound;
+        bool const held = !verified || job.Style.Form;
+        bool const check = !verified && !checkedOnce && !lastRound;
         {
             std::lock_guard<std::mutex> guard(job.Sink.Mutex);
             job.Sink.Hold = held;
@@ -616,6 +676,26 @@ void RunJob(Job& job)
             continue;
         }
 
+        // The form: its text takes the place of whatever the model wrote, and the round ends as an
+        // answer. Asked for together with lookups, the lookups come first and the form waits.
+        if (job.Style.Form)
+        {
+            auto const form = std::find_if(result.ToolCalls.begin(), result.ToolCalls.end(),
+                [](ToolCall const& call) { return call.Name == "answer"; });
+            if (form != result.ToolCalls.end())
+            {
+                if (result.ToolCalls.size() == 1 || lastRound)
+                {
+                    result.Content = FormAnswer(form->Arguments);
+                    result.ToolCalls.clear();
+                    std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+                    job.Sink.Held = result.Content;
+                }
+                else
+                    result.ToolCalls.erase(form);
+            }
+        }
+
         if (result.ToolCalls.empty())
         {
             if (result.Content.empty() && !retriedEmpty && !lastRound && !result.TimedOut)
@@ -664,10 +744,12 @@ void RunJob(Job& job)
         // Lookups follow, so whatever was held back before them ("Let me check...") is not an answer
         // and is not shown. Text that was already passed on ends its line here.
         ReleaseHeld(job, false);
-        if (!held && !result.Content.empty() && result.Content.back() != '\n')
         {
             std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-            job.Sink.Pending += "\n";
+            if (!held && !result.Content.empty() && result.Content.back() != '\n')
+                job.Sink.Pending += "\n";
+
+            job.Sink.Pending += RoundMark;
         }
 
         nlohmann::json requested = nlohmann::json::array();
@@ -686,7 +768,8 @@ void RunJob(Job& job)
             break;
 
         for (ToolCall const& call : result.ToolCalls)
-            job.Messages.push_back({ { "role", "tool" }, { "tool_call_id", call.Id }, { "content", call.Result } });
+            job.Messages.push_back({ { "role", "tool" }, { "tool_call_id", call.Id },
+                                     { "content", call.View.empty() ? call.Result : call.View } });
 
         // A lookup that could not be carried out (unknown name, bad arguments) is no evidence. While
         // none has worked, the next text stays held back and is checked like an answer from memory.
@@ -721,9 +804,23 @@ void RunJob(Job& job)
         }
 
         // Results are full of stats, and the model copies them into its answer unless told right here.
+        // The reminder stands once, under the newest result: a copy under every round's results
+        // reads as being told to stop looking things up.
         if (!job.Style.Reminder.empty())
-            job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + "\n\n"
-                + job.Style.Reminder;
+        {
+            std::string const reminder = "\n\n" + job.Style.Reminder;
+            for (auto& message : job.Messages)
+                if (message.value("role", std::string()) == "tool")
+                    if (std::string content = message["content"].get<std::string>();
+                        content.size() >= reminder.size()
+                        && content.compare(content.size() - reminder.size(), reminder.size(), reminder) == 0)
+                    {
+                        content.resize(content.size() - reminder.size());
+                        message["content"] = std::move(content);
+                    }
+
+            job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + reminder;
+        }
 
     }
 
@@ -758,6 +855,48 @@ void WorkerLoop()
             Finish(*job, std::string("internal error: ") + e.what());
         }
     }
+}
+
+// An answer as it goes into the conversation history: links kept, styled parts and money as plain
+// words, a waypoint as its distance, the "(N more not shown)" line left out.
+std::string HistoryText(std::string const& shown)
+{
+    std::string text;
+    for (std::size_t i = 0; i < shown.size();)
+    {
+        // A waypoint, "[[loc:440:51.2:28.7:>193 yd SW;Gadgetzan]]"
+        std::size_t const close = shown.compare(i, 6, "[[loc:") == 0 ? shown.find("]]", i) : std::string::npos;
+        std::size_t const way = close == std::string::npos ? close : shown.find(":>", i);
+        if (way == std::string::npos || way > close)
+        {
+            text += shown[i++];
+            continue;
+        }
+
+        // Not text: left out, with the spaces that set it apart.
+        i = close + 2;
+        while (i < shown.size() && shown[i] == ' ')
+            ++i;
+    }
+
+    std::string out;
+    std::string const plain = PlainStyles(text);
+    for (std::size_t start = 0; start < plain.size();)
+    {
+        std::size_t const end = std::min(plain.find('\n', start), plain.size());
+        std::string_view const line = std::string_view(plain).substr(start, end - start);
+        start = end + 1;
+        if (line.size() > 2 && line.front() == '(' && line.find(" more not shown)") != std::string_view::npos)
+            continue;
+
+        out.append(line);
+        out += '\n';
+    }
+
+    while (!out.empty() && out.back() == '\n')
+        out.pop_back();
+
+    return out;
 }
 
 // In a replay: the recorded result of the same lookup. First one asked with the same arguments,
@@ -802,7 +941,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
 
     job.RecordedUsed[found] = true;
     call.Usable = job.Recorded[found].value("usable", true);
-    return job.Recorded[found].value("result", std::string());
+    std::string const result = job.Recorded[found].value("result", std::string());
+    job.Rows.ReleaseIn(result);
+    return result;
 }
 
 // Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread.
@@ -866,6 +1007,16 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 
         CollectLinkNames(call.Result, links);
         call.Result = CutAtLine(std::move(call.Result), MaxToolResultBytes);
+
+        // The model reads each entry as the row the player would get, plus the entry's other facts.
+        if (job.Style.Rows)
+        {
+            uint32 level = player ? player->GetLevel() : 0;
+            if (std::size_t const at = job.Snapshot.find("\nLevel: "); !level && at != std::string::npos)
+                level = static_cast<uint32>(std::atoi(job.Snapshot.c_str() + at + 8));
+
+            call.View = ModelView(call.Result, job.Rows, call.Name, level);
+        }
 
         if (job.Eval)
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
@@ -1014,7 +1165,16 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
         session.Raw += job.Sink.Pending;
-        session.Reply += job.Sink.Pending;
+        for (std::size_t at = 0;;)
+        {
+            std::size_t const mark = job.Sink.Pending.find(RoundMark, at);
+            session.Reply.append(job.Sink.Pending, at, mark == std::string::npos ? mark : mark - at);
+            if (mark == std::string::npos)
+                break;
+
+            at = mark + RoundMark.size();
+        }
+
         job.Sink.Pending.clear();
         done = job.Sink.Done;
         error = job.Sink.Error;
@@ -1029,10 +1189,25 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     // nothing goes out until the first entry arrives or the answer is over.
     std::string text = session.Raw.substr(0, ready);
     session.Raw.erase(0, ready);
-    if (job.Style.Rows)
     {
-        text = job.Lead.Feed(text, job.Rows);
-        if (done && !job.Finished)
+        // Round by round: what a round wrote before going off to look something up is not answer.
+        std::string passed;
+        for (std::size_t at = 0;;)
+        {
+            std::size_t const mark = text.find(RoundMark, at);
+            std::string const part = text.substr(at, mark == std::string::npos ? mark : mark - at);
+            passed += job.Style.Rows ? job.Lead.Feed(part, job.Rows) : part;
+            if (mark == std::string::npos)
+                break;
+
+            if (job.Style.Rows)
+                job.Lead.RoundEnded();
+
+            at = mark + RoundMark.size();
+        }
+
+        text = std::move(passed);
+        if (job.Style.Rows && done && !job.Finished)
             text += job.Lead.Finish();
     }
 
@@ -1042,10 +1217,30 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         // Only for styles that work with handles: elsewhere "R2" in an answer is just text. With
         // such a style a handle no lookup gave out is dropped, never shown as a code.
         std::string const piece = job.Style.Rows
-            ? ExpandRows(text, job.Rows, [](std::string const& row) { return PlainAnswer(row); }, &job.Listed)
+            ? ExpandRows(SortHandleRuns(text), job.Rows, [](std::string const& row) { return PlainAnswer(row); },
+                  &job.Listed)
             : text;
         std::size_t linked = 0;
-        std::string const tidy = Linkify(piece, session.Links, true, linked, &job.Tidy);
+        std::string tidy = CollapseEcho(Linkify(piece, session.Links, true, linked, &job.Tidy));
+
+        // One entry was shown and the answer ends with a sentence that only says the entry again:
+        // the entry is the answer. (With several entries the sentence says which one to pick.)
+        if (done && job.Style.Rows && job.Listed.size() == 1)
+        {
+            std::string const all = session.Shown + tidy;
+            std::size_t const rowEnd = all.find('\n');
+            if (rowEnd != std::string::npos && all.compare(0, 2, "[[") == 0)  // a row starts with its link
+            {
+                std::string const row = all.substr(0, rowEnd);
+                std::string const rest = all.substr(rowEnd + 1);
+                if (rest.find("  [[") == std::string::npos
+                    && OnlyRepeats(PlainAnswer(rest), PlainAnswer(row), job.UserText))
+                {
+                    Note(job, config, "closing sentence only repeated the one entry: left out");
+                    tidy = session.Shown.empty() ? row : std::string();
+                }
+            }
+        }
 
         // Exactly what goes to the player is what is remembered and recorded.
         session.Shown += tidy;
@@ -1109,8 +1304,11 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         if (config.historyTurns)
         {
-            // What the player saw, not the handles: those mean nothing in the next question.
-            session.History.push_back({ std::move(job.UserText), std::move(session.Shown) });
+            // What the player saw, not the handles: those mean nothing in the next question. As
+            // plain words with the links kept: styled parts and waypoints carry distances of that
+            // moment, and seeing whole rows "it wrote" teaches the model to write rows itself.
+            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown) });
+            session.Shown.clear();
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();
         }
@@ -1192,6 +1390,44 @@ void SendNote(Player* player, std::string const& text)
 {
     std::size_t offset = 0;
     Send(player, "NOTE~" + TakeEscapedPiece(text, offset, MaxReasonBytes, true));
+}
+
+// Answers a click on a link (WAY~npc|object|quest|dungeon~<id>) with where it leads on a zone map,
+// for the addon to hand to a waypoint arrow: WP~<zone id>~<x>~<y>~<zone name>~<label>. The place is
+// worked out now, from where the player stands (the nearest spawn; for a quest whoever is to be
+// seen next), with the same finder that travel uses.
+void HandleWaypoint(Player* player, std::string_view rest)
+{
+    std::string const kind(NextField(rest));
+    uint32 id = 0;
+    if (!ParseNumber(rest, id) || !id)
+        return;
+
+    TravelTarget const target = FindTravelTarget(player, kind, id);
+    if (!target.Found)
+    {
+        SendNote(player, "No place is known for that link.");
+        return;
+    }
+
+    uint32 zoneId = 0;
+    uint32 areaId = 0;
+    sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, target.Map, target.X, target.Y, target.Z);
+    AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId);
+    float x = target.X;
+    float y = target.Y;
+    if (zone)
+        Map2ZoneCoordinates(x, y, zoneId);
+
+    if (!zone || !zone->area_name[LOCALE_enUS] || x == target.X || x < 0.0f || x > 100.0f || y < 0.0f || y > 100.0f)
+    {
+        SendNote(player, target.Label + " has no place on a zone map, so no waypoint can be set.");
+        return;
+    }
+
+    std::string label = target.Label;
+    std::replace(label.begin(), label.end(), '~', ' ');
+    Send(player, Acore::StringFormat("WP~{}~{:.1f}~{:.1f}~{}~{}", zoneId, x, y, zone->area_name[LOCALE_enUS], label));
 }
 
 // Takes the player, and the playerbots in their group, to what a clicked link points at.
@@ -1300,13 +1536,19 @@ void HandleMessage(Player* player, std::string_view payload)
 
         Send(player, !config.enabled ? std::string("OFF~disabled")
             : "READY~" + std::to_string(ProtocolVersion) + (MayTravel(player, config) ? "~travel" : "")
-                  + (remembers ? "~history" : ""));
+                  + "~way" + (remembers ? "~history" : ""));
         return;
     }
 
     if (verb == "GO")
     {
         HandleTravel(player, config, rest);
+        return;
+    }
+
+    if (verb == "WAY")
+    {
+        HandleWaypoint(player, rest);
         return;
     }
 
@@ -1419,6 +1661,9 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
 
     // What the recorded question did not look up may still be in the library.
     LoadLibrary(config, *job);
+
+    // None of these rows has been shown to the model yet: a handle works once its lookup is asked.
+    job->Rows.HoldAll();
 
     std::lock_guard<std::mutex> guard(SessionMutex);
 

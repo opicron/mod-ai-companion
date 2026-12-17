@@ -12,7 +12,7 @@ namespace AICompanion
 namespace
 {
 constexpr std::size_t MaxMarkerBytes = 200;
-constexpr std::size_t MaxAnswerEntries = 12;      // backstop; lookups already limit what they show
+constexpr std::size_t MaxAnswerEntries = 8;       // the style asks for six; a group check with its requirements needs eight
 constexpr std::size_t MaxAnnouncementBytes = 80;  // a longer line says more than "let me check"
 constexpr std::size_t MaxNoteWords = 6;           // of the model's own words after a row
 constexpr std::size_t MaxRangeHandles = 12;        // "R2-R40" is not a list anyone meant to show
@@ -390,7 +390,8 @@ namespace
 // words, not handles.
 bool ReadHandle(std::string_view text, std::size_t& number, std::size_t& length)
 {
-    if (text.size() < 2 || text[0] != 'R' || !IsDigit(text[1]))
+    // Models now and then write the code in lower case.
+    if (text.size() < 2 || (text[0] != 'R' && text[0] != 'r') || !IsDigit(text[1]))
         return false;
 
     length = 1;
@@ -566,14 +567,16 @@ std::string_view StripEntryEnd(std::string_view text)
     return text;
 }
 
-// The link a row starts with, for a handle used inside a sentence; empty when it starts with text.
+// The link a row is about, for a handle used inside a sentence; empty when it starts with text.
+// A row starts with its subject: where that thing stands (a waypoint) comes right after it.
 std::string_view RowLink(std::string const& row)
 {
-    if (!StartsWith(row, "[["))
+    std::string_view const subject = row;
+    if (!StartsWith(subject, "[["))
         return {};
 
-    std::size_t const close = row.find("]]");
-    return close == std::string::npos ? std::string_view() : std::string_view(row).substr(0, close + 2);
+    std::size_t const close = subject.find("]]");
+    return close == std::string_view::npos ? std::string_view() : subject.substr(0, close + 2);
 }
 
 // At most `count` words of `text`.
@@ -680,9 +683,91 @@ void RowBook::Hide(std::size_t number)
         _rows[number - 1].clear();
 }
 
+std::string CollapseEcho(std::string_view text)
+{
+    std::string out(text);
+    for (std::size_t open = out.find(" ("); open != std::string::npos; open = out.find(" (", open + 1))
+    {
+        std::size_t const close = out.find(')', open);
+        if (close == std::string::npos)
+            break;
+
+        std::string const inner = out.substr(open + 2, close - open - 2);
+        if (inner.size() >= 4 && inner.find('\n') == std::string::npos && open >= inner.size()
+            && out.compare(open - inner.size(), inner.size(), inner) == 0)
+            out.erase(open, close + 1 - open);
+    }
+
+    return out;
+}
+
+std::string SortHandleRuns(std::string_view text)
+{
+    // A line that is one handle and nothing else.
+    auto const bare = [](std::string_view line, std::size_t& number)
+    {
+        line = Trimmed(line);
+        std::size_t length = 0;
+        return ReadHandle(line, number, length) && length == line.size();
+    };
+
+    std::vector<std::string_view> lines;
+    for (std::size_t start = 0; start <= text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        lines.push_back(text.substr(start, end - start));
+        start = end + 1;
+    }
+
+    for (std::size_t i = 0; i < lines.size();)
+    {
+        std::size_t number = 0;
+        std::size_t run = i;
+        while (run < lines.size() && bare(lines[run], number))
+            ++run;
+
+        if (run - i >= 2)
+            std::stable_sort(lines.begin() + i, lines.begin() + run, [&](std::string_view left, std::string_view right)
+            {
+                std::size_t a = 0;
+                std::size_t b = 0;
+                bare(left, a);
+                bare(right, b);
+                return a < b;
+            });
+
+        i = std::max(run, i + 1);
+    }
+
+    std::string out;
+    for (std::size_t i = 0; i < lines.size(); ++i)
+        out += std::string(i ? "\n" : "") + std::string(lines[i]);
+
+    return out;
+}
+
 std::string const* RowBook::Find(std::size_t number) const
 {
-    return number >= 1 && number <= _rows.size() && !_rows[number - 1].empty() ? &_rows[number - 1] : nullptr;
+    if (number < 1 || number > _rows.size() || _rows[number - 1].empty())
+        return nullptr;
+
+    return number <= _held.size() && _held[number - 1] ? nullptr : &_rows[number - 1];
+}
+
+void RowBook::HoldAll()
+{
+    _held.assign(_rows.size(), true);
+}
+
+void RowBook::ReleaseIn(std::string_view result)
+{
+    for (std::size_t tag = result.find(RowTag); tag != std::string_view::npos; tag = result.find(RowTag, tag + 1))
+    {
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (ReadHandle(result.substr(tag + RowTag.size()), number, length) && number >= 1 && number <= _held.size())
+            _held[number - 1] = false;
+    }
 }
 
 void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
@@ -728,8 +813,36 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
     return out;
 }
 
-std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows)
+std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked)
 {
+    // A section is opened by a line without a handle that ends in a colon; only sections that
+    // hold entries count.
+    auto const opensSection = [](std::string_view line)
+    {
+        line = Trimmed(line);
+        return !line.empty() && line.back() == ':' && line.find(RowTag) == std::string_view::npos;
+    };
+
+    std::size_t sections = 0;
+    bool counted = false;
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string_view const line = std::string_view(result).substr(start, end - start);
+        start = end + 1;
+        if (opensSection(line))
+            counted = false;
+        else if (!counted && line.find(RowTag) != std::string_view::npos)
+        {
+            counted = true;
+            ++sections;
+        }
+    }
+
+    // One list keeps `max`; several share twice that, at least two each.
+    if (sections > 1)
+        max = std::max<std::size_t>(2, std::min(max, 2 * max / sections));
+
     std::string out;
     std::size_t shown = 0;
     std::size_t hidden = 0;
@@ -738,6 +851,8 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         std::size_t const end = std::min(result.find('\n', start), result.size());
         std::string_view const line = std::string_view(result).substr(start, end - start);
         start = end + 1;
+        if (opensSection(line))
+            shown = 0;
 
         std::size_t const tag = line.rfind(RowTag);
         if (tag != std::string_view::npos && ++shown > max)
@@ -757,10 +872,55 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     }
 
     if (hidden)
-        out += "(" + std::to_string(hidden) + " more entries rank lower and are not shown. Answer from the ones "
-               "above; if the player wants others, call the lookup again with narrower arguments.)\n";
+        out += "(" + std::to_string(hidden) + (ranked && sections <= 1 ? " more entries rank lower and are not shown."
+                                                                        : " more entries are not shown.")
+            + " Answer from the ones above; if the player wants others, call the lookup again with narrower "
+              "arguments.)\n";
 
     return out;
+}
+
+bool OnlyRepeats(std::string_view sentence, std::string_view rowText, std::string_view question)
+{
+    static constexpr std::array<std::string_view, 68> filler =
+    {
+        "the", "and", "for", "from", "with", "you", "your", "you're", "this", "that", "its", "it's", "has", "have",
+        "can", "are", "was", "will", "here", "there", "also", "just", "already", "right", "only", "about",
+        "now", "next", "center", "centre", "middle", "currently", "exactly", "very", "close", "far",
+        "located", "found", "find", "stands", "standing", "nearest", "closest", "nearby", "near", "away",
+        "yard", "yards", "north", "south", "east", "west", "north-east", "north-west", "south-east", "south-west",
+        "northeast", "northwest", "southeast", "southwest", "inside", "part", "town", "zone", "area", "which",
+        "where", "what"
+    };
+
+    std::string const known = Lowered(rowText) + " " + Lowered(question);
+    std::string const lowered = Lowered(sentence);
+    bool anyWord = false;
+    std::size_t fresh = 0; // words the entry and the question do not have
+    for (std::size_t i = 0; i < lowered.size();)
+    {
+        if (!IsWord(lowered[i]))
+        {
+            ++i;
+            continue;
+        }
+
+        std::size_t end = i;
+        while (end < lowered.size() && (IsWord(lowered[end]) || lowered[end] == '\'' || lowered[end] == '-'))
+            ++end;
+
+        std::string_view const word = std::string_view(lowered).substr(i, end - i);
+        i = end;
+        anyWord = true;
+        if (word.size() < 3 || std::find(filler.begin(), filler.end(), word) != filler.end())
+            continue;
+
+        // One stray word ("next to it") is still the entry said again; two or more say something.
+        if (known.find(word) == std::string::npos && ++fresh > 1)
+            return false;
+    }
+
+    return anyWord;
 }
 
 bool NoteAddsSomething(std::string_view note, std::string_view rowText)
@@ -1036,6 +1196,17 @@ std::string LeadTrimmer::Feed(std::string_view lines, RowBook const& rows)
     return {};
 }
 
+void LeadTrimmer::RoundEnded()
+{
+    if (_started)
+        return;
+
+    if (!IsBlank(_kept))
+        Drop(_kept);
+
+    _kept.clear();
+}
+
 std::string LeadTrimmer::Finish()
 {
     if (_started)
@@ -1219,6 +1390,15 @@ std::string UnlabelPlaces(std::string_view text)
 
         if (colon == std::string_view::npos)
             out.append(text.substr(i, close + 2 - i));
+        else if (body.size() > colon + 1 && body[colon + 1] == '>')
+        {
+            // A waypoint, "loc:440:51.2:28.7:>193 yd SW;Gadgetzan": the distance as plain words,
+            // and the place after it when it has a map position.
+            std::string_view const rest = body.substr(colon + 2);
+            out += "[[dim:" + std::string(Trimmed(rest.substr(0, rest.find(';')))) + "]]";
+            if (body.substr(0, colon).find(":0:0") == std::string_view::npos)
+                out += "  [[" + std::string(body.substr(0, colon)) + "]]";
+        }
         else
             out += "[[dim:" + std::string(Trimmed(body.substr(colon + 1))) + "]]  [["
                 + std::string(body.substr(0, colon)) + "]]";
@@ -1349,12 +1529,13 @@ std::string LineTidier::Apply(std::string_view text)
         // An entry is a line that starts with a link followed by nothing, by " - " or by another
         // marker (a row). A sentence that merely begins with a link ("[[item:5]] is the best of
         // these.") is not one.
-        std::size_t const close = StartsWith(trimmed, "[[") ? MarkerEnd(trimmed, 0) : std::string_view::npos;
+        std::string_view const subject = trimmed;
+        std::size_t const close = StartsWith(subject, "[[") ? MarkerEnd(subject, 0) : std::string_view::npos;
         std::string_view const after = close == std::string_view::npos ? std::string_view()
-                                                                      : Trimmed(trimmed.substr(close + 2));
+                                                                      : Trimmed(subject.substr(close + 2));
         if (close != std::string_view::npos && (after.empty() || after.front() == '-' || StartsWith(after, "[[")))
         {
-            std::string key(trimmed.substr(0, close + 2));
+            std::string key(subject.substr(0, close + 2));
             if (std::find(_seen.begin(), _seen.end(), key) != _seen.end())
                 continue;
 
@@ -1369,6 +1550,19 @@ std::string LineTidier::Apply(std::string_view text)
             // "Let me check that." between lookups is not part of an answer.
             continue;
 
+        // The same sentence twice in a row is said once.
+        if (std::string_view(_lastLine) == trimmed)
+            continue;
+
+        // The closing sentence stands apart from the entries by one blank line, whether or not the
+        // model wrote one: the panel draws that as a small gap.
+        bool const row = trimmed.find("  [[") != std::string_view::npos
+            || (StartsWith(trimmed, "[[") && MarkerEnd(trimmed, 0) + 2 == trimmed.size());
+        if (!row && _lastRow && _blank == 0)
+            out += '\n';
+
+        _lastRow = row;
+        _lastLine = std::string(trimmed);
         _blank = 0;
         _started = true;
         out.append(line);
@@ -1598,6 +1792,34 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(ranked.Find(3) && !ranked.Find(4) && !ranked.Find(5), "rows that were not shown cannot be used");
     expect(ExpandRows("R4", ranked).empty(), "a withdrawn handle shows nothing");
 
+    // A result in sections keeps the first entries of each, not only those of the first section.
+    RowBook sectioned;
+    std::string bosses;
+    for (int boss = 1; boss <= 3; ++boss)
+    {
+        bosses += "- boss " + std::to_string(boss) + ":\n";
+        for (int i = 1; i <= 5; ++i)
+            bosses += "  - drop " + std::to_string(boss) + "." + std::to_string(i)
+                + sectioned.Add("row " + std::to_string(boss) + "." + std::to_string(i)) + "\n";
+    }
+
+    std::string const perBoss = KeepTopRows(bosses, 6, sectioned);
+    expect(perBoss.find("drop 1.4") != std::string::npos && perBoss.find("drop 1.5") == std::string::npos
+        && perBoss.find("drop 3.4") != std::string::npos && perBoss.find("drop 3.5") == std::string::npos,
+        "three sections share twice the limit: four entries each");
+    expect(perBoss.find("(3 more entries are not shown") != std::string::npos, "the note counts what every section lost");
+    expect(sectioned.Find(14) && !sectioned.Find(15), "rows cut from a later section cannot be used");
+
+    // A replay holds its recorded rows back until a result that carries them is handed out.
+    RowBook recorded;
+    std::string const first = "- a" + recorded.Add("row a");
+    std::string const second = "- b" + recorded.Add("row b");
+    recorded.HoldAll();
+    expect(!recorded.Find(1) && !recorded.Find(2), "held rows cannot be used");
+    recorded.ReleaseIn(second);
+    expect(!recorded.Find(1) && recorded.Find(2), "a row works once its lookup result is handed out");
+    expect(ExpandRows("r2", recorded) == "row b", "a handle in lower case is still a handle");
+
     // Line rules.
     auto const tidy = [](std::string_view text)
     {
@@ -1622,8 +1844,34 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             many += "[[item:" + std::to_string(i) + "]] - x\n";
 
         std::string const cut = tidy(many);
-        expect(cut.find("[[item:12]]") != std::string::npos && cut.find("[[item:13]]") == std::string::npos
-            && cut.find("(2 more not shown)") != std::string::npos, "the backstop says what it left out");
+        expect(cut.find("[[item:8]]") != std::string::npos && cut.find("[[item:9]]") == std::string::npos
+            && cut.find("(6 more not shown)") != std::string::npos, "the backstop says what it left out");
+
+        expect(CollapseEcho("The Bravery (The Bravery) is the direct boat.") == "The Bravery is the direct boat.",
+            "a name followed by itself in brackets is said once");
+        expect(CollapseEcho("Scarabs (level 44) and more (see above)") == "Scarabs (level 44) and more (see above)",
+            "other brackets stay");
+        expect(tidy("It is north.\nIt is north.\n") == "It is north.\n", "a sentence written twice is shown once");
+        expect(tidy("[[npc:1]]  [[dim:repairs]]\n[[npc:2]]  [[dim:repairs]]\n[[npc:1]] is closest.\n")
+            == "[[npc:1]]  [[dim:repairs]]\n[[npc:2]]  [[dim:repairs]]\n\n[[npc:1]] is closest.\n",
+            "the closing sentence is set apart from the entries by a blank line");
+
+        // One entry and a sentence that says it again.
+        expect(OnlyRepeats("You're already in Gadgetzan, in Tanaris, just 22 yards south of it.",
+                   "22 yd N  [Gadgetzan]  part of Tanaris", "where is gadzetdan"),
+            "a sentence that restates the one entry only repeats it");
+        expect(OnlyRepeats("The Jintha'Alor Altar is at [The Hinterlands] in Jintha'Alor, The Hinterlands.",
+                   "[Jintha'Alor Altar]  [The Hinterlands (Jintha'Alor)]", "where is jinta altar?"),
+            "naming the entry's place again only repeats it");
+        expect(!OnlyRepeats("Take The Maiden's Fancy from Ratchet; fly from Gadgetzan to Ratchet first.",
+                   "The Maiden's Fancy  Ratchet - Booty Bay  boat or zeppelin, free", "how do I get to Booty Bay?"),
+            "advice the entry does not carry is kept");
+
+        // Rows written one handle a line come out in the order the lookup listed them.
+        expect(SortHandleRuns("R5\nR2\nR9\nR2 is closest.") == "R2\nR5\nR9\nR2 is closest.",
+            "a run of handle lines is put in handle order");
+        expect(SortHandleRuns("R5: a note\nR2\nDone.") == "R5: a note\nR2\nDone.",
+            "a handle with a note keeps its place");
     }
 
     // Markers.

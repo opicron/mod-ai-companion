@@ -46,11 +46,18 @@ struct AnswerStyle
     std::string Rules;
     std::string Reminder;
     bool        Rows = false;
+    bool        Form = false; // the final answer is a call of the "answer" tool, never free text (a trial)
 };
 
 // The style called `name` from `directory` (see AICompanion.StylesDir), or the built-in style when
 // the name is empty or the file cannot be used. Reads the file each time. World thread only.
 AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
+
+// Worked examples for a question: the few lines of `<directory>/examples.txt` whose question is
+// most like this one, each "a question => the lookup that answers it". A small model picks the
+// right lookup far more reliably when it is shown the pattern than when it is only told the rule.
+// Empty when there is no such file or nothing in it resembles the question. Reads the file each time.
+std::string ExamplesFor(std::string const& directory, std::string const& question);
 
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
@@ -86,6 +93,13 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 // A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
 // evaluation record and for tests.
 std::string PlainAnswer(std::string_view linked);
+
+// A lookup result as the model reads it. Every entry that has a row ("... || handle R3") becomes
+// "R3 shows: <the row in plain words>. Also: <the entry's other facts>", so the model sees exactly
+// what the player gets for a handle. Under the list the server states what the rows say about
+// distance, and for `tool`s that list things by level how each compares with `characterLevel`
+// (0: unknown): comparisons a model gets wrong when it has to work them out. World thread only.
+std::string ModelView(std::string const& result, RowBook const& rows, std::string_view tool, unsigned int characterLevel);
 
 // The same text with styled parts and money written as plain words and every link marker kept: what
 // is sent to an addon that does not know styled parts yet (protocol 1).

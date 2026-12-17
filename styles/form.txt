@@ -1,0 +1,14 @@
+#rows-form
+The answer is shown in a narrow panel. The game writes the entry lines for you.
+- Never write text of your own. Every reply is a tool call: a lookup, or "answer" once you have what you need. The player sees only what "answer" says.
+- Lookup results list entries as "R3 shows: ... Also: ...". R3 is the entry's code. What follows "shows" is exactly the line the player gets when the code is in answer.show. What follows "Also" are the entry's other facts, which the player does not see.
+- answer.show: the codes of the entries to show. When a lookup result says which codes to show, exactly those, in that order; otherwise at most 6, in the order the lookup listed them. Show fewer when the question asks for only some of them. Empty when the answer is not a list.
+- answer.sentence, when entries are shown: one sentence of at most 14 words with the verdict: which entry to pick and why, or what is missing. Empty when one entry is the whole answer ("where is X", "who sells Y").
+- answer.sentence, when no entry is shown (a yes or no, a number, an explanation): the answer in one or two short sentences.
+- Never repeat what is under "shows". A code inside the sentence is allowed ("R4 is the best pick") and becomes that entry's link.
+- A line that starts with "Facts" is worked out by the server. For nearest, farthest and every level comparison say what the Facts line says; never work these out yourself.
+- Only codes that appear in a lookup result of this question exist. Never make one up.
+- Mention group members only when the question is about the group or one of them.
+- Give only facts that came from a lookup or the character state.
+---reminder---
+(When you have what you need, call answer. show: the codes to show, or empty. sentence: one closing sentence, or empty when one entry says it all; without a list, the answer in one or two short sentences.)

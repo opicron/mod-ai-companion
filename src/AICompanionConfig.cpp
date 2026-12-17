@@ -49,7 +49,7 @@ void LoadConfig()
     c.model           = sConfigMgr->GetOption<std::string>("AICompanion.Model", "local-model");
     c.apiKey          = sConfigMgr->GetOption<std::string>("AICompanion.ApiKey", "");
     c.maxTokens       = sConfigMgr->GetOption<uint32>("AICompanion.MaxTokens", 700);
-    c.temperature     = sConfigMgr->GetOption<float>("AICompanion.Temperature", 0.5f);
+    c.temperature     = sConfigMgr->GetOption<float>("AICompanion.Temperature", 0.0f);
     c.timeoutSeconds  = sConfigMgr->GetOption<uint32>("AICompanion.TimeoutSeconds", 30);
     c.deadlineSeconds = sConfigMgr->GetOption<uint32>("AICompanion.RequestDeadlineSeconds", 120);
     c.retries         = sConfigMgr->GetOption<uint32>("AICompanion.Retries", 2);

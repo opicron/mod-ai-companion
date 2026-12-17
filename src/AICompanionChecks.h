@@ -67,6 +67,10 @@ std::vector<std::string> ToolSchemaProblems(nlohmann::json const& definitions);
 // What a lookup appends to an entry it has a row for, followed by the handle ("R3").
 inline constexpr std::string_view RowTag = " || handle ";
 
+// Put into the stream of the model's text where a round that went on to lookups ends (a line of
+// its own). Never shown.
+inline constexpr std::string_view RoundMark = "\x01\n";
+
 // The rows of one question. A handle is "R" and the row's number, counted from 1 over all the
 // lookups of the question. Only rows the model was actually shown can be used.
 class RowBook
@@ -81,6 +85,11 @@ public:
     // The line of a handle that was given out and not withdrawn, or nullptr.
     std::string const* Find(std::size_t number) const;
 
+    // A replay loads the rows of recorded lookups before any of them is asked for. They are held
+    // back, and a handle starts to work when a lookup result that carries it is handed to the model.
+    void HoldAll();
+    void ReleaseIn(std::string_view result);
+
     std::size_t Size() const { return _rows.size(); }
 
     // Every row in handle order, a withdrawn one as an empty string: for saving a question and
@@ -94,6 +103,7 @@ public:
 
 private:
     std::vector<std::string> _rows; // a withdrawn row is empty
+    std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
 };
 
 // Makes the handles of a lookup result count up in the order its lines are shown, so that "R4 to
@@ -104,7 +114,10 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
 
 // Of the entries with a handle in a lookup result, keeps the first `max` lines and withdraws the
 // rows of the others, so the server decides which entries can be shown. Says how many were left out.
-std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows);
+// A result in sections (a line without a handle that ends in a colon starts one: each boss of a
+// dungeon, herbs and ore) keeps the first entries of every section, fewer of each the more
+// sections there are. `ranked` says the list is best first, for the wording of the note.
+std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked = true);
 
 // Puts the rows in place of the handles in a piece of the model's answer (complete lines).
 // "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
@@ -121,11 +134,25 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // just the two ends when that is too many for a sentence. `listed` remembers the handles shown as
 // entries, so an answer that arrives in pieces is read as one; without it each call stands alone.
 using RowPlainText = std::function<std::string(std::string const& row)>;
+
+// "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
+// written after the name it stands for turns into. The bracket goes.
+std::string CollapseEcho(std::string_view text);
+
+// Lines that are one handle each and follow each other are put in handle order, which is the order
+// the lookups listed their entries in: the same rows then always come out in the same order.
+std::string SortHandleRuns(std::string_view text);
 std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {},
     std::vector<std::size_t>* listed = nullptr);
 
 // Whether a note says anything that `rowText` does not already say.
 bool NoteAddsSomething(std::string_view note, std::string_view rowText);
+
+// True when a sentence says nothing beyond the one entry shown above it and the question it
+// answers: every word of it is in the entry, in the question, or is filler ("is", "located",
+// "yards", "north"). With a single entry there is nothing to choose between, so such a sentence
+// is the entry said twice.
+bool OnlyRepeats(std::string_view sentence, std::string_view rowText, std::string_view question);
 
 // Whether a paragraph is the model talking to itself ("Let me check...", "The player is in...")
 // instead of to the player.
@@ -145,6 +172,10 @@ public:
 
     // Call once when the answer is over: returns what was still kept back, trimmed.
     std::string Finish();
+
+    // The model went on to make lookups: what it wrote up to here and no entry has released was
+    // thinking aloud between lookups, not the answer. It is dropped.
+    void RoundEnded();
 
     // What was dropped, a paragraph or line each, for judging afterwards whether it mattered.
     std::vector<std::string> const& Dropped() const { return _dropped; }
@@ -174,6 +205,8 @@ public:
 
 private:
     std::vector<std::string> _seen;
+    std::string _lastLine; // the last line let through, to drop one written twice
+    bool        _lastRow = false; // that line was an entry: a sentence after it gets a blank line in between
     std::size_t _entries = 0;
     std::size_t _dropped = 0;
     std::size_t _blank = 0;

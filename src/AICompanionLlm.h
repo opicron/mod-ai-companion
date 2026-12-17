@@ -35,6 +35,7 @@ struct ToolCall
     std::string Name;
     std::string Arguments; // JSON text as the model produced it
     std::string Result;    // filled in by the world thread
+    std::string View;      // the result as the model reads it, when it differs (see ModelView)
     bool        Usable = true; // false when the lookup could not be carried out (unknown name, bad arguments)
 };
 
