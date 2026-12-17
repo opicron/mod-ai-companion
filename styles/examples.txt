@@ -32,6 +32,7 @@ what does this creature or boss drop => loot_table {"npc":"King Bangalash"}
 what is in this dungeon for me, what is worth getting there => loot_table {"dungeon":"Zul'Farrak","usable_by_player":true}
 who drops this item, where do i get it, where does it come from => item_sources {"query":"Jinxed Hoodoo Kilt"}
 what is this item, is it better than what i wear => lookup_item {"query":"Spellshock Leggings"}
+what upgrades should i take, is my gear ok, best upgrade for each slot, what should i upgrade first => find_items {"upgrades":true}
 which legs, chest or weapon would be an upgrade, where can i get a better staff => find_items {"slot":"legs","usable_by_player":true}
 what boss drops the best wand for me => find_items {"category":"weapon","type":"wand","usable_by_player":true}
 which dungeons fit my level, what dungeon should i run => lookup_dungeon {"level":50}

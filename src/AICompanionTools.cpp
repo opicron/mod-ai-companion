@@ -10,6 +10,7 @@
 #include "DBCStores.h"
 #include "DatabaseEnv.h"
 #include "Formulas.h"
+#include "GameEventMgr.h"
 #include "GameObject.h"
 #include "Group.h"
 #include "Item.h"
@@ -859,6 +860,53 @@ std::string ListInventory(Player* player, std::string_view location, std::string
     return out;
 }
 
+// Spawns that exist only while a world event runs (a holiday's quest givers, vendors and
+// decorations), or only while it does not: spawn id -> event id, negative for the latter. Read
+// once from the event tables.
+std::unordered_map<uint32, int16> LoadEventSpawns(char const* table)
+{
+    std::unordered_map<uint32, int16> out;
+    if (QueryResult result = WorldDatabase.Query("SELECT guid, eventEntry FROM {}", table))
+        do
+        {
+            Field* fields = result->Fetch();
+            out[fields[0].Get<uint32>()] = fields[1].Get<int16>();
+        } while (result->NextRow());
+
+    return out;
+}
+
+bool SpawnPresent(std::unordered_map<uint32, int16> const& events, uint32 spawnId)
+{
+    auto const found = events.find(spawnId);
+    if (found == events.end())
+        return true;
+
+    bool const running = sGameEventMgr->IsActiveEvent(static_cast<uint16>(std::abs(found->second)));
+    return found->second > 0 ? running : !running;
+}
+
+// Whether a creature or object spawn is in the world now, as far as world events decide that.
+bool CreatureSpawnPresent(uint32 spawnId)
+{
+    static std::unordered_map<uint32, int16> const events = LoadEventSpawns("game_event_creature");
+    return SpawnPresent(events, spawnId);
+}
+
+bool ObjectSpawnPresent(uint32 spawnId)
+{
+    static std::unordered_map<uint32, int16> const events = LoadEventSpawns("game_event_gameobject");
+    return SpawnPresent(events, spawnId);
+}
+
+// A quest of a world event (a holiday) can be taken only while that event runs. The game's own
+// "can take quest" does not look at this: the quest giver is simply not there.
+bool QuestEventRunning(Quest const& quest)
+{
+    uint16 const event = quest.GetEventIdForQuest();
+    return !event || sGameEventMgr->IsActiveEvent(event);
+}
+
 std::string AreaName(uint32 areaId)
 {
     AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId);
@@ -1068,6 +1116,9 @@ std::string StageStatus(Player* player, Quest const& quest, bool& done, bool& op
 
 // A quest's level for this character, or "scales" for one that follows the character's level.
 std::string QuestLevelText(Player* player, Quest const& quest);
+
+// True when the character has finished a quest that follows this one in its chain.
+bool LaterStageDone(Player* player, uint32 questId);
 
 // The row for the NPC who gives or takes a quest: "[>]  [npc]  gives the quest".
 std::string QuestNpcRow(uint32 npc, char const* role);
@@ -1358,7 +1409,7 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
     std::map<uint32, std::pair<float, CreatureData const*>> nearest;
     for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
     {
-        if (data.mapid != player->GetMapId())
+        if (data.mapid != player->GetMapId() || !CreatureSpawnPresent(spawnId))
             continue;
 
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
@@ -2718,8 +2769,130 @@ std::string ItemRow(ItemTemplate const& proto)
 std::string SourceHint(ItemTemplate const& proto, Player* player);
 std::string ShortSource(ItemTemplate const& proto, Player* player);
 
+// Whether this character can get an item now, read from the data itself (not from the text the
+// lookups write about it): a vendor sells it, a recipe makes it, a creature or chest drops it, or
+// a quest the character can still take rewards it.
+bool ObtainableNow(Player* player, ItemTemplate const& proto);
+
+// The character's gear as a whole: for every slot, the best item within reach that beats what is
+// worn there, the biggest gain first. One pass over the items, so "what should I upgrade" is not
+// eight searches, and what the character already wears never shows up as an answer.
+std::string GearUpgrades(Player* player)
+{
+    if (!ItemScorer::Available())
+        return "Gear cannot be scored on this server, so upgrades cannot be compared.";
+
+    constexpr uint32 LevelWindow = 8;        // required levels this far below the character's still count
+    constexpr std::size_t MaxTriedPerSlot = 4; // candidates looked at for one that can be obtained
+    uint32 const level = player->GetLevel();
+    ItemScorer scorer(player);
+
+    // What is worn, by equipment slot. Two rings or trinkets: a new one replaces the weaker.
+    struct Worn
+    {
+        float  Score = 0.0f;
+        uint32 Item = 0;
+    };
+
+    auto const wornIn = [&](std::vector<uint8> const& slots)
+    {
+        Worn worst;
+        bool first = true;
+        for (uint8 const slot : slots)
+        {
+            Item const* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            Worn const here = equipped ? Worn{ scorer.Score(*equipped->GetTemplate()), equipped->GetEntry() } : Worn{};
+            if (first || here.Score < worst.Score)
+                worst = here;
+
+            first = false;
+        }
+
+        return worst;
+    };
+
+    struct Candidate
+    {
+        float               Score;
+        ItemTemplate const* Item;
+    };
+
+    // Candidates by the first equipment slot of their kind.
+    std::map<uint8, std::vector<Candidate>> bySlot;
+    for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
+    {
+        if (proto.Quality < ITEM_QUALITY_UNCOMMON || proto.Quality > ITEM_QUALITY_EPIC || proto.RequiredLevel > level)
+            continue;
+
+        // Near the character's level only: what is far below it is no upgrade, and scoring is not free.
+        if (proto.RequiredLevel ? proto.RequiredLevel + LevelWindow < level
+                                : proto.ItemLevel > level + NoRequirementItemLevelMargin || proto.ItemLevel + LevelWindow < level)
+            continue;
+
+        std::vector<uint8> const slots = EquipSlotsFor(proto.InventoryType);
+        if (slots.empty() || IsPlaceholderName(ToLower(proto.Name1)) || !ClassUses(player, proto)
+            || player->CanUseItem(&proto) != EQUIP_ERR_OK)
+            continue;
+
+        bySlot[slots.front()].push_back({ scorer.Score(proto), &proto });
+    }
+
+    struct Upgrade
+    {
+        float       Gain;
+        std::string Line;
+    };
+
+    std::vector<Upgrade> upgrades;
+    for (auto& [slot, candidates] : bySlot)
+    {
+        std::sort(candidates.begin(), candidates.end(),
+            [](Candidate const& a, Candidate const& b) { return a.Score > b.Score; });
+
+        Worn const worn = wornIn(EquipSlotsFor(candidates.front().Item->InventoryType));
+        std::size_t tried = 0;
+        for (Candidate const& candidate : candidates)
+        {
+            if (candidate.Score <= worn.Score || candidate.Item->ItemId == worn.Item || ++tried > MaxTriedPerSlot)
+                break;
+
+            // Only what can be obtained now: an item nothing drops, sells, rewards or makes is no
+            // advice, and neither is the reward of a quest the character cannot take or has done.
+            if (!ObtainableNow(player, *candidate.Item))
+                continue;
+
+            std::string const source = SourceHint(*candidate.Item, player);
+
+            ItemTemplate const& proto = *candidate.Item;
+            upgrades.push_back({ candidate.Score - worn.Score,
+                Acore::StringFormat("- {} for the {} slot: score {:.0f} against {:.0f} for {} | from: {}{}\n",
+                    ItemRef(proto.ItemId), InventoryTypeName(proto.InventoryType), candidate.Score, worn.Score,
+                    worn.Item ? "the worn " + ItemRef(worn.Item) : std::string("an empty slot"), source,
+                    DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", proto.ItemId),
+                        Dim(ToLower(InventoryTypeName(proto.InventoryType))), ShortSource(proto, player) }))) });
+            break;
+        }
+    }
+
+    if (upgrades.empty())
+        return Acore::StringFormat("Nothing within the character's level ({}) that can be obtained beats what it "
+            "wears in any slot.", level);
+
+    std::sort(upgrades.begin(), upgrades.end(), [](Upgrade const& a, Upgrade const& b) { return a.Gain > b.Gain; });
+    std::string out = Acore::StringFormat("The best obtainable upgrade for each gear slot that has one, the biggest "
+        "gain first ({} slots; scores are for this character's class and spec, items up to its level {}). A slot "
+        "that is not listed has nothing better. What is worn is in the character state.\n", upgrades.size(), level);
+    for (Upgrade const& upgrade : upgrades)
+        out += upgrade.Line;
+
+    return out;
+}
+
 std::string FindItems(Player* player, nlohmann::json const& arguments)
 {
+    if (BoolArgument(arguments, "upgrades"))
+        return GearUpgrades(player);
+
     std::string const category = Normalize(StringArgument(arguments, "category"));
     std::string const slot = Normalize(StringArgument(arguments, "slot"));
     std::string const type = Normalize(StringArgument(arguments, "type"));
@@ -3223,6 +3396,37 @@ std::string VendorSources(ItemTemplate const& proto)
 
 // With a player, each quest also says where the character stands on it, so "has the quest" is not
 // mistaken for "has the item", and a reward of a finished quest is not offered again.
+bool ObtainableNow(Player* player, ItemTemplate const& proto)
+{
+    if (VendorsByItem().count(proto.ItemId))
+        return true;
+
+    SourceIndex const& index = Sources();
+    if (index.CraftedBy.count(proto.ItemId))
+        return true;
+
+    std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
+    for (LootKind const kind : { LOOT_KIND_CREATURE, LOOT_KIND_GAMEOBJECT })
+        for (auto const& [lootId, drop] : CollectDrops(index, kind, proto.ItemId, references))
+            if (index.Owners[kind].count(lootId))
+                return true;
+
+    // A quest reward counts when the quest is for this class and race, its event runs, the
+    // character is high enough for it and has not already had it.
+    auto const quests = QuestsByItem().find(proto.ItemId);
+    if (quests != QuestsByItem().end())
+        for (uint32 const questId : quests->second)
+        {
+            Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+            if (quest && player->SatisfyQuestClass(quest, false) && player->SatisfyQuestRace(quest, false)
+                && QuestEventRunning(*quest) && quest->GetMinLevel() <= player->GetLevel()
+                && (quest->IsRepeatable() || !player->GetQuestRewardStatus(questId)))
+                return true;
+        }
+
+    return false;
+}
+
 std::string QuestSources(uint32 itemId, Player* player = nullptr)
 {
     std::string out;
@@ -3245,6 +3449,11 @@ std::string QuestSources(uint32 itemId, Player* player = nullptr)
         for (uint32 i = 0; i < QUEST_REWARDS_COUNT; ++i)
             if (quest->RewardItemId[i] == itemId)
                 how = "guaranteed reward";
+
+        // A quest of another class or race is no source for this character: a mage's class quest
+        // does not give a priest its reward.
+        if (player && how && (!player->SatisfyQuestClass(quest, false) || !player->SatisfyQuestRace(quest, false)))
+            continue;
 
         if (!how || ++total > MaxSourcesListed)
             continue;
@@ -3523,33 +3732,45 @@ bool IsOpenWorldMap(uint32 mapId)
 }
 
 // Open-world placements of every creature / game object, by template entry. Built once.
+// Built again whenever the set of running world events changes: a holiday's spawns come and go
+// with it. (A reference taken before is only used within the same lookup, where nothing changes.)
 SpawnsByEntry const& CreatureSpawns()
 {
-    static SpawnsByEntry const spawns = []
+    static SpawnsByEntry spawns;
+    static GameEventMgr::ActiveEvents builtFor;
+    static bool built = false;
+    if (!built || builtFor != sGameEventMgr->GetActiveEventList())
     {
-        SpawnsByEntry out;
+        spawns.clear();
         for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
-            if (IsOpenWorldMap(data.mapid))
+            if (IsOpenWorldMap(data.mapid) && CreatureSpawnPresent(spawnId))
                 for (uint32 const entry : { data.id, data.id2, data.id3 })
                     if (entry)
-                        out[entry].push_back({ data.mapid, data.posX, data.posY, data.posZ });
+                        spawns[entry].push_back({ data.mapid, data.posX, data.posY, data.posZ });
 
-        return out;
-    }();
+        builtFor = sGameEventMgr->GetActiveEventList();
+        built = true;
+    }
+
     return spawns;
 }
 
 SpawnsByEntry const& ObjectSpawns()
 {
-    static SpawnsByEntry const spawns = []
+    static SpawnsByEntry spawns;
+    static GameEventMgr::ActiveEvents builtFor;
+    static bool built = false;
+    if (!built || builtFor != sGameEventMgr->GetActiveEventList())
     {
-        SpawnsByEntry out;
+        spawns.clear();
         for (auto const& [spawnId, data] : sObjectMgr->GetAllGOData())
-            if (IsOpenWorldMap(data.mapid))
-                out[data.id].push_back({ data.mapid, data.posX, data.posY, data.posZ });
+            if (IsOpenWorldMap(data.mapid) && ObjectSpawnPresent(spawnId))
+                spawns[data.id].push_back({ data.mapid, data.posX, data.posY, data.posZ });
 
-        return out;
-    }();
+        builtFor = sGameEventMgr->GetActiveEventList();
+        built = true;
+    }
+
     return spawns;
 }
 
@@ -3931,8 +4152,11 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
 
             // The costly checks, once per quest.
             Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
-            bool available = quest && player->GetQuestStatus(questId) == QUEST_STATUS_NONE
-                && (!player->GetQuestRewardStatus(questId) || quest->IsRepeatable());
+            // Not what is behind the character: handed in, in the log, or a step of a chain whose
+            // later step is already finished.
+            bool available = quest && QuestEventRunning(*quest) && player->GetQuestStatus(questId) == QUEST_STATUS_NONE
+                && (!player->GetQuestRewardStatus(questId) || quest->IsRepeatable())
+                && (quest->IsRepeatable() || !LaterStageDone(player, questId));
             if (available && !includeTrivial)
             {
                 int32 const level = player->GetQuestLevel(quest);
@@ -5287,7 +5511,7 @@ std::string Reputation(Player* player, nlohmann::json const& arguments)
             continue;
 
         ++questCount;
-        if (open.size() < MaxReputationQuests && !player->GetQuestRewardStatus(questId)
+        if (open.size() < MaxReputationQuests && QuestEventRunning(*quest) && !player->GetQuestRewardStatus(questId)
             && player->GetQuestStatus(questId) == QUEST_STATUS_NONE && player->CanTakeQuest(quest, false))
             open.push_back(questId);
     }
@@ -5742,6 +5966,9 @@ std::string StageStatus(Player* player, Quest const& quest, bool& done, bool& op
         done = true;
         return "done (a later stage of its chain is finished)";
     }
+
+    if (!QuestEventRunning(quest))
+        return "not available now: it belongs to a holiday event that is not running";
 
     if (player->CanTakeQuest(&quest, false))
     {
@@ -6759,7 +6986,7 @@ std::string const& ToolDefinitionsJson()
     static std::string const definitions = R"JSON([
 {"type":"function","function":{"name":"list_inventory","description":"Items in the player's bags and/or bank, with counts; with sell true, what in the bags is not needed and can go to a vendor. Equipped gear is already in the character state. Use sell for 'what should I sell', 'what can I throw away', 'what do I not need'.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all"],"description":"Which storage to list."},"name":{"type":"string","description":"Optional: only items whose name contains this text."},"sell":{"type":"boolean","description":"List only what is safe to sell, judged by the server: junk, gear the character cannot use, gear worse than what it wears. Never judge this yourself from prices."}},"required":["location"]}}},
 {"type":"function","function":{"name":"lookup_item","description":"One item by name or id: what it is, where a usable item has to be used and what it does, and for gear whether it is an upgrade over what the character wears, scored by the server. Use it for 'what does X do', 'where do I use X', 'is X better than what I wear'; never judge stats yourself.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id. For several items at once separate them with a semicolon, at most 6."}},"required":["query"]}}},
-{"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot or type. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."}},"required":[]}}},
+{"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot or type. With upgrades true and nothing else: the best upgrade for every gear slot at once; use that for 'what should I upgrade', 'is my gear ok', 'best upgrade for each slot', never one search per slot. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."},"upgrades":{"type":"boolean","description":"The character's gear as a whole: for each slot the best obtainable item that beats what is worn, biggest gain first. No other argument is needed."}},"required":[]}}},
 {"type":"function","function":{"name":"item_sources","description":"Where an item comes from: vendors, quest rewards, drops, containers, gathering and crafting. Use it for any 'where do I get' or 'how do I obtain' question.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Numeric item id (preferred, as in item:123) or the item's name. For several items at once separate them with a semicolon, at most 6: \"item:2756; item:2757\"."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_nearby","description":"NPCs, and mailboxes, closest to where the player stands right now. Use it for every 'nearest', 'nearby' or 'around here' question (vendor, repair, trainer, innkeeper, flight master, bank, mailbox), one call for each kind asked about, and with sells for 'where can I buy X' and 'who sells X'; never answer those from an earlier message or from memory.","parameters":{"type":"object","properties":{"role":{"type":"string","enum":["vendor","repairs","class trainer","profession trainer","flight master","innkeeper","banker","auctioneer","stable master","battlemaster","quest giver","mailbox"],"description":"Service the NPC must offer; 'mailbox' finds the nearest mailboxes instead of an NPC."},"name":{"type":"string","description":"Optional words that must appear in the NPC's name or title, e.g. 'mining', 'reagent', 'rogue'. With role 'class trainer' and no name, only trainers for the player's own class are listed; give a class here only when the player asked about another class. For a profession trainer give the profession, e.g. 'tailoring'; a riding trainer is a profession trainer with the name 'riding'."},"sells":{"type":"string","description":"Something to buy, as words of the item's name: 'water', 'arrow', 'fishing pole', 'bandage'. Lists the nearest vendors that really stock such an item, with the item and its price; role and name are then not needed. Never say what a vendor sells without this or npc_offers."}},"required":[]}}},
 {"type":"function","function":{"name":"find_quests","description":"Quests the player can pick up right now: every requirement is checked by the server, and quests done or in the log are left out. Without zone: the nearest quest givers on the player's continent; with zone: that zone. Use it for 'what quests are there', 'what should I do next', 'where can I quest'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name (or area id) to search instead of the player's surroundings."},"include_low_level":{"type":"boolean","description":"Also list quests so far below the player's level that they give no experience; each is marked. Set it, with sort lowest_level, for 'which quests am I too high level for'."},"sort":{"type":"string","enum":["nearest","lowest_level","highest_level"],"description":"Only the first entries are shown, so choose the order the question needs: nearest (default), or by quest level for questions about the lowest or highest quests."},"min_level":{"type":"integer","description":"Only quests of this quest level or higher."},"max_level":{"type":"integer","description":"Only quests of this quest level or lower."}},"required":[]}}},
