@@ -1219,6 +1219,21 @@ std::string QuestFor(Quest const& quest)
 // up now", "not for this character's race or class", "not yet: ...".
 std::string StageStatus(Player* player, Quest const& quest, bool& done, bool& open);
 
+// Where a character stands with a quest, worked out from the game's data. Everything that shows or
+// ranks a quest decides on this, never on the sentence StageStatus writes for the model.
+enum class QuestStage : uint8
+{
+    Done, Ready, InProgress, Failed, EventAway, Available, WrongClass, NeedsLevel, NeedsEarlier, Other
+};
+QuestStage StageOf(Player* player, Quest const& quest);
+inline bool InLog(QuestStage stage)
+{
+    return stage == QuestStage::Ready || stage == QuestStage::InProgress || stage == QuestStage::Failed;
+}
+
+// The one row part for a quest's stage.
+std::string StagePart(QuestStage stage, Quest const& quest);
+
 // A quest's level for this character, or "scales" for one that follows the character's level.
 std::string QuestLevelText(Player* player, Quest const& quest);
 
@@ -2106,11 +2121,7 @@ std::string QuestDetails(Quest const& quest, Player* player)
     {
         bool open = false;
         status = StageStatus(player, quest, finished, open);
-        verdict = finished ? Good("done") : status.find("ready to hand in") != std::string::npos ? Good("ready to hand in")
-            : status.find("failed") != std::string::npos ? Bad("failed")
-            : status.find("in the log") != std::string::npos ? Warn("in progress")
-            : status == "can be picked up now" ? Good("available")
-            : status.find("race or class") != std::string::npos ? Bad("cannot take") : Warn("not yet");
+        verdict = StagePart(StageOf(player, quest), quest);
         if (player->GetQuestStatus(id) == QUEST_STATUS_COMPLETE && !finished)
             status += "; hand it in at the place under \"turned in to\"";
     }
@@ -3041,8 +3052,15 @@ bool ClassUses(Player const* player, ItemTemplate const& proto, bool trained = t
     return true;
 }
 
-std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& proto)
+// How an item compares for the character, decided here from the game's data. Rows and decisions
+// (keep or sell, "already owns") use this value, never the sentence UpgradeNote writes.
+enum class ItemVerdict : uint8 { None, Upgrade, NotUpgrade, EmptySlot, LevelLow, Untrained, CannotUse, Worn };
+
+std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& proto, ItemVerdict* judged = nullptr)
 {
+    ItemVerdict unused = ItemVerdict::None;
+    ItemVerdict& verdict = judged ? *judged : unused;
+    verdict = ItemVerdict::None;
     std::vector<uint8> const slots = EquipSlotsFor(proto.InventoryType);
     if (!ItemScorer::Available() || slots.empty())
         return {};
@@ -3056,12 +3074,19 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
             && ((proto.SubClass == ITEM_SUBCLASS_ARMOR_MAIL && (cls == CLASS_HUNTER || cls == CLASS_SHAMAN))
                 || (proto.SubClass == ITEM_SUBCLASS_ARMOR_PLATE && (cls == CLASS_WARRIOR || cls == CLASS_PALADIN)));
         if (later)
+        {
+            verdict = ItemVerdict::LevelLow;
             return " | level too low to wear it yet: this class wears that kind of armor from level 40";
+        }
 
         // Why not: the class never can, the skill is not trained yet, or the item is tied to others.
+        verdict = ItemVerdict::CannotUse;
         if (!ClassUses(player, proto, false))
             return " | this character cannot use it: its class cannot use this kind of " +
                 std::string(proto.Class == ITEM_CLASS_WEAPON ? "weapon" : "armor") + " at any level";
+
+        if (!ClassUses(player, proto))
+            verdict = ItemVerdict::Untrained;
 
         return ClassUses(player, proto)
             ? " | this character cannot use it: the item is restricted to other classes or races"
@@ -3076,10 +3101,16 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
     {
         Item const* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
         if (!equipped)
+        {
+            verdict = ItemVerdict::EmptySlot;
             return " | fills a slot that is empty now";
+        }
 
         if (equipped->GetEntry() == proto.ItemId)
+        {
+            verdict = ItemVerdict::Worn;
             return " | this is what the character wears";
+        }
 
         float const score = scorer.Score(*equipped->GetTemplate());
         if (!worst || score < worstScore)
@@ -3091,6 +3122,8 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
 
     float const score = scorer.Score(proto);
     char const* const random = proto.RandomProperty || proto.RandomSuffix ? ", its random stats not counted" : "";
+    verdict = usable == EQUIP_ERR_CANT_EQUIP_LEVEL_I ? ItemVerdict::LevelLow
+            : score > worstScore * 1.02f ? ItemVerdict::Upgrade : ItemVerdict::NotUpgrade;
     if (usable == EQUIP_ERR_CANT_EQUIP_LEVEL_I)
         return Acore::StringFormat(" | level too low to wear it yet; score {:.0f} against {:.0f} for the worn {}{}",
             score, worstScore, ItemRef(worst->GetEntry()), random);
@@ -3110,27 +3143,19 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
 std::string SellCandidates(Player* player);
 
 // The few words of an UpgradeNote that belong in a display row.
-char const* ShortVerdict(std::string const& note)
+char const* ShortVerdict(ItemVerdict verdict)
 {
-    if (note.find("UPGRADE") != std::string::npos)
-        return "upgrade";
-
-    if (note.find("not an upgrade") != std::string::npos)
-        return "not an upgrade";
-
-    if (note.find("empty") != std::string::npos)
-        return "fills an empty slot";
-
-    if (note.find("level too low") != std::string::npos)
-        return "for later, level too low now";
-
-    if (note.find("has not trained") != std::string::npos)
-        return "needs weapon training";
-
-    if (note.find("cannot use") != std::string::npos)
-        return "cannot be used";
-
-    return note.find("wears") != std::string::npos ? "already worn" : "";
+    switch (verdict)
+    {
+        case ItemVerdict::Upgrade:    return "upgrade";
+        case ItemVerdict::NotUpgrade: return "not an upgrade";
+        case ItemVerdict::EmptySlot:  return "fills an empty slot";
+        case ItemVerdict::LevelLow:   return "for later, level too low now";
+        case ItemVerdict::Untrained:  return "needs weapon training";
+        case ItemVerdict::CannotUse:  return "cannot be used";
+        case ItemVerdict::Worn:       return "already worn";
+        default:                      return "";
+    }
 }
 
 std::string SellCandidates(Player* player)
@@ -3173,18 +3198,20 @@ std::string SellCandidates(Player* player)
         }
         else if (!EquipSlotsFor(proto->InventoryType).empty() && ItemScorer::Available())
         {
-            std::string const verdict = ShortVerdict(UpgradeNote(player, scorer, *proto));
-            if (verdict == "cannot be used")
+            ItemVerdict judged = ItemVerdict::None;
+            UpgradeNote(player, scorer, *proto, &judged);
+            std::string const verdict = ShortVerdict(judged);
+            if (judged == ItemVerdict::CannotUse)
             {
                 order = 1;
                 reason = "cannot use";
             }
-            else if (verdict == "not an upgrade")
+            else if (judged == ItemVerdict::NotUpgrade)
             {
                 order = 2;
                 reason = "not an upgrade";
             }
-            else if (verdict == "upgrade" || verdict == "fills an empty slot")
+            else if (judged == ItemVerdict::Upgrade || judged == ItemVerdict::EmptySlot)
                 keep += Acore::StringFormat("- KEEP {}: it is better than what the character wears; equip it\n",
                     ItemRef(entry));
         }
@@ -3514,14 +3541,15 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     {
         std::string row = ItemRow(*found[i]);
         row.pop_back();
-        std::string note = scored ? UpgradeNote(player, scorer, *found[i]) : std::string();
-        char const* const verdict = ShortVerdict(note);
+        ItemVerdict judged = ItemVerdict::None;
+        std::string note = scored ? UpgradeNote(player, scorer, *found[i], &judged) : std::string();
+        char const* const verdict = ShortVerdict(judged);
         if (scored && i < MaxSourceHints)
             note += " | from: " + SourceHint(*found[i], player);
 
         // Owning it and wearing it are different things, and neither is "has the quest for it".
         if (uint32 const owned = scored ? player->GetItemCount(found[i]->ItemId, true) : 0;
-            owned && note.find("wears") == std::string::npos)
+            owned && judged != ItemVerdict::Worn)
             note += " | the character already OWNS this item (bags or bank) and only has to equip it";
 
         // The list is sorted best first, so "upgrade" on every row says nothing. A row only carries
@@ -3992,19 +4020,17 @@ std::string QuestSources(uint32 itemId, Player* player = nullptr)
             std::string const stage = StageStatus(player, *quest, done, open);
             status = "; the character's status: " + stage
                 + (done && !quest->IsRepeatable() ? ", so this reward can no longer be had from it"
-                   : stage.compare(0, 10, "in the log") == 0 ? "; the item is not owned until the quest is handed in"
+                   : InLog(StageOf(player, *quest)) ? "; the item is not owned until the quest is handed in"
                    : "");
         }
 
+        QuestStage const at = player ? StageOf(player, *quest) : QuestStage::Other;
+
         std::string const verdict = !player ? std::string()
-            : status.find("status: done") != std::string::npos ? Dim("done")
-            : status.find("in the log") != std::string::npos ? Warn("in progress")
-            : status.find("can be picked up now") != std::string::npos ? Good("available")
-            : status.find("race or class") != std::string::npos ? Bad("cannot take") : Warn("not yet");
+            : at == QuestStage::Done ? Dim("done") : InLog(at) ? Warn("in progress") : StagePart(at, *quest);
         // A quest the character can still do comes first, one it has done after that, and a quest of
         // another class or race last: it is named, with the reason, but it is no way to the item.
-        int const rank = status.find("race or class") != std::string::npos ? 2
-                       : status.find("status: done") != std::string::npos ? 1 : 0;
+        int const rank = !player ? 0 : at == QuestStage::WrongClass ? 2 : at == QuestStage::Done ? 1 : 0;
         ranked.emplace_back(rank, Acore::StringFormat("- quest:{} {} (level {}, requires level {}) - {}{}{}\n", questId,
             quest->GetTitle(), QuestLevelText(player, *quest), quest->GetMinLevel(), how, status,
             SourceRow(Parts({ Acore::StringFormat("[[quest:{}]]", questId), Dim("quest reward"), verdict }))));
@@ -4937,10 +4963,12 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
             bool done = false;
             bool open = false;
             std::string status = StageStatus(player, *quest, done, open);
-            std::string part = done ? Dim("done") : status.find("in the log") != std::string::npos ? Warn("in your log")
-                : status.find("race or class") != std::string::npos ? Bad("not for your class")
-                : status.compare(0, 9, "not yet: ") == 0 ? Warn(status.substr(9)) : Warn("not now");
-            if (status == "can be picked up now")
+            QuestStage const at = StageOf(player, *quest);
+            std::string part = at == QuestStage::Done ? Dim("done") : InLog(at) ? Warn("in your log")
+                : at == QuestStage::WrongClass ? Bad("not for your class")
+                : at == QuestStage::NeedsLevel || at == QuestStage::NeedsEarlier ? StagePart(at, *quest)
+                : Warn("not now");
+            if (at == QuestStage::Available)
             {
                 // The game would let the character take it; this lookup left it out for another reason.
                 int32 const level = player->GetQuestLevel(quest);
@@ -5082,8 +5110,9 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
     std::string out;
     for (std::size_t i = 0; i < std::min(items.size(), limit); ++i)
     {
-        std::string const note = UpgradeNote(player, scorer, *items[i].first);
-        char const* const verdict = ShortVerdict(note);
+        ItemVerdict judged = ItemVerdict::None;
+        std::string const note = UpgradeNote(player, scorer, *items[i].first, &judged);
+        char const* const verdict = ShortVerdict(judged);
         // The row gets the chance in a few words: the sentence for the model is too long for one.
         Drop const& drop = items[i].second;
         std::string const chance = ChanceText(drop);
@@ -5218,9 +5247,10 @@ std::string WornComparison(Player* player, ItemTemplate const& proto)
                         : std::string("  that slot is empty\n");
     }
 
-    std::string const verdict = UpgradeNote(player, scorer, proto);
+    ItemVerdict judged = ItemVerdict::None;
+    std::string const verdict = UpgradeNote(player, scorer, proto, &judged);
     return out + "  verdict:" + (verdict.size() > 2 ? verdict.substr(2) : std::string(" none"))
-        + DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", proto.ItemId), VerdictPart(ShortVerdict(verdict)) }))
+        + DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", proto.ItemId), VerdictPart(ShortVerdict(judged)) }))
         + "\n";
 }
 
@@ -6620,6 +6650,8 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
 
         // What it is worth killing for: its own uncommon-or-better drops, judged for this character.
         std::vector<std::pair<uint32, std::string>> drops;
+        std::unordered_set<uint32> upgradeDrops;          // drops that are an upgrade for the character
+        std::unordered_map<std::string, uint32> dropIds;  // a drop's text to its item
         auto const& tables = Sources().Contents[LOOT_KIND_CREATURE];
         if (auto const table = tables.find(creature->lootid); table != tables.end())
             for (LootContent const& row : table->second)
@@ -6633,9 +6665,15 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
                 if (CreaturesDropping(row.Item) > MaxDroppersOfOwnLoot)
                     continue;
 
-                char const* const verdict = ShortVerdict(UpgradeNote(player, scorer, *proto));
+                ItemVerdict judged = ItemVerdict::None;
+                UpgradeNote(player, scorer, *proto, &judged);
+                char const* const verdict = ShortVerdict(judged);
+                if (judged == ItemVerdict::Upgrade)
+                    upgradeDrops.insert(row.Item);
+
                 drops.emplace_back(proto->Quality, Acore::StringFormat("[[item:{}]] ({}{}{})", row.Item,
                     proto->Name1, *verdict ? ", " : "", verdict));
+                dropIds[drops.back().second] = row.Item;
             }
 
         std::sort(drops.rbegin(), drops.rend());
@@ -6649,7 +6687,7 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         {
             std::string const& drop = drops.front().second;
             rowDrop = drop.substr(0, drop.find("]]") + 2);
-            if (drop.find(", upgrade)") != std::string::npos)
+            if (upgradeDrops.count(dropIds[drop]))
                 rowDrop += "  " + Good("upgrade");
         }
 
@@ -6798,47 +6836,78 @@ bool LaterStageDone(Player* player, uint32 questId)
     return false;
 }
 
-std::string StageStatus(Player* player, Quest const& quest, bool& done, bool& open)
+QuestStage StageOf(Player* player, Quest const& quest)
 {
     uint32 const id = quest.GetQuestId();
-    done = player->GetQuestRewardStatus(id);
-    open = false;
-    if (done)
-        return "done";
+    if (player->GetQuestRewardStatus(id))
+        return QuestStage::Done;
 
     switch (player->GetQuestStatus(id))
     {
-        case QUEST_STATUS_COMPLETE:   open = true; return "in the log, ready to hand in";
-        case QUEST_STATUS_INCOMPLETE: open = true; return "in the log, in progress";
-        case QUEST_STATUS_FAILED:     open = true; return "in the log, failed";
+        case QUEST_STATUS_COMPLETE:   return QuestStage::Ready;
+        case QUEST_STATUS_INCOMPLETE: return QuestStage::InProgress;
+        case QUEST_STATUS_FAILED:     return QuestStage::Failed;
         default:                      break;
     }
 
     if (LaterStageDone(player, id))
-    {
-        done = true;
-        return "done (a later stage of its chain is finished)";
-    }
+        return QuestStage::Done;
 
     if (!QuestEventRunning(quest))
-        return "not available now: it belongs to " + EventWhen(quest.GetEventIdForQuest());
+        return QuestStage::EventAway;
 
     if (player->CanTakeQuest(&quest, false))
-    {
-        open = true;
-        return "can be picked up now";
-    }
+        return QuestStage::Available;
 
     if (!player->SatisfyQuestRace(&quest, false) || !player->SatisfyQuestClass(&quest, false))
-        return "not for this character's race or class" + QuestFor(quest);
+        return QuestStage::WrongClass;
 
     if (quest.GetMinLevel() > player->GetLevel())
-        return Acore::StringFormat("not yet: needs level {}", quest.GetMinLevel());
+        return QuestStage::NeedsLevel;
 
     if (!player->SatisfyQuestPreviousQuest(&quest, false))
-        return "not yet: an earlier stage comes first";
+        return QuestStage::NeedsEarlier;
 
-    return "not available yet (another requirement: a skill, reputation or another quest)";
+    return QuestStage::Other;
+}
+
+std::string StagePart(QuestStage stage, Quest const& quest)
+{
+    switch (stage)
+    {
+        case QuestStage::Done:         return Good("done");
+        case QuestStage::Ready:        return Good("ready to hand in");
+        case QuestStage::InProgress:   return Warn("in progress");
+        case QuestStage::Failed:       return Bad("failed");
+        case QuestStage::Available:    return Good("available");
+        case QuestStage::WrongClass:   return Bad("cannot take");
+        case QuestStage::NeedsLevel:   return Warn(Acore::StringFormat("needs level {}", quest.GetMinLevel()));
+        case QuestStage::NeedsEarlier: return Warn("an earlier stage comes first");
+        default:                       return Warn("not yet");
+    }
+}
+
+// The same stage in words, for the model. `done`: nothing is left to do; `open`: it can be worked on now.
+std::string StageStatus(Player* player, Quest const& quest, bool& done, bool& open)
+{
+    QuestStage const stage = StageOf(player, quest);
+    done = stage == QuestStage::Done;
+    open = InLog(stage) || stage == QuestStage::Available;
+    switch (stage)
+    {
+        case QuestStage::Done:
+            return player->GetQuestRewardStatus(quest.GetQuestId()) ? "done"
+                                                                    : "done (a later stage of its chain is finished)";
+        case QuestStage::Ready:        return "in the log, ready to hand in";
+        case QuestStage::InProgress:   return "in the log, in progress";
+        case QuestStage::Failed:       return "in the log, failed";
+        case QuestStage::EventAway:    return "not available now: it belongs to " + EventWhen(quest.GetEventIdForQuest());
+        case QuestStage::Available:    return "can be picked up now";
+        case QuestStage::WrongClass:   return "not for this character's race or class" + QuestFor(quest);
+        case QuestStage::NeedsLevel:   return Acore::StringFormat("not yet: needs level {}", quest.GetMinLevel());
+        case QuestStage::NeedsEarlier: return "not yet: an earlier stage comes first";
+        default:                       return "not available yet (another requirement: a skill, reputation or another quest)";
+    }
 }
 
 std::string QuestChain(Player* player, std::string_view query)
@@ -6952,12 +7021,7 @@ std::string QuestChain(Player* player, std::string_view query)
             quest == asked ? " <- the quest asked about" : "",
             DisplayRow(Parts({ Acore::StringFormat("[[quest:{}]]", stages[i]),
                 Dim(Acore::StringFormat("step {}", i + 1)),
-                done ? Good("done") : status.find("ready to hand in") != std::string::npos ? Good("ready to hand in")
-                : status.find("failed") != std::string::npos ? Bad("failed")
-                : status.find("in the log") != std::string::npos ? Warn("in progress")
-                : status == "can be picked up now" ? Good("available")
-                : status.find("race or class") != std::string::npos ? Bad("cannot take")
-                : Warn(status.compare(0, 9, "not yet: ") == 0 ? status.substr(9) : std::string("not yet")) })));
+                StagePart(StageOf(player, *quest), *quest) })));
     }
 
     std::string out = Acore::StringFormat("Quest chain around quest:{} {}: {} linked stages, the character has "
