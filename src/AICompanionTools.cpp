@@ -8341,9 +8341,11 @@ std::string ProficiencyLine(Player* player)
             add(never, kind.Name);
     }
 
-    return "Can use (weapon and armor kinds): " + (can.empty() ? std::string("none") : can)
-        + (untrained.empty() ? "" : ". Not trained yet, a weapon master teaches them: " + untrained)
-        + (never.empty() ? "" : ". Not for this class at this level: " + never) + "\n";
+    // One line per answer: on a single long line a small model reads "swords" in the wrong list.
+    return "Can use (weapon and armor kinds the character can equip now): " + (can.empty() ? std::string("none") : can)
+        + "\n"
+        + (untrained.empty() ? "" : "Can use after training at a weapon master: " + untrained + "\n")
+        + (never.empty() ? "" : "CANNOT use (never for this class, or not at this level): " + never + "\n");
 }
 
 std::string DurabilityLine(Player* player)

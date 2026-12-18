@@ -2,7 +2,7 @@
 
 **Ask your game a question and get an answer that is true for your character, on your server.**
 
-No more second monitor full of database sites and forum threads about the wrong patch. Open a small panel in game, ask in your own words, and the answer arrives line by line a few seconds later. It already knows your class, gear, quests, party and where you are standing.
+No more second monitor full of database sites and forum threads about the wrong patch. Open a small panel in game, ask in your own words, and the answer arrives line by line a few seconds later. It already knows your class, gear, stats, talents, quests, party and where you are standing.
 
 The answers are not a language model's guesswork. Every fact is looked up, at that moment, in your own server's data: the real item, the real loot table, the real spawn point.
 
@@ -43,18 +43,22 @@ Answers are short on purpose: one line per item, quest, NPC or party member, eac
 
 More things to ask:
 
-- *Where do I hand in my finished quests?*
-- *Where does Dalewind Trousers drop?*
-- *What does this vendor sell?*
+- *Which of my quests is nearest? Where do I hand in the finished ones?*
+- *Which talents should I take?*
+- *Can I use swords? Can I wear mail yet?*
+- *Where does Dalewind Trousers drop? What do I need to craft a Mooncloth Bag?*
+- *Who sells arrows in Stormwind? Where can I buy a wand?*
+- *How much does epic flying cost?*
+- *What should I sell?*
 - *What can the mining trainer teach me at 50 to 60?*
 - *What can I craft right now that still gives skill points?*
 - *Which of my quests are my bots missing?*
 - *What comes after this quest, and how many steps are left?*
-- *What do I learn at level 40?*
+- *What do I learn at level 40? What does a mage learn at 20?*
 - *Which flight points am I missing here? How do I get to Booty Bay?*
 - *How do I gain reputation with Timbermaw Hold?*
 - *Where can I mine tin around here? Where can I tame a cat?*
-- *Where should I level next?*
+- *Where should I level next? When is Brewfest?*
 - *How do I make my bots sell what they don't need?* (answered from a guide you write)
 
 ## Quick start
@@ -107,22 +111,22 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | Tool | Answers |
 |---|---|
 | `lookup_item` | One item: stats, price, how many you own, and for gear whether it is an upgrade over what you wear. |
-| `find_items` | Items by slot, type, stat, quality or level, sorted by score for your character. |
-| `item_sources` | Where an item comes from: vendors, quests, drops, crafting. |
+| `find_items` | Items by slot, type, stat, quality or level, sorted by score for your character; or the best upgrade for every slot at once. |
+| `item_sources` | Where an item comes from: vendors, quests, drops, crafting with its materials. |
 | `loot_table` | What a creature or a dungeon's bosses drop. |
-| `list_inventory` | Your bags and bank. |
+| `list_inventory` | Your bags and bank, or what in them can be sold. |
 | `lookup_quest` | Objectives, who gives and takes it, rewards, your progress. |
-| `find_quests` | Quests you can pick up now, nearby or in a zone, nearest first or by level. |
+| `find_quests` | Quests you can pick up now, nearby or in a zone, nearest first or by level; or the quests in your log by how near the next step is. |
 | `quest_chain` | The whole chain a quest belongs to, and where you are in it. |
 | `lookup_npc` | An NPC's level, role and location. |
 | `lookup_object` | Altars, chests and other objects a quest sends you to. |
 | `lookup_spell` | When a spell is trained and what it costs (class spells, riding, flying, profession ranks), or that it is a talent. |
 | `talents` | The character's talent trees, what it can take now, and the next picks of a premade build (from mod-playerbots, when installed). |
 | `class_spells` | What your class trainer teaches now, next, or at a given level. |
-| `find_nearby` | The closest vendor, trainer, innkeeper and so on. |
+| `find_nearby` | The closest vendor, trainer, innkeeper, mailbox and so on, who sells a thing, or the ones in a city you name. |
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |
-| `lookup_dungeon` | Group size, enemy levels, bosses, entry requirements; on request, whether your group is ready. |
-| `profession_info` | Your recipes, reagents, and what you can craft now. |
+| `lookup_dungeon` | Group size, enemy levels, entrance, bosses, entry requirements; on request, whether your group is ready. |
+| `profession_info` | Your recipes, reagents, and what you can craft now; or what any profession makes at a skill level. |
 | `party_status` | Bag space, durability and quest differences of your group. |
 | `flight_paths` | Your faction's flight points, known or not, the flights to take to a town, and the boats and zeppelins that stop there. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
@@ -229,7 +233,7 @@ The `.conf.dist` file documents each one in full.
 ## Good to know
 
 - **Privacy.** Questions and a snapshot of the asking character go to the model endpoint you configure, and nowhere else. Run the model yourself if that must stay on your network.
-- **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring and bots that travel with you. Without it, everything else still works.
+- **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring, talent advice from its premade builds, and bots that travel with you. Without it, everything else still works.
 - **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
 - **Any model, fewer surprises.** A model that rejects `temperature` or `max_tokens` is handled automatically, reasoning in `<think>` tags is not shown, and failed calls are retried.
 
