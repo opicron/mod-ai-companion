@@ -1211,6 +1211,11 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             text += job.Lead.Finish();
     }
 
+    // A closing reasoning tag in the middle of the text: what came before it was the model thinking
+    // aloud, the answer is what follows.
+    if (std::size_t const stray = text.rfind("</think>"); stray != std::string::npos)
+        text.erase(0, stray + 8);
+
     if (!text.empty())
     {
         // Handles the model wrote become the lines the lookups prepared, before links are made.
@@ -1234,10 +1239,41 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 std::string const row = all.substr(0, rowEnd);
                 std::string const rest = all.substr(rowEnd + 1);
                 if (rest.find("  [[") == std::string::npos
-                    && OnlyRepeats(PlainAnswer(rest), PlainAnswer(row), job.UserText))
+                    && OnlyRepeats(PlainAnswer(rest), PlainAnswer(row) + " " + row, job.UserText))
                 {
                     Note(job, config, "closing sentence only repeated the one entry: left out");
                     tidy = session.Shown.empty() ? row : std::string();
+                }
+            }
+        }
+
+        // Several entries were shown and the last line says nothing they do not say ("the first is
+        // nearest", the entries named again): the entries are the answer.
+        if (done && job.Style.Rows && job.Listed.size() >= 2)
+        {
+            std::string all = session.Shown + tidy;
+            while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
+                all.pop_back();
+
+            std::size_t const lastBreak = all.rfind('\n');
+            if (lastBreak != std::string::npos)
+            {
+                std::string const rest = all.substr(lastBreak + 1);
+                std::string above = all.substr(0, lastBreak);
+                while (!above.empty() && above.back() == '\n')
+                    above.pop_back();
+
+                std::size_t const rowStart = above.rfind('\n') == std::string::npos ? 0 : above.rfind('\n') + 1;
+                bool const underRows = above.compare(rowStart, 2, "[[") == 0 && above.find("  [[", rowStart) != std::string::npos;
+                std::size_t const cut = tidy.rfind(rest);
+                if (underRows && rest.find("  [[") == std::string::npos && cut != std::string::npos
+                    && OnlyRepeats(PlainAnswer(rest), PlainAnswer(above) + " " + above, job.UserText))
+                {
+                    Note(job, config, "closing sentence only repeated the entries: left out");
+                    tidy.erase(cut);
+                    if (session.Shown.empty())
+                        while (!tidy.empty() && tidy.back() == '\n')
+                            tidy.pop_back();
                 }
             }
         }

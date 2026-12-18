@@ -142,6 +142,7 @@ std::string DisplayRow(std::string const& row)
 }
 
 std::string_view Trim(std::string_view text);
+bool IsPlaceholderName(std::string const& lowered);
 
 // A row says only what the reader needs. The normal, good state is not written out: an item on
 // an upgrade list is an upgrade, a group member without a remark is fine, a flight point without
@@ -767,7 +768,8 @@ std::string LookupItem(Player* player, std::string_view query)
 
     std::vector<NameMatch> matches;
     for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
-        MatchName(proto.Name1, lowered, entry, matches);
+        if (!IsPlaceholderName(ToLower(proto.Name1)))
+            MatchName(proto.Name1, lowered, entry, matches);
 
     if (matches.empty())
         return NameMiss("item", query);
@@ -775,7 +777,7 @@ std::string LookupItem(Player* player, std::string_view query)
     std::size_t total = 0;
     KeepBest(matches, total);
     std::string out = total > matches.size()
-        ? Acore::StringFormat("{} items match; the {} closest:\n", total, matches.size()) : std::string();
+        ? Acore::StringFormat("{} items match; the {} with the closest name:\n", total, matches.size()) : std::string();
     for (NameMatch const& match : matches)
         if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(match.Id))
             out += matches.size() <= 3 ? ItemDetails(*proto, player) + WornComparison(player, *proto)
@@ -1206,7 +1208,18 @@ std::string QuestFor(Quest const& quest)
 
     std::string side;
     if (uint32 const races = quest.GetAllowableRaces())
-        side = !(races & 1101u) ? "Horde only" : !(races & 690u) ? "Alliance only" : ""; // race masks of the two sides
+    {
+        // Race masks of the two sides. A quest for some races of one side names them.
+        std::string names;
+        for (uint8 id = 1; id <= RACE_DRAENEI; ++id)
+            if (races & (1u << (id - 1)))
+                if (ChrRacesEntry const* race = sChrRacesStore.LookupEntry(id); race && race->name[LOCALE_enUS])
+                    names += (names.empty() ? "" : ", ") + std::string(race->name[LOCALE_enUS]);
+
+        side = !(races & 1101u) ? ((races & 690u) == 690u ? "Horde only" : "only for these races: " + names)
+             : !(races & 690u) ? ((races & 1101u) == 1101u ? "Alliance only" : "only for these races: " + names)
+             : "";
+    }
 
     if (classes.empty() && side.empty())
         return {};
@@ -1233,6 +1246,27 @@ inline bool InLog(QuestStage stage)
 
 // The one row part for a quest's stage.
 std::string StagePart(QuestStage stage, Quest const& quest);
+
+// Why a quest is not for the character, in a row: its side, its race or its class.
+inline std::string NotForPart(Player* player, Quest const& quest)
+{
+    if (player && !player->SatisfyQuestRace(&quest, false))
+    {
+        uint32 const races = quest.GetAllowableRaces();
+        bool const otherSide = player->GetTeamId() == TEAM_ALLIANCE ? !(races & 1101u) : !(races & 690u);
+        return Bad(otherSide ? (player->GetTeamId() == TEAM_ALLIANCE ? "Horde only" : "Alliance only")
+                             : "not for your race");
+    }
+
+    std::string classes;
+    if (uint32 const mask = quest.GetRequiredClasses())
+        for (uint8 id = 1; id < MAX_CLASSES; ++id)
+            if (mask & (1u << (id - 1)))
+                if (std::string const name = ClassNameOf(id); !name.empty())
+                    classes += (classes.empty() ? "" : ", ") + name;
+
+    return Bad(classes.empty() ? std::string("cannot take") : classes + " only");
+}
 
 // A quest's level for this character, or "scales" for one that follows the character's level.
 std::string QuestLevelText(Player* player, Quest const& quest);
@@ -1277,6 +1311,7 @@ std::string NpcDetails(CreatureTemplate const& creature, bool row = false)
 }
 
 bool IsPlaceholderNpc(std::string const& name);
+bool IsPlaceholderName(std::string const& lowered);
 
 std::string LookupNpc(std::string_view query)
 {
@@ -1323,7 +1358,7 @@ std::string LookupNpc(std::string_view query)
     std::size_t total = 0;
     KeepBest(matches, total);
     std::string out = total > matches.size()
-        ? Acore::StringFormat("{} NPCs match; the {} closest:\n", total, matches.size()) : std::string();
+        ? Acore::StringFormat("{} NPCs match; the {} with the closest name:\n", total, matches.size()) : std::string();
     for (NameMatch const& match : matches)
         if (CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(match.Id))
             out += NpcDetails(*creature, true);
@@ -1378,7 +1413,8 @@ bool BoolArgument(nlohmann::json const& arguments, char const* key);
 struct SpawnPoint;
 std::string Where(Player* player, SpawnPoint const& point);
 std::string Waypoint(Player* player, SpawnPoint const& point);
-std::string NearbyPlace(uint32 zoneId, uint32 areaId, float x, float y, float distance, char const* direction);
+std::string NearbyPlace(uint32 zoneId, uint32 areaId, float x, float y, float distance, char const* direction,
+    std::string const& part = {});
 std::string LabelledPlace(uint32 zoneId, float x, float y, std::string_view label);
 bool IsOpenWorldMap(uint32 mapId);
 std::string PointText(Player* player, uint32 map, float x, float y, float z);
@@ -1469,6 +1505,82 @@ std::unordered_map<uint32, std::vector<uint32>> const& VendorsByItem();
 // sells X near me" is not answered with a vendor that merely sounds right.
 std::string FindNearby(Player* player, nlohmann::json const& arguments);
 
+// Whether an item is what "sells" asks for. A word that names a kind of goods is matched on what
+// the item is: "water" is anything to drink (Morning Glory Dew has no "water" in its name), "mount"
+// is a mount, not Mountain Silversage. Anything else is matched on the words of the item's name.
+bool SoldMatches(ItemTemplate const& proto, std::string const& words)
+{
+    std::string const name = ToLower(proto.Name1);
+    if (name.empty() || IsPlaceholderName(name))
+        return false;
+
+    auto const is = [&words](std::initializer_list<char const*> kinds)
+    {
+        return std::any_of(kinds.begin(), kinds.end(), [&words](char const* kind) { return words == kind; });
+    };
+    auto const used = [&proto](uint32 category)
+    {
+        return proto.Class == ITEM_CLASS_CONSUMABLE && std::any_of(std::begin(proto.Spells), std::end(proto.Spells),
+            [category](auto const& use) { return use.SpellId > 0 && use.SpellCategory == category; });
+    };
+
+    if (is({ "water", "drink", "drinks" }))
+        return used(59);
+
+    if (is({ "food" }))
+        return used(11);
+
+    if (is({ "ammo", "ammunition" }))
+        return proto.Class == ITEM_CLASS_PROJECTILE;
+
+    if (is({ "mount", "mounts" }))
+        return proto.Class == ITEM_CLASS_MISC && proto.SubClass == ITEM_SUBCLASS_JUNK_MOUNT;
+
+    if (is({ "bag", "bags" }))
+        return proto.Class == ITEM_CLASS_CONTAINER && proto.SubClass == 0;
+
+    if (is({ "wand", "wands" }))
+        return proto.Class == ITEM_CLASS_WEAPON && proto.SubClass == ITEM_SUBCLASS_WEAPON_WAND;
+
+    if (is({ "potion", "potions" }))
+        return proto.Class == ITEM_CLASS_CONSUMABLE && proto.SubClass == ITEM_SUBCLASS_POTION;
+
+    if (is({ "bandage", "bandages" }))
+        return proto.Class == ITEM_CLASS_CONSUMABLE && proto.SubClass == ITEM_SUBCLASS_BANDAGE;
+
+    if (!ContainsAllWords(name, words))
+        return false;
+
+    // "Recipe: Mega Mammoth Meal" is not what someone asking for a meal wants to buy.
+    // The words then have to be about the recipe itself ("recipe", "pattern", "plans").
+    std::size_t const colon = name.find(':');
+    return proto.Class != ITEM_CLASS_RECIPE || colon == std::string::npos
+        || name.compare(0, colon, words.substr(0, std::min(words.size(), colon))) == 0
+        || words.find(name.substr(0, colon)) != std::string::npos;
+}
+
+// What a vendor asks for an item: gold, or "special currency" for honor, emblems and tokens.
+bool SpecialCurrency(uint32 vendor, uint32 item)
+{
+    if (VendorItemData const* stock = sObjectMgr->GetNpcVendorItemList(vendor))
+        for (VendorItem const* sold : stock->m_items)
+            if (sold && sold->item == item)
+                return sold->ExtendedCost != 0;
+
+    return false;
+}
+
+std::string PriceText(uint32 vendor, ItemTemplate const& proto)
+{
+    return SpecialCurrency(vendor, proto.ItemId) ? std::string("a special currency (honor, emblems or tokens), not gold")
+                                                 : Money(proto.BuyPrice);
+}
+
+std::string PricePart(uint32 vendor, ItemTemplate const& proto)
+{
+    return SpecialCurrency(vendor, proto.ItemId) ? Dim("special currency") : Coins(proto.BuyPrice);
+}
+
 std::string SellersNearby(Player* player, std::string const& words)
 {
     constexpr std::size_t MaxSellersListed = 6;
@@ -1486,7 +1598,7 @@ std::string SellersNearby(Player* player, std::string const& words)
     for (auto const& [itemId, vendors] : VendorsByItem())
     {
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
-        if (!proto || !ContainsAllWords(ToLower(proto->Name1), words))
+        if (!proto || !SoldMatches(*proto, words))
             continue;
 
         bool sold = false;
@@ -1525,7 +1637,7 @@ std::string SellersNearby(Player* player, std::string const& words)
     // "Cooking supplies", "reagent": not an item, but what a vendor is called.
     if (!items)
     {
-        nlohmann::json byName = { { "role", "vendor" }, { "name", words } };
+        nlohmann::json byName = { { "role", "vendor" }, { "name", words }, { "keep_role", true } };
         std::string const named = FindNearby(player, byName);
         if (!LastLookupMissed)
             return named;
@@ -1565,9 +1677,9 @@ std::string SellersNearby(Player* player, std::string const& words)
 
             RowPlace const place = CreaturePlace(entry);
             out += Acore::StringFormat("- npc:{} {}, {} - sells item:{} {} for {}{}\n", entry, creature->Name, location,
-                seller.Item->ItemId, seller.Item->Name1, Money(seller.Item->BuyPrice),
+                seller.Item->ItemId, seller.Item->Name1, PriceText(entry, *seller.Item),
                 DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry), place.Where,
-                    Acore::StringFormat("[[item:{}]]", seller.Item->ItemId), Coins(seller.Item->BuyPrice) })));
+                    Acore::StringFormat("[[item:{}]]", seller.Item->ItemId), PricePart(entry, *seller.Item) })));
         }
 
         return out + "None of these is on the character's continent. Say that, then name the first.\n";
@@ -1580,35 +1692,15 @@ std::string SellersNearby(Player* player, std::string const& words)
     {
         return sellers[entry.second].Item->RequiredLevel <= player->GetLevel();
     });
-    std::string out = Acore::StringFormat("Vendors on this continent that sell an item with \"{}\" in its name, "
-        "nearest first ({} found; each line names the matching item that suits the character's level best):\n",
-        words, nearest.size());
-    for (std::size_t i = 0; i < std::min(nearest.size(), MaxSellersListed); ++i)
-    {
-        uint32 const entry = nearest[i].second;
-        Seller const& seller = sellers[entry];
-        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
-        RowPlace const place = CreaturePlace(entry);
-        std::string const& location = NpcLocation(entry);
-        out += Acore::StringFormat("- npc:{} {}{}, {:.0f} yards away, {} - sells item:{} {} (requires level {}) for "
-            "{}{}{}\n", entry, creature->Name, creature->SubName.empty() ? "" : " <" + creature->SubName + ">",
-            seller.Distance, location, seller.Item->ItemId, seller.Item->Name1, seller.Item->RequiredLevel,
-            Money(seller.Item->BuyPrice),
-            seller.Matching > 1 ? Acore::StringFormat(", and {} more matching items", seller.Matching - 1)
-                                : std::string(),
-            DisplayRow(Parts({ place.Way, Acore::StringFormat("[[npc:{}]]", entry),
-                Acore::StringFormat("[[item:{}]]", seller.Item->ItemId), Coins(seller.Item->BuyPrice) })));
-    }
-
     // Every seller on this continent has only what the character cannot use yet (a level 80 wand
     // for a level 50 priest): the ones elsewhere that sell something for it now.
     bool const usableHere = std::any_of(nearest.begin(), nearest.end(), [&](std::pair<float, uint32> const& entry)
     {
         return sellers[entry.second].Item->RequiredLevel <= player->GetLevel();
     });
+    std::string elsewhere;
     if (!usableHere)
     {
-        std::string elsewhere;
         std::size_t listed = 0;
         for (auto const& [entry, seller] : sellers)
         {
@@ -1622,17 +1714,44 @@ std::string SellersNearby(Player* player, std::string const& words)
             RowPlace const place = CreaturePlace(entry);
             elsewhere += Acore::StringFormat("- npc:{} {}, {} - sells item:{} {} (requires level {}) for {}{}\n", entry,
                 creature->Name, location, seller.Item->ItemId, seller.Item->Name1, seller.Item->RequiredLevel,
-                Money(seller.Item->BuyPrice),
+                PriceText(entry, *seller.Item),
                 DisplayRow(Parts({ Acore::StringFormat("[[npc:{}]]", entry), place.Where,
-                    Acore::StringFormat("[[item:{}]]", seller.Item->ItemId), Coins(seller.Item->BuyPrice) })));
+                    Acore::StringFormat("[[item:{}]]", seller.Item->ItemId), PricePart(entry, *seller.Item) })));
         }
 
-        out += elsewhere.empty()
-            ? "Every item listed needs a higher level than the character has, and no vendor anywhere sells one for "
-              "its level. Say that.\n"
-            : "Every item listed above needs a higher level than the character has. On other continents these "
-              "sell one it can use now; show these instead and say they are on another continent:\n" + elsewhere;
     }
+
+    std::string const header = Acore::StringFormat("Vendors on this continent that sell \"{}\", nearest first ({} found; "
+        "each line names the matching item that suits the character's level best):\n", words, nearest.size());
+    std::string local;
+    for (std::size_t i = 0; i < std::min(nearest.size(), MaxSellersListed); ++i)
+    {
+        uint32 const entry = nearest[i].second;
+        Seller const& seller = sellers[entry];
+        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
+        RowPlace const place = CreaturePlace(entry);
+        std::string const& location = NpcLocation(entry);
+        local += Acore::StringFormat("- npc:{} {}{}, {:.0f} yards away, {} - sells item:{} {} (requires level {}) for "
+            "{}{}{}\n", entry, creature->Name, creature->SubName.empty() ? "" : " <" + creature->SubName + ">",
+            seller.Distance, location, seller.Item->ItemId, seller.Item->Name1, seller.Item->RequiredLevel,
+            PriceText(entry, *seller.Item),
+            seller.Matching > 1 ? Acore::StringFormat(", and {} more matching items", seller.Matching - 1)
+                                : std::string(),
+            DisplayRow(Parts({ place.Way, Acore::StringFormat("[[npc:{}]]", entry),
+                Acore::StringFormat("[[item:{}]]", seller.Item->ItemId), PricePart(entry, *seller.Item) })));
+    }
+
+    // The ones to show come first: their entries are then the ones offered.
+    if (!usableHere && !elsewhere.empty())
+        return Acore::StringFormat("Every vendor on this continent that sells \"{}\" has only items that need a "
+            "higher level than the character has. On other continents these sell one it can use now; show these and "
+            "say they are on another continent:\n", words) + elsewhere
+            + "The nearer ones, with items for a higher level only:\n" + local;
+
+    std::string out = header + local;
+    if (!usableHere)
+        out += "Every item listed needs a higher level than the character has, and no vendor anywhere sells one for "
+               "its level. Say that.\n";
 
     return out;
 }
@@ -1653,7 +1772,7 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
         for (auto const& [itemId, vendors] : VendorsByItem())
         {
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
-            if (!proto || !ContainsAllWords(ToLower(proto->Name1), sells))
+            if (!proto || !SoldMatches(*proto, sells))
                 continue;
 
             for (uint32 const entry : vendors)
@@ -1836,7 +1955,7 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
     }
 
     // A service that does not go with the name ("class trainer" for a weapon master): the name alone.
-    if (nearest.empty() && !role.empty() && !name.empty())
+    if (nearest.empty() && !role.empty() && !name.empty() && !BoolArgument(arguments, "keep_role"))
     {
         nlohmann::json byName = arguments;
         byName.erase("role");
@@ -2004,6 +2123,8 @@ std::string const& ObjectLocation(uint32 entry)
     return cache.emplace(entry, std::move(text)).first->second;
 }
 
+std::string NearestObjectText(Player* player, uint32 entry);
+
 // A game object by name or id: altars, chests, books, forges and other things a quest sends the
 // player to. Many have no visible model (a spot to use an item at), so the position matters.
 std::string LookupObject(std::string_view query)
@@ -2018,7 +2139,7 @@ std::string LookupObject(std::string_view query)
             away ? "NOT in the world now: only during " + EventWhen(away) + (location.empty() ? "" : "; then ")
                  : std::string(),
             location.empty() ? std::string(away ? "" : "not placed in the open world (summoned, or it has no spawn)")
-                             : "found in " + location,
+                             : "found in " + location + NearestObjectText(ActivePlayer, object.entry),
             DisplayRow(Parts({ place.Way, Acore::StringFormat("[[object:{}]]", object.entry), place.Where,
                 away ? Warn(EventName(away) + ", not running") : std::string() })));
     };
@@ -2034,9 +2155,36 @@ std::string LookupObject(std::string_view query)
     if (lowered.size() < 3)
         return Miss("Give at least three characters of the object's name.");
 
+    // Not the developers' leftovers: "Doodad_Meetingstone01", "Meeting Stone - PT" in Development Land.
     std::vector<NameMatch> matches;
     for (auto const& [entry, object] : *sObjectMgr->GetGameObjectTemplates())
-        MatchName(object.name, lowered, entry, matches);
+        if (std::string const lowerName = ToLower(object.name); !IsPlaceholderName(lowerName)
+            && lowerName.find("doodad") == std::string::npos
+            && ObjectLocation(entry).find("Development Land") == std::string::npos)
+            MatchName(object.name, lowered, entry, matches);
+
+    // Hundreds of objects are called "Forge" or "Meeting Stone". Of those with one name, the one
+    // nearest to the character stands for all; one that is placed beats one that is not.
+    {
+        std::map<std::string, std::pair<float, NameMatch>> byName;
+        for (NameMatch const& match : matches)
+        {
+            GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(match.Id);
+            float const distance = ObjectPlace(match.Id).Distance
+                + (ObjectLocation(match.Id).empty() ? 1.0e9f : 0.0f);
+            auto const [slot, added] = byName.try_emplace(ToLower(object->name), distance, match);
+            if (!added && distance < slot->second.first)
+                slot->second = { distance, match };
+        }
+
+        // With one that is placed in the world, those that are not (summoned, scripted) are left out.
+        bool const anyPlaced = std::any_of(byName.begin(), byName.end(),
+            [](auto const& entry) { return entry.second.first < 1.5e9f; });
+        matches.clear();
+        for (auto const& [name, best] : byName)
+            if (!anyPlaced || best.first < 1.5e9f)
+                matches.push_back(best.second);
+    }
 
     if (matches.empty())
         return Miss(Acore::StringFormat("No object name contains \"{}\". Names in the data can be spelled oddly "
@@ -2045,7 +2193,7 @@ std::string LookupObject(std::string_view query)
     std::size_t total = 0;
     KeepBest(matches, total);
     std::string out = total > matches.size()
-        ? Acore::StringFormat("{} objects match; the {} closest:\n", total, matches.size()) : std::string();
+        ? Acore::StringFormat("{} objects match; the {} with the closest name:\n", total, matches.size()) : std::string();
     for (NameMatch const& match : matches)
         if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(match.Id))
             out += describe(*object);
@@ -2081,7 +2229,7 @@ std::string JoinSources(std::string const& npcs, std::string const& objects)
 }
 
 // NPCs on the creature side of a quest relation map (starters or enders).
-std::string QuestNpcs(QuestRelations const* relations, uint32 questId)
+std::string QuestNpcs(QuestRelations const* relations, uint32 questId, bool withPlace = false)
 {
     std::string out;
     std::size_t listed = 0;
@@ -2093,7 +2241,10 @@ std::string QuestNpcs(QuestRelations const* relations, uint32 questId)
         if (++listed > 3)
             break;
 
-        out += (out.empty() ? "" : ", ") + NpcRef(creature);
+        // The first one with where it stands: "hand it in" needs the place in the text too.
+        std::string const& location = NpcLocation(creature);
+        out += (out.empty() ? "" : ", ") + NpcRef(creature)
+            + (withPlace && listed == 1 && !location.empty() ? " in " + location : std::string());
     }
 
     return out;
@@ -2177,18 +2328,22 @@ std::string QuestDetails(Quest const& quest, Player* player)
         if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(given))
             out += Acore::StringFormat("  given when accepted: {}\n{}", ItemRef(given), ItemUse(*proto));
 
-    std::string const starters = JoinSources(QuestNpcs(sObjectMgr->GetCreatureQuestRelationMap(), id),
+    // One NPC that both gives and takes the quest gets one entry, not two that look the same.
+    uint32 const firstGiver = FirstQuestNpc(sObjectMgr->GetCreatureQuestRelationMap(), id);
+    uint32 const firstTaker = FirstQuestNpc(sObjectMgr->GetCreatureQuestInvolvedRelationMap(), id);
+    std::string const starters = JoinSources(QuestNpcs(sObjectMgr->GetCreatureQuestRelationMap(), id, true),
         QuestObjects(sObjectMgr->GetGOQuestRelationMap(), id));
     if (!starters.empty())
         out += "  given by: " + starters
             + (finished ? std::string()
-                   : QuestNpcRow(FirstQuestNpc(sObjectMgr->GetCreatureQuestRelationMap(), id), "gives the quest")) + "\n";
+                   : QuestNpcRow(firstGiver, firstGiver == firstTaker ? "gives and takes the quest" : "gives the quest"))
+            + "\n";
 
-    std::string const enders = JoinSources(QuestNpcs(sObjectMgr->GetCreatureQuestInvolvedRelationMap(), id),
+    std::string const enders = JoinSources(QuestNpcs(sObjectMgr->GetCreatureQuestInvolvedRelationMap(), id, true),
         QuestObjects(sObjectMgr->GetGOQuestInvolvedRelationMap(), id));
     out += "  turned in to: " + (enders.empty() ? std::string("unknown, not in the database; do not guess") : enders)
-        + (finished ? std::string()
-               : QuestNpcRow(FirstQuestNpc(sObjectMgr->GetCreatureQuestInvolvedRelationMap(), id), "takes the quest"))
+        + (finished || (firstGiver == firstTaker && !starters.empty()) ? std::string()
+               : QuestNpcRow(firstTaker, "takes the quest"))
         + "\n";
 
     for (uint32 i = 0; i < QUEST_REWARDS_COUNT; ++i)
@@ -2229,7 +2384,8 @@ std::string LookupQuest(Player* player, std::string_view query)
 
     std::vector<NameMatch> matches;
     for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
-        MatchName(quest->GetTitle(), lowered, questId, matches);
+        if (!IsPlaceholderName(ToLower(quest->GetTitle())))
+            MatchName(quest->GetTitle(), lowered, questId, matches);
 
     if (matches.empty())
         return NameMiss("quest", query);
@@ -2237,7 +2393,7 @@ std::string LookupQuest(Player* player, std::string_view query)
     std::size_t total = 0;
     KeepBest(matches, total);
     std::string out = total > matches.size()
-        ? Acore::StringFormat("{} quests match; the {} closest:\n", total, matches.size()) : std::string();
+        ? Acore::StringFormat("{} quests match; the {} with the closest name:\n", total, matches.size()) : std::string();
     for (NameMatch const& match : matches)
         if (Quest const* quest = sObjectMgr->GetQuestTemplate(match.Id))
             out += QuestDetails(*quest, player);
@@ -2280,6 +2436,20 @@ char const* DungeonTypeName(LFGDungeonEntry const& dungeon)
         case 1:  return "dungeon, 5 players";
         case 5:  return "heroic dungeon, 5 players";
         case 2:
+        {
+            // The size the map is set up for: the first difficulty of an old raid is 40 or 20
+            // players, of a Burning Crusade raid 25 or 10.
+            MapDifficulty const* setup = GetMapDifficultyData(dungeon.MapID, Difficulty(dungeon.Difficulty));
+            bool const heroic = dungeon.Difficulty >= 2;
+            switch (setup ? setup->maxPlayers : 0)
+            {
+                case 40: return "raid, 40 players";
+                case 20: return "raid, 20 players";
+                case 25: return heroic ? "heroic raid, 25 players" : "raid, 25 players";
+                case 10: return heroic ? "heroic raid, 10 players" : "raid, 10 players";
+                default: break;
+            }
+
             switch (dungeon.Difficulty)
             {
                 case 0:  return "raid, 10 players";
@@ -2287,6 +2457,7 @@ char const* DungeonTypeName(LFGDungeonEntry const& dungeon)
                 case 2:  return "heroic raid, 10 players";
                 default: return "heroic raid, 25 players";
             }
+        }
         default: return nullptr; // random-dungeon and holiday entries are not places
     }
 }
@@ -2335,10 +2506,7 @@ std::string InstanceMobLevels(uint32 mapId, uint32 difficulty)
     // What a group fights in an instance is elite. Quest givers, prisoners, pets and scripted helpers
     // are not, and their levels (often far off) would stretch the range into something meaningless.
     // Instances without elites fall back to everything that can be fought.
-    uint32 lowest = 255;
-    uint32 highest = 0;
-    uint32 lowestElite = 255;
-    uint32 highestElite = 0;
+    std::vector<uint32> lows, highs, eliteLows, eliteHighs;
     for (auto const& [entry, mask] : spawns->second)
     {
         CreatureTemplate const* creature = (mask & (1 << difficulty)) ? TemplateForDifficulty(entry, difficulty)
@@ -2348,23 +2516,31 @@ std::string InstanceMobLevels(uint32 mapId, uint32 difficulty)
             || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER) || creature->maxlevel <= 1)
             continue;
 
-        lowest = std::min<uint32>(lowest, creature->minlevel);
-        highest = std::max<uint32>(highest, creature->maxlevel);
+        lows.push_back(creature->minlevel);
+        highs.push_back(creature->maxlevel);
         if (creature->rank == CREATURE_ELITE_ELITE || creature->rank == CREATURE_ELITE_RAREELITE)
         {
-            lowestElite = std::min<uint32>(lowestElite, creature->minlevel);
-            highestElite = std::max<uint32>(highestElite, creature->maxlevel);
+            eliteLows.push_back(creature->minlevel);
+            eliteHighs.push_back(creature->maxlevel);
         }
     }
 
-    if (highestElite)
+    if (!eliteHighs.empty())
     {
-        lowest = lowestElite;
-        highest = highestElite;
+        lows = eliteLows;
+        highs = eliteHighs;
     }
 
-    if (!highest)
+    if (highs.empty())
         return {};
+
+    // One in twenty kinds at either end is left out: a single level 80 event creature among a
+    // hundred level 50 ones (Blackrock Depths) says nothing about the place.
+    std::sort(lows.begin(), lows.end());
+    std::sort(highs.begin(), highs.end());
+    std::size_t const skip = lows.size() / 20;
+    uint32 const lowest = lows[skip];
+    uint32 const highest = std::max(lowest, highs[highs.size() - 1 - skip]);
 
     return lowest == highest ? Acore::StringFormat("level {}", lowest)
                              : Acore::StringFormat("level {}-{}", lowest, highest);
@@ -2891,11 +3067,18 @@ char const* CategoryName(uint32 itemClass)
 // The item table is full of developer leftovers that no player can obtain.
 bool IsPlaceholderName(std::string const& lowered)
 {
-    for (char const* marker : { "deprecated", "(old)", "monster - ", "[ph]", "npc equip", "unused", "(test)" })
+    // Names the developers left in the data for things no player meets: test and retired items,
+    // what creatures hold, quests never finished ("<NYI>", "<UNUSED>").
+    for (char const* marker : { "deprecated", "(old)", "monster - ", "[ph]", "npc equip", "unused", "(test)", " test ",
+                                 "qatest", "<nyi>", "<txt>", "<test>", "(dnd)", " dnd" })
         if (lowered.find(marker) != std::string::npos)
             return true;
 
-    return lowered.compare(0, 5, "test ") == 0;
+    for (char const* start : { "test ", "dep ", "qa ", "qr ", "old " })
+        if (lowered.compare(0, std::strlen(start), start) == 0)
+            return true;
+
+    return false;
 }
 
 bool HasStatNamed(ItemTemplate const& proto, std::string const& normalizedStat)
@@ -3102,6 +3285,16 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
         Item const* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
         if (!equipped)
         {
+            // The off hand is empty because a two-hand weapon is worn: nothing can be held there with it.
+            Item const* mainHand = slot == EQUIPMENT_SLOT_OFFHAND
+                ? player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND) : nullptr;
+            if (mainHand && mainHand->GetTemplate()->InventoryType == INVTYPE_2HWEAPON)
+            {
+                verdict = ItemVerdict::NotUpgrade;
+                return " | not an upgrade: it goes in the off hand, which cannot be used with the two-hand weapon "
+                       "the character wears (" + ItemRef(mainHand->GetEntry()) + ")";
+            }
+
             verdict = ItemVerdict::EmptySlot;
             return " | fills a slot that is empty now";
         }
@@ -3122,13 +3315,15 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
 
     float const score = scorer.Score(proto);
     char const* const random = proto.RandomProperty || proto.RandomSuffix ? ", its random stats not counted" : "";
+    // Better by more than a rounding: "score 0 against 0" is not an upgrade.
+    bool const better = score > worstScore * 1.02f && score - worstScore >= 0.5f;
     verdict = usable == EQUIP_ERR_CANT_EQUIP_LEVEL_I ? ItemVerdict::LevelLow
-            : score > worstScore * 1.02f ? ItemVerdict::Upgrade : ItemVerdict::NotUpgrade;
+            : better ? ItemVerdict::Upgrade : ItemVerdict::NotUpgrade;
     if (usable == EQUIP_ERR_CANT_EQUIP_LEVEL_I)
         return Acore::StringFormat(" | level too low to wear it yet; score {:.0f} against {:.0f} for the worn {}{}",
             score, worstScore, ItemRef(worst->GetEntry()), random);
 
-    if (score > worstScore * 1.02f)
+    if (better)
         return Acore::StringFormat(" | UPGRADE: score {:.0f} against {:.0f} for the worn {}{}", score, worstScore,
             ItemRef(worst->GetEntry()), random);
 
@@ -3280,6 +3475,7 @@ std::string ShortSource(ItemTemplate const& proto, Player* player);
 // lookups write about it): a vendor sells it, a recipe makes it, a creature or chest drops it, or
 // a quest the character can still take rewards it.
 bool ObtainableNow(Player* player, ItemTemplate const& proto);
+bool OnlyFromOthersQuests(Player* player, ItemTemplate const& proto);
 
 // The character's gear as a whole: for every slot, the best item within reach that beats what is
 // worn there, the biggest gain first. One pass over the items, so "what should I upgrade" is not
@@ -3432,7 +3628,7 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
 
         // Many quest rewards carry no level requirement, yet come from quests far above the player.
         // Item level tracks the content an item is from, so use it to leave those out.
-        if (usable && !proto.RequiredLevel && proto.ItemLevel > levelCap + NoRequirementItemLevelMargin)
+        if (usable && proto.RequiredLevel <= 1 && proto.ItemLevel > levelCap + NoRequirementItemLevelMargin)
             continue;
 
         if (!category.empty() && category != Normalize(CategoryName(proto.Class)))
@@ -3459,7 +3655,8 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             // A weapon the class can learn but has not trained yet still counts: it says so.
             InventoryResult const result = player->CanUseItem(&proto);
             if (!ClassUses(player, proto, false)
-                || (result != EQUIP_ERR_OK && result != EQUIP_ERR_CANT_EQUIP_LEVEL_I && ClassUses(player, proto)))
+                || (result != EQUIP_ERR_OK && result != EQUIP_ERR_CANT_EQUIP_LEVEL_I && ClassUses(player, proto))
+                || OnlyFromOthersQuests(player, proto))
                 continue;
         }
 
@@ -3726,8 +3923,10 @@ std::map<uint32, Drop> CollectDrops(SourceIndex const& index, LootKind kind, uin
 std::string ChanceText(Drop const& drop)
 {
     std::string out = drop.Shared
-        ? Acore::StringFormat("one of several items in a shared loot table that is rolled {:.3g}% of the time",
-              drop.Chance)
+        ? (drop.Chance >= 0.05f
+              ? Acore::StringFormat("one of several items in a shared loot table that is rolled {:.3g}% of the time, "
+                                    "so its own chance is a small part of that", drop.Chance)
+              : std::string("one of many items in a shared loot table that is rarely rolled: a very small chance"))
         : drop.Chance > 0.0f ? Acore::StringFormat("{:.3g}% chance", drop.Chance)
         : std::string("equal share of a loot group");
     if (drop.Quest)
@@ -3772,11 +3971,24 @@ std::string CreatureSources(SourceIndex const& index, LootKind kind, char const*
     });
 
     bool const worldDrop = sources.size() > WorldDropCreatures;
+    // Of the many creatures of a world drop, the ones worth naming can be found and fought: they
+    // have a place in the world and are not the character's own guards.
+    if (worldDrop)
+        std::stable_partition(sources.begin(), sources.end(), [](auto const& source)
+        {
+            FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(source.second->faction);
+            FactionTemplateEntry const* own = ActivePlayer ? ActivePlayer->GetFactionTemplateEntry() : nullptr;
+            return HasSpawn(source.second->Entry) && !(faction && own && faction->IsFriendlyTo(*own))
+                && source.second->rank == CREATURE_ELITE_NORMAL
+                && (!ActivePlayer || source.second->maxlevel <= ActivePlayer->GetLevel() + 3);
+        });
+
     std::size_t const listed = std::min(sources.size(), worldDrop ? WorldDropExamples : MaxSourcesListed);
     std::string out = Acore::StringFormat("{} ({} creatures):\n", title, sources.size());
     if (worldDrop)
         out += Acore::StringFormat("- This is a world drop: {} different creatures of level {}-{} can yield it, so "
-                                   "no single one is worth farming. The {} best:\n", sources.size(), lowest, highest,
+                                   "no single one is worth farming. The {} best, those the character can find and fight at its level "
+                                   "first:\n", sources.size(), lowest, highest,
                                    listed);
 
     for (std::size_t i = 0; i < listed; ++i)
@@ -3789,7 +4001,8 @@ std::string CreatureSources(SourceIndex const& index, LootKind kind, char const*
             LevelText(creature), location.empty() ? "no fixed spawn" : location, ChanceText(drop),
             SourceRow(Parts({ place.Way, Acore::StringFormat("[[npc:{}]]", creature.Entry),
                 Dim("level " + LevelText(creature)), place.Where,
-                drop.Chance > 0.0f ? Dim(Acore::StringFormat("{:.3g}%", drop.Chance)) : std::string() })));
+                drop.Shared ? Dim("shared table")
+                    : drop.Chance > 0.0f ? Dim(Acore::StringFormat("{:.3g}%", drop.Chance)) : std::string() })));
     }
 
     if (!worldDrop)
@@ -3954,6 +4167,34 @@ std::string VendorSources(ItemTemplate const& proto)
 
 // With a player, each quest also says where the character stands on it, so "has the quest" is not
 // mistaken for "has the item", and a reward of a finished quest is not offered again.
+// An item that comes only from quests of other classes or races: a warlock's Plagueheart Robe carries
+// no class limit itself, but only a warlock can get it.
+bool OnlyFromOthersQuests(Player* player, ItemTemplate const& proto)
+{
+    auto const quests = QuestsByItem().find(proto.ItemId);
+    if (quests == QuestsByItem().end() || quests->second.empty())
+        return false;
+
+    for (uint32 const questId : quests->second)
+    {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (quest && player->SatisfyQuestClass(quest, false) && player->SatisfyQuestRace(quest, false))
+            return false;
+    }
+
+    SourceIndex const& index = Sources();
+    if (VendorsByItem().count(proto.ItemId) || index.CraftedBy.count(proto.ItemId))
+        return false;
+
+    std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
+    for (LootKind const kind : { LOOT_KIND_CREATURE, LOOT_KIND_GAMEOBJECT })
+        for (auto const& [lootId, drop] : CollectDrops(index, kind, proto.ItemId, references))
+            if (index.Owners[kind].count(lootId))
+                return false;
+
+    return true;
+}
+
 bool ObtainableNow(Player* player, ItemTemplate const& proto)
 {
     if (VendorsByItem().count(proto.ItemId))
@@ -4216,7 +4457,8 @@ std::string ItemSources(Player* player, std::string_view query)
 
         std::vector<NameMatch> matches;
         for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
-            MatchName(proto.Name1, lowered, entry, matches);
+            if (!IsPlaceholderName(ToLower(proto.Name1)))
+                MatchName(proto.Name1, lowered, entry, matches);
 
         if (matches.empty())
             return NameMiss("item", query);
@@ -4353,13 +4595,79 @@ SpawnsByEntry const& ObjectSpawns()
     return spawns;
 }
 
+// A point whose own zone has no map of its own (the grounds in front of Maraudon, the Temple of
+// Atal'Hakkar, Blackrock Mountain) is shown on the map of the zone around it: `zoneId` becomes that
+// zone, and the name of the mapless zone is returned, to be shown as the part of it.
+std::string SurroundingZone(uint32 map, float x, float y, uint32& zoneId)
+{
+    if (!IsOpenWorldMap(map) || !ZoneCoordinates(zoneId, x, y).empty())
+        return {};
+
+    AreaTableEntry const* best = nullptr;
+    float bestSize = 0.0f;
+    for (uint32 i = 0; i < sAreaTableStore.GetNumRows(); ++i)
+    {
+        AreaTableEntry const* entry = sAreaTableStore.LookupEntry(i);
+        if (!entry || entry->zone || entry->mapid != map || entry->ID == zoneId || !entry->area_name[LOCALE_enUS])
+            continue;
+
+        float x1 = 0.0f, y1 = 0.0f, x2 = 100.0f, y2 = 100.0f;
+        Zone2MapCoordinates(x1, y1, entry->ID);
+        Zone2MapCoordinates(x2, y2, entry->ID);
+        if ((x1 == 0.0f && y1 == 0.0f) || x < std::min(x1, x2) || x > std::max(x1, x2) || y < std::min(y1, y2)
+            || y > std::max(y1, y2))
+            continue;
+
+        float const size = std::fabs(x1 - x2) * std::fabs(y1 - y2);
+        if (!best || size < bestSize)
+        {
+            best = entry;
+            bestSize = size;
+        }
+    }
+
+    if (!best)
+        return {};
+
+    std::string part = AreaName(zoneId);
+    zoneId = best->ID;
+    return part;
+}
+
+std::string PlaceText(SpawnPoint const& point);
+std::string DistanceText(Player* player, SpawnPoint const& point);
+
+// "; 42 spawn points, the nearest to the character at Silithus (Staghelm Point) [[loc:..]], 3893 yards
+// west": the places listed for an object are the first few in the data, not the nearest.
+std::string NearestObjectText(Player* player, uint32 entry)
+{
+    auto const found = ObjectSpawns().find(entry);
+    if (!player || found == ObjectSpawns().end() || found->second.size() < 2)
+        return {};
+
+    SpawnPoint const* nearest = nullptr;
+    float best = 1.0e9f;
+    for (SpawnPoint const& point : found->second)
+        if (point.Map == player->GetMapId())
+            if (float const distance = player->GetDistance(point.X, point.Y, point.Z); distance < best)
+            {
+                best = distance;
+                nearest = &point;
+            }
+
+    return Acore::StringFormat("; {} spawn points in all{}", found->second.size(),
+        nearest ? ", the nearest to the character at " + PlaceText(*nearest) + DistanceText(player, *nearest)
+                : std::string(", none on the character's continent"));
+}
+
 // "Zone (Area) [[loc:...]]" for a point in the open world.
 std::string PlaceText(SpawnPoint const& point)
 {
     uint32 zoneId = 0;
     uint32 areaId = 0;
     sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, point.Map, point.X, point.Y, point.Z);
-    std::string place = PlaceName(point.Map, zoneId, areaId);
+    std::string const part = SurroundingZone(point.Map, point.X, point.Y, zoneId);
+    std::string place = part.empty() ? PlaceName(point.Map, zoneId, areaId) : AreaName(zoneId) + " (" + part + ")";
 
     return place + ZoneCoordinates(zoneId, point.X, point.Y);
 }
@@ -4472,7 +4780,8 @@ std::string DistanceText(Player* player, SpawnPoint const& point)
 // and sets a waypoint on a click. A point without a position on a zone map (inside a dungeon)
 // gets the coordinates 0:0: the same [>] and tooltip, with nothing to click. Nothing for a point
 // in no known zone: the row then says the distance in words (see Where).
-std::string NearbyPlace(uint32 zoneId, uint32 areaId, float x, float y, float distance, char const* direction)
+std::string NearbyPlace(uint32 zoneId, uint32 areaId, float x, float y, float distance, char const* direction,
+    std::string const& part)
 {
     std::string const plain = Acore::StringFormat("{:.0f} yd {}", distance, ShortDirection(direction));
     std::string const zone = AreaName(zoneId);
@@ -4480,7 +4789,7 @@ std::string NearbyPlace(uint32 zoneId, uint32 areaId, float x, float y, float di
         return {};
 
     std::string label = ">" + plain + ";";
-    std::string const area = AreaName(areaId);
+    std::string const area = part.empty() ? AreaName(areaId) : part;
     if (area != zone)
         for (char const c : area)
             if (label.size() < MaxPlaceLabelBytes && c != ':' && c != ';' && c != '[' && c != ']' && c != '^'
@@ -4503,8 +4812,9 @@ std::string Waypoint(Player* player, SpawnPoint const& point)
     uint32 zoneId = 0;
     uint32 areaId = 0;
     sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, point.Map, point.X, point.Y, point.Z);
+    std::string const part = SurroundingZone(point.Map, point.X, point.Y, zoneId);
     return NearbyPlace(zoneId, areaId, point.X, point.Y, player->GetDistance(point.X, point.Y, point.Z),
-        CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY()));
+        CompassDirection(point.X - player->GetPositionX(), point.Y - player->GetPositionY()), part);
 }
 
 // The "where" part of a row. On the player's map the waypoint in front of the row says it, so
@@ -4523,8 +4833,19 @@ std::string Where(Player* player, SpawnPoint const& point)
     if (marker == std::string::npos)
         return Dim(place);
 
+    // A name too long for the label keeps the part of the zone, which says more than the zone:
+    // "Grom'gol Base Camp", not "Stranglethorn Vale (Grom'gol Base Camp" cut before its bracket.
+    std::string name = place.substr(0, marker);
+    if (name.size() > MaxPlaceLabelBytes && name.back() == ')')
+        if (std::size_t const open = name.find(" ("); open != std::string::npos)
+        {
+            // The shorter of the two: the zone when its part has the long name.
+            std::string const part = name.substr(open + 2, name.size() - open - 3);
+            name = part.size() <= open ? part : name.substr(0, open);
+        }
+
     std::string label;
-    for (char const c : place.substr(0, std::min(marker, MaxPlaceLabelBytes)))
+    for (char const c : name.substr(0, MaxPlaceLabelBytes))
         if (c != ':' && c != '[' && c != ']' && c != '^' && c != '|' && c != '\n')
             label += c;
 
@@ -4938,15 +5259,38 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
     if (offers.empty())
     {
         std::vector<std::pair<uint32, Offer>> rest(others.begin(), others.end());
-        std::sort(rest.begin(), rest.end(), [player](auto const& left, auto const& right)
+        // What the character will be able to take soonest comes first, what is never for it last:
+        // only the first few can be shown, and a list by level alone began with other classes' quests.
+        auto const rank = [player, &hostileOnly](uint32 questId)
         {
+            Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+            switch (StageOf(player, *quest))
+            {
+                case QuestStage::NeedsLevel:   return 0;
+                case QuestStage::NeedsEarlier: return 1;
+                case QuestStage::Available:    return hostileOnly.count(questId) ? 6 : 2; // too low to give experience
+                case QuestStage::EventAway:
+                case QuestStage::Other:        return 3;
+                case QuestStage::Done:         return 4;
+                case QuestStage::WrongClass:   return 7;
+                default:                       return 5;
+            }
+        };
+        std::sort(rest.begin(), rest.end(), [player, &rank](auto const& left, auto const& right)
+        {
+            int const ra = rank(left.first);
+            int const rb = rank(right.first);
+            if (ra != rb)
+                return ra < rb;
+
             int32 const a = player->GetQuestLevel(sObjectMgr->GetQuestTemplate(left.first));
             int32 const b = player->GetQuestLevel(sObjectMgr->GetQuestTemplate(right.first));
             return a != b ? a < b : left.second.Distance < right.second.Distance;
         });
 
-        std::string out = Acore::StringFormat("No quest {} can be taken by the character right now. These {} are "
-            "given there all the same, lowest level first{}; each line says why it is not for the character now:\n",
+        std::string out = Acore::StringFormat("No quest {} is offered to the character right now: none there fits "
+            "its level, side and class and is still open. These {} are given there all the same{}, the ones it can "
+            "take soonest first and the ones never for it last; each line says why it is not for the character now:\n",
             where, rest.size(),
             rest.size() > MaxQuestsListed ? Acore::StringFormat(" (the first {})", MaxQuestsListed) : std::string());
         std::unordered_set<std::string> titles;
@@ -4965,7 +5309,7 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
             std::string status = StageStatus(player, *quest, done, open);
             QuestStage const at = StageOf(player, *quest);
             std::string part = at == QuestStage::Done ? Dim("done") : InLog(at) ? Warn("in your log")
-                : at == QuestStage::WrongClass ? Bad("not for your class")
+                : at == QuestStage::WrongClass ? NotForPart(player, *quest)
                 : at == QuestStage::NeedsLevel || at == QuestStage::NeedsEarlier ? StagePart(at, *quest)
                 : Warn("not now");
             if (at == QuestStage::Available)
@@ -4988,7 +5332,8 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
             out += Acore::StringFormat("- quest:{} {} (level {}) from {}, {} - {}{}\n", rest[i].first, quest->GetTitle(),
                 QuestLevelText(player, *quest), giver, PlaceText(offer.Where), status,
                 DisplayRow(Parts({ Waypoint(player, offer.Where), Acore::StringFormat("[[quest:{}]]", rest[i].first),
-                    offer.Object ? Dim("object") : Acore::StringFormat("[[npc:{}]]", offer.Giver),
+                    offer.Object ? Acore::StringFormat("[[object:{}]]", offer.Giver)
+                                 : Acore::StringFormat("[[npc:{}]]", offer.Giver),
                     Where(player, offer.Where), part })));
         }
 
@@ -5089,15 +5434,51 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
 
         // "Usable" only rules out gear the character can never wear; materials and the like stay.
         InventoryResult const usable = player->CanUseItem(proto);
-        if (usableOnly && !EquipSlotsFor(proto->InventoryType).empty() && usable != EQUIP_ERR_OK
-            && usable != EQUIP_ERR_CANT_EQUIP_LEVEL_I)
+        if (usableOnly && !EquipSlotsFor(proto->InventoryType).empty()
+            && ((usable != EQUIP_ERR_OK && usable != EQUIP_ERR_CANT_EQUIP_LEVEL_I) || !ClassUses(player, *proto, false)))
             continue;
 
         items.emplace_back(proto, drop);
     }
 
-    std::sort(items.begin(), items.end(), [](auto const& left, auto const& right)
+    // What the character gains from comes first, what it can never use last: the entries that can
+    // be shown are the first few, and a list by quality gave them to epics for other classes.
+    std::unordered_map<uint32, std::pair<ItemVerdict, std::string>> notes;
+    for (auto const& [proto, drop] : items)
     {
+        ItemVerdict judged = ItemVerdict::None;
+        std::string note = UpgradeNote(player, scorer, *proto, &judged);
+        notes[proto->ItemId] = { judged, std::move(note) };
+    }
+
+    auto const rank = [&notes](ItemTemplate const* proto, Drop const& drop)
+    {
+        switch (notes[proto->ItemId].first)
+        {
+            case ItemVerdict::Upgrade:
+            case ItemVerdict::EmptySlot:  return 0;
+            case ItemVerdict::None:       return drop.Quest ? 1 : drop.Shared ? 4 : 2;
+            case ItemVerdict::LevelLow:   return 3;
+            case ItemVerdict::NotUpgrade:
+            case ItemVerdict::Worn:       return 5;
+            case ItemVerdict::Untrained:  return 6;
+            default:                      return 7;
+        }
+    };
+
+    std::sort(items.begin(), items.end(), [&rank](auto const& left, auto const& right)
+    {
+        int const a = rank(left.first, left.second);
+        int const b = rank(right.first, right.second);
+        if (a != b)
+            return a < b;
+
+        if (left.second.Shared != right.second.Shared)
+            return !left.second.Shared;
+
+        if (left.second.Chance != right.second.Chance)
+            return left.second.Chance > right.second.Chance;
+
         if (left.first->Quality != right.first->Quality)
             return left.first->Quality > right.first->Quality;
 
@@ -5110,15 +5491,15 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
     std::string out;
     for (std::size_t i = 0; i < std::min(items.size(), limit); ++i)
     {
-        ItemVerdict judged = ItemVerdict::None;
-        std::string const note = UpgradeNote(player, scorer, *items[i].first, &judged);
+        ItemVerdict const judged = notes[items[i].first->ItemId].first;
+        std::string const note = notes[items[i].first->ItemId].second;
         char const* const verdict = ShortVerdict(judged);
         // The row gets the chance in a few words: the sentence for the model is too long for one.
         Drop const& drop = items[i].second;
         std::string const chance = ChanceText(drop);
-        std::string shortChance = drop.Chance > 0.0f ? Acore::StringFormat("{:.3g}%", drop.Chance) : std::string();
-        if (drop.Shared)
-            shortChance += shortChance.empty() ? "shared table" : ", shared table";
+        // An item of a shared table has no chance of its own to show: the table's would read as its.
+        std::string shortChance = drop.Shared ? std::string("shared table")
+            : drop.Chance > 0.0f ? Acore::StringFormat("{:.3g}%", drop.Chance) : std::string();
 
         if (drop.Quest)
             shortChance += shortChance.empty() ? "quest only" : ", quest only";
@@ -5893,7 +6274,9 @@ std::string ShipLines(Player* player, std::function<bool(ShipRoute::Stop const&)
 
 // The flights to take from the discovered point nearest to the player to the point called `to`,
 // over points the character has discovered: the same connections the flight master's map offers.
-std::string FlightRoute(Player* player, std::string const& to)
+bool InTaxiNetwork(TaxiNodesEntry const& node);
+
+std::string FlightRoute(Player* player, std::string const& to, bool* crossing = nullptr)
 {
     uint32 const side = player->GetTeamId() == TEAM_ALLIANCE ? 1 : 0;
     auto const usable = [side](TaxiNodesEntry const* node)
@@ -5924,6 +6307,49 @@ std::string FlightRoute(Player* player, std::string const& to)
         }
     }
 
+    // A continent by name ("Northrend", "Outland"): its flight point nearest to where a boat or a
+    // portal from elsewhere lands.
+    if (matches.empty())
+        for (uint32 const mapId : { 0u, 1u, 530u, 571u })
+        {
+            MapEntry const* map = sMapStore.LookupEntry(mapId);
+            if (!map || !map->name[LOCALE_enUS] || ToLower(map->name[LOCALE_enUS]) != wanted
+                || mapId == player->GetMapId())
+                continue;
+
+            auto const north = [mapId](float y) { return mapId != 530 || y > -3000.0f; };
+            std::vector<std::pair<float, float>> landings;
+            for (ShipRoute const& route : ShipRoutes())
+                for (ShipRoute::Stop const& stop : route.Stops)
+                    if (stop.Where.Map == mapId && north(stop.Where.Y))
+                        landings.emplace_back(stop.Where.X, stop.Where.Y);
+
+            for (auto const& [triggerId, teleport] : sObjectMgr->GetAllAreaTriggerTeleports())
+                if (AreaTrigger const* trigger = sObjectMgr->GetAreaTrigger(triggerId);
+                    trigger && teleport.target_mapId == mapId && trigger->map != mapId && IsOpenWorldMap(trigger->map))
+                    landings.emplace_back(teleport.target_X, teleport.target_Y);
+
+            TaxiNodesEntry const* best = nullptr;
+            float bestDistance = 0.0f;
+            for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
+            {
+                TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
+                if (!usable(node) || node->map_id != mapId || !north(node->y) || !InTaxiNetwork(*node)
+                    || FlightMasterAt(player, *node).empty())
+                    continue;
+
+                for (auto const& [x, y] : landings)
+                    if (float const distance = std::hypot(node->x - x, node->y - y); !best || distance < bestDistance)
+                    {
+                        best = node;
+                        bestDistance = distance;
+                    }
+            }
+
+            if (best)
+                matches.push_back(NameMatch{ best->ID, 0, 0 });
+        }
+
     if (matches.empty())
         return Miss(Acore::StringFormat("No flight point of the player's faction has \"{}\" in its name. Flight "
             "points are named after the town and its zone, for example \"Ironforge, Dun Morogh\"; call flight_paths "
@@ -5935,7 +6361,14 @@ std::string FlightRoute(Player* player, std::string const& to)
     std::sort(matches.begin(), matches.end());
     TaxiNodesEntry const* target = sTaxiNodesStore.LookupEntry(matches.front().Id);
     std::string out;
-    if (!player->m_taxi.IsTaximaskNodeKnown(target->ID))
+    if (target->map_id != player->GetMapId())
+    {
+        // Another continent: the crossing is worked out below, whatever is discovered over there.
+        if (!player->m_taxi.IsTaximaskNodeKnown(target->ID))
+            out = Acore::StringFormat("The character has not discovered the flight point {} yet. ",
+                target->name[LOCALE_enUS]);
+    }
+    else if (!player->m_taxi.IsTaximaskNodeKnown(target->ID))
     {
         // Fly to the discovered point closest to it and walk the rest.
         TaxiNodesEntry const* closest = nullptr;
@@ -5964,27 +6397,33 @@ std::string FlightRoute(Player* player, std::string const& to)
         if (AreaTableEntry const* zone = FindZone(to); zone && zone->mapid == player->GetMapId()
             && zone->area_name[LOCALE_enUS])
         {
-            float x1 = 0.0f;
-            float y1 = 0.0f;
-            float x2 = 100.0f;
-            float y2 = 100.0f;
-            Zone2MapCoordinates(x1, y1, zone->ID);
-            Zone2MapCoordinates(x2, y2, zone->ID);
-            if (x1 != 0.0f || y1 != 0.0f)
-            {
-                float const px = player->GetPositionX();
-                float const py = player->GetPositionY();
-                float const dx = std::max({ std::min(x1, x2) - px, px - std::max(x1, x2), 0.0f });
-                float const dy = std::max({ std::min(y1, y2) - py, py - std::max(y1, y2), 0.0f });
-                if (float const edge = std::hypot(dx, dy); edge <= best)
-                    return out + Acore::StringFormat("{} itself begins about {:.0f} yards {} of where the character "
-                        "stands, nearer than any discovered flight point would bring it: it is reached on foot from "
-                        "here. The tools cannot plan a route over the ground.{}\n", zone->area_name[LOCALE_enUS],
-                        edge, CompassDirection((x1 + x2) / 2 - px, (y1 + y2) / 2 - py),
-                        DisplayRow(Parts({ Acore::StringFormat("[[loc:{}:50.0:50.0:{}]]", zone->ID,
-                                               CleanName(zone->area_name[LOCALE_enUS], MaxPlaceLabelBytes)),
-                            Dim("next door, on foot"), Warn("flight point not discovered") })));
-            }
+            // How far the zone really is: the nearest creature that stands in it. (The rectangle of
+            // its map overlaps its neighbours and made Un'Goro begin 595 yards from Gadgetzan.)
+            float edge = 1.0e9f;
+            SpawnPoint const* nearest = nullptr;
+            for (auto const& [entry, points] : CreatureSpawns())
+                for (SpawnPoint const& point : points)
+                {
+                    if (point.Map != player->GetMapId() || !IsInZoneRectangle(zone->ID, point.X, point.Y))
+                        continue;
+
+                    float const distance = player->GetDistance(point.X, point.Y, point.Z);
+                    if (distance < edge
+                        && sMapMgr->GetZoneId(PHASEMASK_NORMAL, point.Map, point.X, point.Y, point.Z) == zone->ID)
+                    {
+                        edge = distance;
+                        nearest = &point;
+                    }
+                }
+
+            if (nearest && edge <= best)
+                return out + Acore::StringFormat("{} itself begins about {:.0f} yards {} of where the character "
+                    "stands, nearer than any discovered flight point would bring it: it is reached on foot from "
+                    "here. The tools cannot plan a route over the ground.{}\n", zone->area_name[LOCALE_enUS],
+                    edge, CompassDirection(nearest->X - player->GetPositionX(), nearest->Y - player->GetPositionY()),
+                    DisplayRow(Parts({ Waypoint(player, *nearest),
+                        Dim(CleanName(zone->area_name[LOCALE_enUS], MaxPlaceLabelBytes)),
+                        Dim("on foot"), Warn("flight point not discovered") })));
         }
 
         // Standing nearer to it than any flight point the character knows: flying would lead away.
@@ -6033,24 +6472,128 @@ std::string FlightRoute(Player* player, std::string const& to)
 
     if (!cameFrom.count(target->ID) && target->map_id != start->map_id)
     {
-        // Another continent: the boats and zeppelins that cross from this one to that one.
-        uint32 const here = start->map_id;
-        uint32 const there = target->map_id;
-        std::string const crossing = ShipLines(player,
-            [here](ShipRoute::Stop const& stop) { return stop.Where.Map == here; }, true,
-            [there, target](ShipRoute::Stop const& stop)
-            {
-                // Outland shares its map with the draenei and blood elf starting lands, far to the
-                // south of it: a boat to the Exodar is not a boat to Outland.
-                return stop.Where.Map == there && (there != 530 || (stop.Where.Y > -3000.0f) == (target->y > -3000.0f));
-            });
-        return out + Acore::StringFormat("{} is on another continent than the character ({}), so no flight goes there "
-            "directly. {}", target->name[LOCALE_enUS], start->name[LOCALE_enUS], crossing.empty()
-                ? std::string("No boat or zeppelin of the character's faction crosses between the two continents "
-                              "directly; it takes a portal, the Dark Portal, or a boat by way of a third continent.")
-                : "Boats and zeppelins that cross from the character's continent to that one (free): travel to the "
-                  "stop on this side (flight_paths with its name gives the flights), ride across, then fly on from "
-                  "the other side.\n" + crossing);
+        // Another continent: the way there over boats, zeppelins and portals, at most two of them,
+        // the shortest in all first. The model is given the legs, not a list of boats to pick from.
+        struct Edge
+        {
+            SpawnPoint  From, To;
+            std::string Name, FromLabel, ToLabel;
+        };
+
+        uint32 const hostileTeam = player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY;
+        std::vector<Edge> edges;
+        for (ShipRoute const& route : ShipRoutes())
+        {
+            if (std::any_of(route.Stops.begin(), route.Stops.end(), [hostileTeam, side](ShipRoute::Stop const& stop)
+                {
+                    if (stop.Town)
+                        return !stop.Sides[side];
+
+                    AreaTableEntry const* zone = sAreaTableStore.LookupEntry(stop.Zone);
+                    return zone && zone->team == hostileTeam;
+                }))
+                continue;
+
+            for (ShipRoute::Stop const& from : route.Stops)
+                for (ShipRoute::Stop const& to : route.Stops)
+                    if (from.Where.Map != to.Where.Map)
+                        edges.push_back({ from.Where, to.Where, route.Name, from.Label, to.Label });
+        }
+
+        // Portals one walks through in the open world (the Dark Portal).
+        for (auto const& [triggerId, teleport] : sObjectMgr->GetAllAreaTriggerTeleports())
+        {
+            AreaTrigger const* trigger = sObjectMgr->GetAreaTrigger(triggerId);
+            if (!trigger || trigger->map == teleport.target_mapId || !IsOpenWorldMap(trigger->map)
+                || !IsOpenWorldMap(teleport.target_mapId))
+                continue;
+
+            SpawnPoint const from{ trigger->map, trigger->x, trigger->y, trigger->z };
+            SpawnPoint const to{ teleport.target_mapId, teleport.target_X, teleport.target_Y, teleport.target_Z };
+            edges.push_back({ from, to, "the portal there", PlaceText(from), PlaceText(to) });
+        }
+
+        auto const span = [](SpawnPoint const& a, float x, float y) { return std::hypot(a.X - x, a.Y - y); };
+        // Outland shares its map with the draenei and blood elf starting lands, far to the south of
+        // it: a boat to the Exodar is not a way to Outland.
+        auto const lands = [target](Edge const& edge)
+        {
+            return edge.To.Map == target->map_id
+                && (target->map_id != 530 || (edge.To.Y > -3000.0f) == (target->y > -3000.0f));
+        };
+
+        struct Way
+        {
+            float                    Total;
+            std::vector<Edge const*> Legs;
+        };
+
+        std::vector<Way> ways;
+        float const px = player->GetPositionX();
+        float const py = player->GetPositionY();
+        for (Edge const& first : edges)
+        {
+            if (first.From.Map != player->GetMapId())
+                continue;
+
+            if (lands(first))
+                ways.push_back({ span(first.From, px, py) + span(first.To, target->x, target->y), { &first } });
+
+            for (Edge const& second : edges)
+                if (second.From.Map == first.To.Map && second.From.Map != player->GetMapId() && lands(second)
+                    && first.To.Map != target->map_id)
+                    ways.push_back({ span(first.From, px, py) + span(first.To, second.From.X, second.From.Y)
+                                         + span(second.To, target->x, target->y),
+                        { &first, &second } });
+        }
+
+        out += Acore::StringFormat("{} is on another continent than the character, so no flight goes there directly. ",
+            target->name[LOCALE_enUS]);
+        if (ways.empty())
+            return out + "The lookups know no boat, zeppelin or portal of the character's faction that leads there in "
+                         "one or two crossings. Say that; do not describe a route from memory.";
+
+        std::sort(ways.begin(), ways.end(), [](Way const& a, Way const& b)
+        {
+            return a.Legs.size() != b.Legs.size() ? a.Legs.size() < b.Legs.size() : a.Total < b.Total;
+        });
+        if (crossing)
+            *crossing = true;
+
+        Way const& way = ways.front();
+        out += Acore::StringFormat("The way there with the fewest crossings, and of those the shortest ({} crossing{}). "
+            "Give these steps in this order and no other route:\n", way.Legs.size(), way.Legs.size() > 1 ? "s" : "");
+        SpawnPoint at{ player->GetMapId(), px, py, player->GetPositionZ() };
+        int step = 0;
+        for (Edge const* leg : way.Legs)
+        {
+            std::string const fromTown(Trim(leg->FromLabel.substr(0, leg->FromLabel.find_first_of(",["))));
+            std::string const toTown(Trim(leg->ToLabel.substr(0, leg->ToLabel.find_first_of(",["))));
+            out += Acore::StringFormat("- step {}: go to {} ({:.0f} yards {}; flight_paths with to \"{}\" gives the "
+                "flights when it has a flight point), then take {} to {}{}\n", ++step, leg->FromLabel,
+                span(leg->From, at.X, at.Y), step == 1 ? "from the character" : "from where the last step ends",
+                fromTown, leg->Name, leg->ToLabel,
+                DisplayRow(Parts({ Waypoint(player, leg->From),
+                    leg->Name == "the portal there" ? std::string("Portal") : leg->Name,
+                    Dim(fromTown + " - " + toTown),
+                    leg->Name == "the portal there" ? std::string() : Dim("free") })));
+            at = leg->To;
+        }
+
+        float const rest = span(at, target->x, target->y);
+        if (rest < 300.0f)
+            out += Acore::StringFormat("- step {}: that is where {} is.\n", ++step, target->name[LOCALE_enUS]);
+        else if (player->m_taxi.IsTaximaskNodeKnown(target->ID))
+            out += Acore::StringFormat("- step {}: from there on to {}, {:.0f} yards in a straight line. The character "
+                "has discovered that flight point, so a flight master over there can fly it.\n", ++step,
+                target->name[LOCALE_enUS], rest);
+        else
+            out += Acore::StringFormat("- step {}: from there on to {}, {:.0f} yards in a straight line. The character "
+                "has NOT discovered that flight point, so it CANNOT fly there yet: that part is over the ground, which "
+                "the lookups cannot route. Say that it is not discovered; do not call it short and do not say "
+                "\"fly\".\n", ++step, target->name[LOCALE_enUS], rest);
+
+        return out;
     }
 
     if (!cameFrom.count(target->ID))
@@ -6101,17 +6644,38 @@ std::string FlightRoute(Player* player, std::string const& to)
         "known here.", hops.size(), Money(total)) + rows;
 }
 
+// The flight data also holds points nobody can fly to from a flight master: a developers' "Filming"
+// point at Goldshire, the start and end of quest flights. A real one is part of the taxi network and
+// has flights leaving it.
+bool InTaxiNetwork(TaxiNodesEntry const& node)
+{
+    if (!node.ID)
+        return false;
+
+    uint32 const maskField = (node.ID - 1) / 32;
+    auto const flights = sTaxiPathSetBySource.find(node.ID);
+    return maskField < TaxiMaskSize && (sTaxiNodesMask[maskField] & (1u << ((node.ID - 1) % 32)))
+        && flights != sTaxiPathSetBySource.end() && !flights->second.empty();
+}
+
 std::string FlightPaths(Player* player, nlohmann::json const& arguments)
 {
     if (std::string const to(Trim(StringArgument(arguments, "to"))); !to.empty())
     {
         // Boats and zeppelins that stop at the place asked for come with the flights: they are how
         // one gets between continents, and to places no flight reaches.
+        // A route over another continent already names its crossings; the ships are then left out.
         std::string const wanted = ToLower(to);
+        bool crossing = false;
+        std::string const flights = FlightRoute(player, to, &crossing);
+        if (crossing)
+            return flights;
+
+        bool const missed = LastLookupMissed;
         std::string const ships = ShipLines(player,
             [&wanted](ShipRoute::Stop const& stop) { return ContainsAllWords(stop.Search, wanted); }, true);
-        std::string const flights = FlightRoute(player, to);
-        if (ships.empty() || flights.find("cross from the character's continent") != std::string::npos)
+        LastLookupMissed = missed;
+        if (ships.empty())
             return flights;
 
         std::string const header = Acore::StringFormat("Boats and zeppelins that stop at \"{}\" (free, no flight "
@@ -6166,11 +6730,7 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
         // The flight data also holds points nobody can fly to from a flight master: a developers'
         // "Filming" point at Goldshire, the start and end of quest flights. A real one is part of
         // the taxi network, has flights leaving it and has a flight master standing at it.
-        uint32 const maskField = (node->ID - 1) / 32;
-        auto const flights = sTaxiPathSetBySource.find(node->ID);
-        if (entry.Master.empty() || !node->ID || maskField >= TaxiMaskSize
-            || !(sTaxiNodesMask[maskField] & (1u << ((node->ID - 1) % 32)))
-            || flights == sTaxiPathSetBySource.end() || flights->second.empty())
+        if (entry.Master.empty() || !InTaxiNetwork(*node))
             continue;
 
         // "Aerie Peak, The Hinterlands" -> "Aerie Peak": the zone is in the flight master's tooltip.
@@ -6190,9 +6750,12 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
                           zone->area_name[LOCALE_enUS])
                     : std::string("This continent has no flight point for the player's faction.");
 
+    // The ones still to discover first: they are what "which am I missing" asks for, and the known
+    // ones need no visit.
     std::sort(nodes.begin(), nodes.end());
+    std::stable_partition(nodes.begin(), nodes.end(), [](Node const& node) { return !node.Known; });
     std::string out = Acore::StringFormat("Flight points for the player's faction {}: {}, of which the character "
-        "has discovered {}. Closest first. A point must be visited on foot once before the character can fly to "
+        "has discovered {}. The ones not discovered yet first, each group closest first. A point must be visited on foot once before the character can fly to "
         "it. For how to fly somewhere call this tool again with \"to\"; do not guess which points connect. Link a "
         "flight point through its flight master.\n",
         zone ? Acore::StringFormat("in {}", zone->area_name[LOCALE_enUS]) : std::string("on this continent"),
@@ -6297,7 +6860,8 @@ std::string Reputation(Player* player, nlohmann::json const& arguments)
     // Items that ask for a standing with this faction.
     std::vector<std::pair<uint32, std::string>> rewards;
     for (auto const& [itemId, proto] : *sObjectMgr->GetItemTemplateStore())
-        if (proto.RequiredReputationFaction == faction->ID)
+        if (proto.RequiredReputationFaction == faction->ID && !IsPlaceholderName(ToLower(proto.Name1))
+            && proto.Class != ITEM_CLASS_QUEST)
             rewards.emplace_back(proto.RequiredReputationRank, Acore::StringFormat("- {}: {}{}{}\n",
                 RankName(proto.RequiredReputationRank), ItemBrief(proto),
                 proto.RequiredReputationRank <= rank ? " - standing reached" : "",
@@ -6628,6 +7192,9 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         bool operator<(Rare const& other) const { return std::tie(Level, Text) < std::tie(other.Level, other.Text); }
     };
 
+    // In the zone the character stands in the nearest come first ("rares near me"); for a zone
+    // elsewhere, the ones closest to its level.
+    bool const nearHere = zone->ID == player->GetZoneId();
     std::vector<Rare> rares;
     ItemScorer scorer(player);
     for (auto const& [entry, points] : CreatureSpawns())
@@ -6636,12 +7203,21 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         if (!creature || (creature->rank != CREATURE_ELITE_RARE && creature->rank != CREATURE_ELITE_RAREELITE))
             continue;
 
+        // The spawn point nearest to the character stands for the creature.
         SpawnPoint const* first = nullptr;
+        float nearest = 1.0e9f;
         std::size_t count = 0;
         for (SpawnPoint const& point : points)
             if (IsInZone(*zone, point))
             {
-                first = first ? first : &point;
+                float const distance = point.Map == player->GetMapId()
+                    ? player->GetDistance(point.X, point.Y, point.Z) : 1.0e8f;
+                if (!first || distance < nearest)
+                {
+                    first = &point;
+                    nearest = distance;
+                }
+
                 ++count;
             }
 
@@ -6694,7 +7270,7 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         // Closest to the character's level first: only the top of the list is shown.
         uint32 const fit = creature->minlevel > player->GetLevel() ? creature->minlevel - player->GetLevel()
                                                                    : player->GetLevel() - creature->minlevel;
-        rares.push_back({ fit, Acore::StringFormat("- {} - level {}, {}{}{}{}{}\n", NpcRef(entry),
+        rares.push_back({ nearHere ? static_cast<uint32>(nearest) : fit, Acore::StringFormat("- {} - level {}, {}{}{}{}{}\n", NpcRef(entry),
             LevelText(*creature) + LevelVersus(player, creature->minlevel, creature->maxlevel), PlaceText(*first),
             DistanceText(player, *first),
             count > 1 ? Acore::StringFormat(" ({} possible spawn points)", count) : std::string(),
@@ -6707,12 +7283,11 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
         return Acore::StringFormat("No rare creature has a spawn point in {}.", zone->area_name[LOCALE_enUS]);
 
     std::sort(rares.begin(), rares.end());
-    std::string out = Acore::StringFormat("Rare creatures with a spawn point in {} ({}), closest to the "
-        "character's level first. A rare "
+    std::string out = Acore::StringFormat("Rare creatures with a spawn point in {} ({}), {} first. A rare "
         "is often not up: after a kill it takes hours to return. Each line already names its best own drops and "
         "whether they are an upgrade; there is no need to call loot_table for each. When you mention a drop, copy "
         "its [[item:ID]] marker; never shorten the item's name into plain words.\n",
-        zone->area_name[LOCALE_enUS], rares.size());
+        zone->area_name[LOCALE_enUS], rares.size(), nearHere ? "nearest to the character" : "closest to the character's level");
     for (std::size_t i = 0; i < std::min(rares.size(), MaxRaresListed); ++i)
         out += rares[i].Text;
 
@@ -6880,7 +7455,7 @@ std::string StagePart(QuestStage stage, Quest const& quest)
         case QuestStage::InProgress:   return Warn("in progress");
         case QuestStage::Failed:       return Bad("failed");
         case QuestStage::Available:    return Good("available");
-        case QuestStage::WrongClass:   return Bad("cannot take");
+        case QuestStage::WrongClass:   return NotForPart(ActivePlayer, quest);
         case QuestStage::NeedsLevel:   return Warn(Acore::StringFormat("needs level {}", quest.GetMinLevel()));
         case QuestStage::NeedsEarlier: return Warn("an earlier stage comes first");
         default:                       return Warn("not yet");
@@ -6928,7 +7503,8 @@ std::string QuestChain(Player* player, std::string_view query)
 
         std::vector<NameMatch> matches;
         for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
-            MatchName(quest->GetTitle(), lowered, questId, matches);
+            if (!IsPlaceholderName(ToLower(quest->GetTitle())))
+                MatchName(quest->GetTitle(), lowered, questId, matches);
 
         if (matches.empty())
             return NameMiss("quest", query);
@@ -7172,6 +7748,8 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
     // question or a level range it is by level.
     bool const nearHere = Trim(StringArgument(arguments, "zone")).empty() && !minLevel && !maxLevel
         && zone->mapid == player->GetMapId();
+    // A zone named with nothing else asked ("what lives in Borean Tundra"): what it has most of first.
+    bool const common = !nearHere && !minLevel && !maxLevel && !tameable && family.empty();
 
     std::vector<Row> rows;
     for (auto const& [entry, points] : CreatureSpawns())
@@ -7233,8 +7811,10 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
         // With a level range asked for, lowest first; otherwise what fits the character best first.
         uint32 const fit = creature->minlevel > player->GetLevel() ? creature->minlevel - player->GetLevel()
                                                                    : player->GetLevel() - creature->minlevel;
-        rows.push_back({ nearestPoint ? static_cast<uint32>(nearestDistance) : minLevel || maxLevel ? creature->minlevel : fit,
-            Acore::StringFormat("- {} - level {}, {}{}, {} spawn points, most in {}{}\n",
+        rows.push_back({ nearestPoint ? static_cast<uint32>(nearestDistance)
+                             : minLevel || maxLevel ? creature->minlevel
+                             : common ? 1000000 - static_cast<uint32>(std::min<std::size_t>(count, 1000000)) : fit,
+            Acore::StringFormat("- {} - level {}, {}{}, {} spawn points, most in {}{}",
             NpcRef(entry), LevelText(*creature) + LevelVersus(player, creature->minlevel, creature->maxlevel),
             CreatureTypeName(creature->type),
             pet.empty() ? std::string()
@@ -7248,7 +7828,8 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
                   tameable || !family.empty() ? std::string() : Dim("level " + LevelText(*creature)),
                   pet.empty() || !family.empty() ? std::string() : Dim(pet.substr(0, pet.find(','))),
                   nearestPoint ? std::string()
-                      : LabelledPlace(zone->ID, places[busiest->first].X, places[busiest->first].Y, busiest->first) })) });
+                      : LabelledPlace(zone->ID, places[busiest->first].X, places[busiest->first].Y, busiest->first) }))
+            + "\n" });
     }
 
     std::string const range = minLevel || maxLevel
@@ -7275,7 +7856,8 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
     std::string out = Acore::StringFormat("Creatures{} in {} that the character can fight ({} kinds, {} first; "
         "the character is level {}). Use loot_table for what one drops.\n", range,
         zone->area_name[LOCALE_enUS], rows.size(),
-        nearHere ? "nearest" : minLevel || maxLevel ? "lowest level" : "closest to the character's level",
+        nearHere ? "nearest" : minLevel || maxLevel ? "lowest level" : common ? "most common"
+                                                                               : "closest to the character's level",
         player->GetLevel());
     for (std::size_t i = 0; i < std::min(rows.size(), MaxZoneCreatures); ++i)
         out += rows[i].Text;
@@ -7414,14 +7996,22 @@ std::string ZoneInfo(Player* player, nlohmann::json const& arguments)
             uint32 const middle = (range.Min + range.Max) / 2;
             uint32 const order = (here ? 0u : 1000u) + (middle > level ? middle - level : level - middle)
                 + (range.Max - range.Min > 15 ? 100u : 0u) + (current ? 200u : 0u);
-            found.emplace_back(order, Acore::StringFormat("- {} - levels {} to {}, {}, {}{}{}{}\n",
+            // How far the middle of its map is, so that "closest" is not a guess.
+            float cx = 50.0f, cy = 50.0f;
+            Zone2MapCoordinates(cx, cy, zoneId);
+            float const away = here && !current && (cx != 50.0f || cy != 50.0f)
+                ? std::hypot(cx - player->GetPositionX(), cy - player->GetPositionY()) : 0.0f;
+            found.emplace_back(order, Acore::StringFormat("- {} - levels {} to {}, {}, {}{}{}{}{}\n",
                 zone->area_name[LOCALE_enUS], range.Min, range.Max, TerritoryName(*zone), continent,
                 here ? " (the continent the character is on)" : "",
                 current ? "; the character is in this zone now" : "",
+                away > 0.0f ? Acore::StringFormat("; its middle is about {:.0f} yards away", away) : std::string(),
                 DisplayRow(Parts({ Acore::StringFormat("[[loc:{}:50.0:50.0:{}]]", zoneId,
                                        CleanName(zone->area_name[LOCALE_enUS], MaxPlaceLabelBytes)),
                     Dim(Acore::StringFormat("levels {}-{}", range.Min, range.Max)), Dim(TerritoryName(*zone)),
-                    current ? Dim("you are here") : here ? std::string() : Dim(continent) }))));
+                    current ? Dim("you are here") : here ? (away > 0.0f ? Dim(Acore::StringFormat("~{:.0f} yd", away))
+                                                                         : std::string())
+                                                         : Dim(continent) }))));
         }
 
         std::sort(found.begin(), found.end());
@@ -7437,7 +8027,8 @@ std::string ZoneInfo(Player* player, nlohmann::json const& arguments)
         std::string const list = fits(wantedLevel);
         return list.empty() ? Acore::StringFormat("No zone has areas of level {}.", wantedLevel)
                             : Acore::StringFormat("Zones with areas around level {} (levels are the ones the game "
-                                  "gives the zone's areas; use find_quests with a zone for what to do there):\n{}",
+                                  "gives the zone's areas; best fit first, not nearest first; use find_quests with a zone for "
+                                  "what to do there):\n{}",
                                   wantedLevel, list);
     }
 
@@ -7457,23 +8048,46 @@ std::string ZoneInfo(Player* player, nlohmann::json const& arguments)
             zone->area_name[LOCALE_enUS], placed ? "," : ".",
             placed ? ZoneCoordinates(zone->ID, point.X, point.Y) + DistanceText(player, point) + "." : std::string(),
             placed ? DisplayRow(Parts({ Waypoint(player, point),
-                         LabelledPlace(zone->ID, point.X, point.Y, named->area_name[LOCALE_enUS]),
+                         Waypoint(player, point).empty()
+                             ? LabelledPlace(zone->ID, point.X, point.Y, named->area_name[LOCALE_enUS])
+                             : Dim(named->area_name[LOCALE_enUS]),
                          Dim(std::string("part of ") + zone->area_name[LOCALE_enUS]) }))
                    : std::string());
+        if (named->ID == player->GetAreaId())
+            part += Acore::StringFormat("The character is standing in {} now.\n", named->area_name[LOCALE_enUS]);
     }
 
     auto const range = levels.find(zone->ID);
-    std::string out = part + Acore::StringFormat("{}: {}, {}.\n", zone->area_name[LOCALE_enUS],
+    MapEntry const* zoneMap = sMapStore.LookupEntry(zone->mapid);
+    std::string const continent = zoneMap && zoneMap->name[LOCALE_enUS] ? zoneMap->name[LOCALE_enUS] : "";
+    bool const sameContinent = zone->mapid == player->GetMapId();
+    bool const standingIn = zone->ID == player->GetZoneId();
+    std::string const versus = range == levels.end() ? std::string()
+        : range->second.Min > player->GetLevel() + 2
+            ? Acore::StringFormat(", above the character's level {}", player->GetLevel())
+        : range->second.Max + 2 < player->GetLevel()
+            ? Acore::StringFormat(", below the character's level {}", player->GetLevel()) : std::string();
+    std::string out = part + Acore::StringFormat("{}: {}{}, {}; it is on {}{}.{}\n", zone->area_name[LOCALE_enUS],
         range == levels.end() ? std::string("no level range (a city or a special area)")
                               : Acore::StringFormat("levels {} to {}", range->second.Min, range->second.Max),
-        TerritoryName(*zone));
+        versus, TerritoryName(*zone), continent.empty() ? std::string("an unknown continent") : continent,
+        standingIn ? ", and the character is in it now"
+            : sameContinent ? ", the continent the character is on"
+            : ", another continent than the character is on (flight_paths with to gives the way there)",
+        DisplayRow(Parts({ Acore::StringFormat("[[loc:{}:50.0:50.0:{}]]", zone->ID,
+                               CleanName(zone->area_name[LOCALE_enUS], MaxPlaceLabelBytes)),
+            range == levels.end() ? std::string()
+                                  : Dim(Acore::StringFormat("levels {}-{}", range->second.Min, range->second.Max)),
+            Dim(TerritoryName(*zone)),
+            standingIn ? Dim("you are here") : sameContinent ? std::string() : Dim(continent) })));
 
     std::string flights;
     uint32 const side = alliance ? 1 : 0;
     for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
     {
         TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
-        if (node && node->MountCreatureID[side] && node->name[LOCALE_enUS]
+        if (node && node->MountCreatureID[side] && node->name[LOCALE_enUS] && InTaxiNetwork(*node)
+            && !FlightMasterAt(player, *node).empty()
             && IsInZone(*zone, { node->map_id, node->x, node->y, node->z }))
             flights += Acore::StringFormat("{}{} ({})", flights.empty() ? "" : "; ", node->name[LOCALE_enUS],
                 player->m_taxi.IsTaximaskNodeKnown(node->ID) ? "known" : "not discovered");
@@ -7483,8 +8097,9 @@ std::string ZoneInfo(Player* player, nlohmann::json const& arguments)
     if (int32 const fishing = sObjectMgr->GetFishingBaseSkillLevel(zone->ID); fishing > 0)
         out += Acore::StringFormat("Fishing level: {}\n", fishing);
 
+    // Other zones only when none was asked about: a named zone is the answer, the rest is noise.
     uint32 const level = wantedLevel ? wantedLevel : player->GetLevel();
-    std::string const others = fits(level);
+    std::string const others = StringArgument(arguments, "zone").empty() || wantedLevel ? fits(level) : std::string();
     if (!others.empty())
         out += Acore::StringFormat("Zones with areas around level {}{}:\n{}", level,
             wantedLevel ? "" : " (the character's level)", others);
@@ -7733,6 +8348,33 @@ std::string LookupSpell(Player* player, std::string_view query)
 // profession_info
 // ---------------------------------------------------------------------------------------------
 
+// The skill a recipe needs before it can be learned: what a trainer asks for it, or the recipe item
+// that teaches it. The game's own table says 1 for most of them.
+uint32 RecipeSkill(SkillLineAbilityEntry const& ability)
+{
+    static std::unordered_map<uint32, uint32> const needed = []
+    {
+        std::unordered_map<uint32, uint32> out;
+        for (auto const& [entry, points] : CreatureSpawns())
+            if (Trainer::Trainer const* trainer = sObjectMgr->GetTrainer(entry))
+                for (Trainer::Spell const& spell : trainer->GetSpells())
+                    if (spell.ReqSkillRank)
+                        out.emplace(spell.SpellId, spell.ReqSkillRank);
+
+        for (auto const& [id, item] : *sObjectMgr->GetItemTemplateStore())
+            if (item.Class == ITEM_CLASS_RECIPE && item.RequiredSkillRank)
+                for (auto const& use : item.Spells)
+                    if (use.SpellId > 0 && use.SpellTrigger == ITEM_SPELLTRIGGER_LEARN_SPELL_ID)
+                        out.emplace(use.SpellId, item.RequiredSkillRank);
+
+        return out;
+    }();
+
+    auto const found = needed.find(ability.Spell);
+    return found != needed.end() ? found->second
+        : ability.MinSkillLineRank > 1 ? ability.MinSkillLineRank : ability.TrivialSkillLineRankLow;
+}
+
 std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
 {
     std::string const wanted = ToLower(Trim(StringArgument(arguments, "profession")));
@@ -7744,8 +8386,7 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
     for (auto const& [skillId, status] : player->GetSkillStatusMap())
     {
         SkillLineEntry const* skill = status.uState == SKILL_DELETED ? nullptr : sSkillLineStore.LookupEntry(skillId);
-        if (!skill || !skill->name[LOCALE_enUS] || (skill->categoryId != SKILL_CATEGORY_PROFESSION
-                                                    && skill->categoryId != SKILL_CATEGORY_SECONDARY))
+        if (!skill || !skill->name[LOCALE_enUS] || !IsProfessionSkill(skillId))
             continue;
 
         overview += Acore::StringFormat("- {} {}/{}\n", skill->name[LOCALE_enUS], player->GetPureSkillValue(skillId),
@@ -7760,8 +8401,7 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
         for (uint32 i = 0; i < sSkillLineStore.GetNumRows(); ++i)
         {
             SkillLineEntry const* skill = sSkillLineStore.LookupEntry(i);
-            if (!skill || !skill->name[LOCALE_enUS] || (skill->categoryId != SKILL_CATEGORY_PROFESSION
-                                                        && skill->categoryId != SKILL_CATEGORY_SECONDARY)
+            if (!skill || !skill->name[LOCALE_enUS] || !IsProfessionSkill(skill->id)
                 || ToLower(skill->name[LOCALE_enUS]).find(wanted) == std::string::npos)
                 continue;
 
@@ -7776,8 +8416,7 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
                 if (!info || !info->SpellName[LOCALE_enUS] || info->Reagent[0] <= 0)
                     continue;
 
-                uint32 const needs = ability->MinSkillLineRank > 1 ? ability->MinSkillLineRank
-                                                                   : ability->TrivialSkillLineRankLow;
+                uint32 const needs = RecipeSkill(*ability);
                 if (!at || needs <= at)
                     recipes.emplace_back(needs, ability->Spell);
             }
@@ -7828,6 +8467,7 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
     };
 
     std::vector<Recipe> known;
+    std::size_t learned = 0; // recipes the character knows, whatever is shown
     std::vector<std::pair<uint32, std::string>> unknown; // by skill needed
     for (uint32 i = 0; i < sSkillLineAbilityStore.GetNumRows(); ++i)
     {
@@ -7864,9 +8504,11 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
 
         if (!player->HasSpell(ability->Spell))
         {
-            if (ability->MinSkillLineRank <= value + 25)
-                unknown.emplace_back(ability->MinSkillLineRank, Acore::StringFormat(
-                    "- {} - not learned; needs skill {}\n", product, ability->MinSkillLineRank));
+            uint32 const needs = RecipeSkill(*ability);
+            std::string line = Acore::StringFormat("- {} - not learned; needs skill {}\n", product, needs);
+            if (needs <= value + 25 && std::none_of(unknown.begin(), unknown.end(),
+                    [&line](auto const& other) { return other.second == line; }))
+                unknown.emplace_back(needs, std::move(line));
 
             continue;
         }
@@ -7875,6 +8517,7 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
         uint32 const yellowAt = ability->TrivialSkillLineRankLow;
         uint32 const greyAt = ability->TrivialSkillLineRankHigh;
         int const order = value >= greyAt ? 3 : value >= (yellowAt + greyAt) / 2 ? 2 : value >= yellowAt ? 1 : 0;
+        ++learned;
         if ((show == "craftable" && !craftable) || (show == "skillups" && order == 3))
             continue;
 
@@ -7892,6 +8535,10 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
         "bags only, not the bank.\n", chosen->name[LOCALE_enUS], value, player->GetMaxSkillValue(chosen->id),
         known.size(), show == "craftable" ? " that can be made now" : show == "skillups" ? " that can still give "
         "skill points" : "");
+    if (known.empty() && learned)
+        out += Acore::StringFormat("The character has learned {} recipes of this profession, but {}.\n", learned,
+            show == "craftable" ? "has the materials for none of them in its bags" : "none of them gives skill points any more");
+
     for (std::size_t i = 0; i < std::min(known.size(), MaxRecipesListed); ++i)
         out += known[i].Line;
 
