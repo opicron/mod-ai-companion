@@ -44,6 +44,9 @@ bool DescribeCharacter(std::string const& name, GroupMember& out);
 // talents, location, gold, equipped gear, quest log, professions.
 // Reads live Player state, so world thread only.
 std::string BuildSnapshot(Player* player);
+
+// English name of a talent tree of a class, by tab page (0 to 2).
+char const* TreeName(unsigned char cls, unsigned char tab);
 }
 
 #endif

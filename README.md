@@ -102,7 +102,7 @@ Then type `/ai hello` in game.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (23 read-only tools)</summary>
+<summary><b>What it can look up</b> (24 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
@@ -116,7 +116,8 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `quest_chain` | The whole chain a quest belongs to, and where you are in it. |
 | `lookup_npc` | An NPC's level, role and location. |
 | `lookup_object` | Altars, chests and other objects a quest sends you to. |
-| `lookup_spell` | When a class spell is trained and what it costs, or that it is a talent. |
+| `lookup_spell` | When a spell is trained and what it costs (class spells, riding, flying, profession ranks), or that it is a talent. |
+| `talents` | The character's talent trees, what it can take now, and the next picks of a premade build (from mod-playerbots, when installed). |
 | `class_spells` | What your class trainer teaches now, next, or at a given level. |
 | `find_nearby` | The closest vendor, trainer, innkeeper and so on. |
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |

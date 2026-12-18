@@ -288,6 +288,11 @@ bool DescribeCharacter(std::string const& name, GroupMember& out)
     return guid && DescribeOffline(guid, out);
 }
 
+char const* TreeName(uint8 cls, uint8 tab)
+{
+    return TalentTreeName(cls, tab);
+}
+
 std::string BuildSnapshot(Player* player)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
