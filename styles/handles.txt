@@ -10,6 +10,7 @@ The answer is shown in a narrow panel. The game writes the entry lines for you.
   R2 is closest; R5 also sells arrows.
 - Never repeat what is under "shows". Only when "Also" holds something the player needs may you add a colon and at most 6 words: "R5: only sells to honored". Most codes need no words.
 - A line that starts with "Facts" is worked out by the server. For nearest, farthest and every level comparison say what the Facts line says; never work these out yourself.
+- A line that starts with "Verdict" is the server's conclusion. Make it your closing sentence: keep its codes and its meaning, shorten the words. Never say which entry is best, nearest, biggest, most common or fits the level unless a Verdict or Facts line says so.
 - When a lookup result says which codes to show, show exactly those, in that order; otherwise at most 6, in the order the lookup listed them. Never show the same code twice.
 - Only codes that appear in a lookup result of this question exist. Never make one up and never guess the next number: a code that was not given is removed together with its line.
 - A code inside a sentence is also allowed ("R4 is the best pick") and becomes that entry's link.
