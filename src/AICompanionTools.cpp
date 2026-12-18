@@ -1177,6 +1177,7 @@ struct RowPlace
     float       Distance = 1.0e9f; // to the nearest spawn on the character's map
 };
 RowPlace CreaturePlace(uint32 entry);
+bool HasSpawn(uint32 creatureEntry);
 RowPlace ObjectPlace(uint32 entry);
 
 // The first NPC a quest relation (who gives, who takes) names for a quest, or 0.
@@ -1291,7 +1292,7 @@ std::string LookupNpc(std::string_view query)
         std::size_t const before = titled.size();
         MatchName(creature.SubName, lowered, entry, titled);
         if (titled.size() > before)
-            if (RowPlace const place = CreaturePlace(entry); place.Way.empty() && place.Where.empty())
+            if (!HasSpawn(entry))
                 titled.pop_back();
     }
 
@@ -1465,20 +1466,32 @@ std::string SellersNearby(Player* player, std::string const& words)
     FactionTemplateEntry const* playerFaction = player->GetFactionTemplateEntry();
     std::map<uint32, Seller> sellers;
     std::size_t items = 0;
+    ItemTemplate const* otherSide = nullptr; // a matching item that only the other faction's vendors were seen selling
     for (auto const& [itemId, vendors] : VendorsByItem())
     {
         ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
         if (!proto || !ContainsAllWords(ToLower(proto->Name1), words))
             continue;
 
-        ++items;
+        bool sold = false;
         for (uint32 const entry : vendors)
         {
             CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
             FactionTemplateEntry const* faction =
                 creature ? sFactionTemplateStore.LookupEntry(creature->faction) : nullptr;
-            if (!creature || (faction && playerFaction && faction->IsHostileTo(*playerFaction)))
+            if (!creature)
                 continue;
+
+            if (faction && playerFaction && faction->IsHostileTo(*playerFaction))
+            {
+                otherSide = proto;
+                continue;
+            }
+
+            if (!sold)
+                ++items;
+
+            sold = true;
 
             Seller& seller = sellers[entry];
             ++seller.Matching;
@@ -1498,10 +1511,14 @@ std::string SellersNearby(Player* player, std::string const& words)
     {
         nlohmann::json byName = { { "role", "vendor" }, { "name", words } };
         std::string const named = FindNearby(player, byName);
-        if (!LastLookupMissed && named.find("No matching NPC") == std::string::npos)
+        if (!LastLookupMissed)
             return named;
 
         LastLookupMissed = false;
+        if (otherSide)
+            return Acore::StringFormat("item:{} {} is sold only by vendors of the other faction, who will not trade "
+                "with this character. Say that; item_sources lists its other sources.\n", otherSide->ItemId,
+                otherSide->Name1);
     }
 
     if (!items)
@@ -2634,7 +2651,7 @@ std::string GroupCheck(Player* player, LFGDungeonEntry const& dungeon)
             notes.push_back(member.Name + " has healer talents but is not in healer mode");
 
         std::string level = "level is fine";
-        if (member.Level + 2 < bossLevel)
+        if (member.Level + 3 < bossLevel)
         {
             level = Acore::StringFormat("{} levels below the bosses", bossLevel - member.Level);
             problems.push_back(Acore::StringFormat("{} is {} levels below the bosses", member.Name,
@@ -2708,7 +2725,8 @@ std::string LookupDungeon(Player* player, nlohmann::json const& arguments)
         if (!name.empty() && !ContainsAllWords(ToLower(dungeonName), name))
             continue;
 
-        if (level && (level < dungeon->MinLevel || level > dungeon->MaxLevel))
+        // A dungeon asked for by name is answered whatever the level.
+        if (level && name.empty() && (level < dungeon->MinLevel || level > dungeon->MaxLevel))
             continue;
 
         // For a level asked about, the dungeons made for that level come before raids whose wide
@@ -3947,8 +3965,15 @@ std::string CraftSources(SourceIndex const& index, uint32 itemId)
                 if (skill->name[LOCALE_enUS])
                     skillName = skill->name[LOCALE_enUS];
 
-        out += Acore::StringFormat("- spell \"{}\"{}\n", info->SpellName[LOCALE_enUS],
-            skillName.empty() ? "" : " (" + skillName + ")");
+        std::string reagents;
+        for (std::size_t i = 0; i < MAX_SPELL_REAGENTS; ++i)
+            if (info->Reagent[i] > 0 && info->ReagentCount[i])
+                if (ItemTemplate const* reagent = sObjectMgr->GetItemTemplate(info->Reagent[i]))
+                    reagents += Acore::StringFormat("{}{} item:{} {}", reagents.empty() ? "" : ", ",
+                        info->ReagentCount[i], reagent->ItemId, reagent->Name1);
+
+        out += Acore::StringFormat("- spell \"{}\"{}{}\n", info->SpellName[LOCALE_enUS],
+            skillName.empty() ? "" : " (" + skillName + ")", reagents.empty() ? "" : "; it takes " + reagents);
     }
 
     return out.empty() ? out : "Created by:\n" + out;
@@ -4022,7 +4047,10 @@ std::string SourceHint(ItemTemplate const& proto, Player* player)
         std::size_t const entryStart = titleEnd + 4;
         std::string entry = section.substr(entryStart, section.find('\n', entryStart) - entryStart);
         if (entry.size() > MaxSourceHintBytes)
-            entry = entry.substr(0, SafeCut(std::string_view(entry).substr(0, MaxSourceHintBytes))) + "...";
+        {
+            std::size_t const space = entry.rfind(' ', MaxSourceHintBytes);
+            entry = entry.substr(0, space == std::string::npos ? MaxSourceHintBytes : space) + "...";
+        }
 
         out += (out.empty() ? "" : "; ") + section.substr(0, titleEnd) + ": " + entry;
     }
@@ -4181,6 +4209,15 @@ bool IsOpenWorldMap(uint32 mapId)
 // Open-world placements of every creature / game object, by template entry. Built once.
 // Built again whenever the set of running world events changes: a holiday's spawns come and go
 // with it. (A reference taken before is only used within the same lookup, where nothing changes.)
+SpawnsByEntry const& CreatureSpawns();
+
+// True when the creature stands somewhere in the world now (event-only spawns count while their event runs).
+bool HasSpawn(uint32 creatureEntry)
+{
+    auto const spawns = CreatureSpawns().find(creatureEntry);
+    return spawns != CreatureSpawns().end() && !spawns->second.empty();
+}
+
 SpawnsByEntry const& CreatureSpawns()
 {
     static SpawnsByEntry spawns;
@@ -4495,14 +4532,24 @@ CreatureTemplate const* ResolveNpc(std::string_view query, Accept&& accept, char
     std::string const lowered = ToLower(query);
     if (lowered.size() < 3)
     {
-        problem = "Give an NPC id or at least three characters of its name.";
+        problem = Miss("Give an NPC id or at least three characters of its name.");
         return nullptr;
     }
 
     std::vector<NameMatch> matches;
+    std::vector<NameMatch> others; // found by name, but not a `what`
     for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
-        if (accept(creature))
-            MatchName(creature.Name, lowered, entry, matches);
+        MatchName(creature.Name, lowered, entry, accept(creature) ? matches : others);
+
+    if (matches.empty() && !others.empty())
+    {
+        std::size_t total = 0;
+        KeepBest(others, total);
+        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(others[0].Id);
+        problem = Acore::StringFormat("npc:{} {} exists, but it is not a {}. Say that; lookup_npc tells where it is.",
+            others[0].Id, creature ? creature->Name : std::string(query), what);
+        return nullptr;
+    }
 
     if (matches.empty())
     {
@@ -4949,7 +4996,9 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
             CollectLoot(index, LOOT_KIND_CREATURE, boss->lootid, false, 0.0f, 0, drops);
             std::string const lines = LootLines(player, scorer, drops, minQuality, usableOnly, MaxBossLootListed);
             out += Acore::StringFormat("- {}, level {}:\n{}", NpcRef(encounter->creditEntry), LevelText(*boss),
-                lines.empty() ? "  - nothing listed on the boss itself (the loot may be in a chest)\n" : lines);
+                !lines.empty() ? lines
+                : usableOnly && !drops.empty() ? "  - nothing here that the character can use\n"
+                : "  - nothing listed on the boss itself (the loot may be in a chest)\n");
         }
 
         return out;
@@ -4965,6 +5014,15 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
     std::map<uint32, Drop> drops;
     CollectLoot(index, LOOT_KIND_CREATURE, creature->lootid, false, 0.0f, 0, drops);
     std::string const lines = LootLines(player, scorer, drops, minQuality, usableOnly, MaxLootListed);
+    if (lines.empty() && usableOnly)
+    {
+        // Nothing the character can use: show what there is, and say so.
+        std::string const all = LootLines(player, scorer, drops, minQuality, false, MaxLootListed);
+        if (!all.empty())
+            return Acore::StringFormat("Loot of {}{}", NpcDetails(*creature), header) + all
+                + "None of this is usable by the character (see each verdict). Say that.\n";
+    }
+
     return Acore::StringFormat("Loot of {}{}", NpcDetails(*creature), header)
         + (lines.empty() ? "  - nothing of that quality\n" : lines);
 }
@@ -7376,7 +7434,7 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
             std::sort(recipes.begin(), recipes.end(), std::greater<>());
             std::string out = Acore::StringFormat("{} {}. This is what the profession makes"
                 "{} ({} recipes, highest skill first{}); not the character's own recipes:\n",
-                chosen ? "The character's skill is lower than asked about in" : "The character does not have",
+                chosen ? "The character has" : "The character does not have",
                 skill->name[LOCALE_enUS],
                 at ? Acore::StringFormat(" at skill {}", at) : std::string(), recipes.size(),
                 recipes.size() > MaxRecipesListed ? Acore::StringFormat(", the first {}", MaxRecipesListed) : std::string());
@@ -7640,6 +7698,59 @@ std::string PartyStatus(Player* player, nlohmann::json const& arguments)
 }
 
 // "Gear durability: 84% on average, worst piece 60%" for the character sheet.
+// What the character's class can wield and wear, for the character sheet: "can priests use swords"
+// and "can I wear plate" are otherwise answered from memory, and wrongly.
+std::string ProficiencyLine(Player* player)
+{
+    struct Kind { uint32 Class; uint32 SubClass; char const* Name; };
+    static constexpr std::array<Kind, 21> kinds =
+    { {
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_DAGGER, "daggers" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_SWORD, "one-handed swords" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_SWORD2, "two-handed swords" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_MACE, "one-handed maces" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_MACE2, "two-handed maces" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_AXE, "one-handed axes" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_AXE2, "two-handed axes" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_POLEARM, "polearms" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_STAFF, "staves" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_FIST, "fist weapons" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_BOW, "bows" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_GUN, "guns" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_CROSSBOW, "crossbows" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_THROWN, "thrown weapons" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_WAND, "wands" },
+        { ITEM_CLASS_ARMOR, ITEM_SUBCLASS_ARMOR_CLOTH, "cloth" },
+        { ITEM_CLASS_ARMOR, ITEM_SUBCLASS_ARMOR_LEATHER, "leather" },
+        { ITEM_CLASS_ARMOR, ITEM_SUBCLASS_ARMOR_MAIL, "mail" },
+        { ITEM_CLASS_ARMOR, ITEM_SUBCLASS_ARMOR_PLATE, "plate" },
+        { ITEM_CLASS_ARMOR, ITEM_SUBCLASS_ARMOR_SHIELD, "shields" },
+        { ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_FISHING_POLE, "" },
+    } };
+
+    std::string can, untrained, never;
+    auto const add = [](std::string& list, char const* name) { list += (list.empty() ? "" : ", ") + std::string(name); };
+    for (Kind const& kind : kinds)
+    {
+        if (!*kind.Name)
+            continue;
+
+        ItemTemplate proto{};
+        proto.Class = kind.Class;
+        proto.SubClass = kind.SubClass;
+        if (ClassUses(player, proto, true))
+            add(can, kind.Name);
+        else if (ClassUses(player, proto, false))
+            add(untrained, kind.Name);
+        else
+            add(never, kind.Name);
+    }
+
+    return "Can use (weapon and armor kinds): " + (can.empty() ? std::string("none") : can)
+        + (untrained.empty() ? "" : ". Not trained yet, a weapon master teaches them: " + untrained)
+        + (never.empty() ? "" : ". Not for this class at this level: " + never) + "\n";
+}
+
 std::string DurabilityLine(Player* player)
 {
     uint32 lowest = 0;
@@ -7698,7 +7809,7 @@ std::string QuestTurnIn(uint32_t questId)
 std::string const& ToolDefinitionsJson()
 {
     static std::string const definitions = R"JSON([
-{"type":"function","function":{"name":"list_inventory","description":"Items in the player's bags and/or bank, with counts; with sell true, what in the bags is not needed and can go to a vendor. Equipped gear is already in the character state. Use sell for 'what should I sell', 'what can I throw away', 'what do I not need'.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all"],"description":"Which storage to list."},"name":{"type":"string","description":"Optional: only items whose name contains this text."},"sell":{"type":"boolean","description":"List only what is safe to sell, judged by the server: junk, gear the character cannot use, gear worse than what it wears. Never judge this yourself from prices."}},"required":["location"]}}},
+{"type":"function","function":{"name":"list_inventory","description":"Items in the player's bags and/or bank, with counts; with sell true, what in the bags is not needed and can go to a vendor. Equipped gear is already in the character state. Use sell for 'what should I sell', 'what can I throw away', 'what do I not need'.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all"],"description":"Which storage to list."},"name":{"type":"string","description":"Optional: only items whose name contains this text."},"sell":{"type":"boolean","description":"List only what is safe to sell, judged by the server: junk, gear the character cannot use, gear worse than what it wears. Never judge this yourself from prices."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_item","description":"One item by name or id: what it is, where a usable item has to be used and what it does, and for gear whether it is an upgrade over what the character wears, scored by the server. Use it for 'what does X do', 'where do I use X', 'is X better than what I wear'; never judge stats yourself.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id. For several items at once separate them with a semicolon, at most 6."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot or type. With upgrades true and nothing else: the best upgrade for every gear slot at once; use that for 'what should I upgrade', 'is my gear ok', 'best upgrade for each slot', never one search per slot. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."},"upgrades":{"type":"boolean","description":"The character's gear as a whole: for each slot the best obtainable item that beats what is worn, biggest gain first. No other argument is needed."}},"required":[]}}},
 {"type":"function","function":{"name":"item_sources","description":"Where an item comes from: vendors, quest rewards, drops, containers, gathering and crafting. Use it for any 'where do I get' or 'how do I obtain' question.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Numeric item id (preferred, as in item:123) or the item's name. For several items at once separate them with a semicolon, at most 6: \"item:2756; item:2757\"."}},"required":["query"]}}},
@@ -7846,10 +7957,20 @@ std::string ExamplesFor(std::string const& directory, std::string const& questio
             i = end;
 
             // "quests" and "quest", "trains" and "train" are one word here.
+            // Two letters count only as dungeon shorthand ("zf", "st", "mc"), not as "is", "my", "to".
+            static constexpr std::array<std::string_view, 28> little =
+            {
+                "is", "do", "my", "in", "to", "of", "at", "me", "we", "it", "on", "or", "an", "as", "be", "by", "go",
+                "he", "if", "no", "so", "up", "us", "am", "im", "id", "ok", "hi"
+            };
+            if (std::find(common.begin(), common.end(), word) != common.end()
+                || (word.size() == 2 && std::find(little.begin(), little.end(), word) != little.end()))
+                continue;
+
             if (word.size() > 3 && word.back() == 's')
                 word.pop_back();
 
-            if (word.size() >= 3 && std::find(common.begin(), common.end(), word) == common.end()
+            if (word.size() >= 2 && std::find(common.begin(), common.end(), word) == common.end()
                 && std::find(out.begin(), out.end(), word) == out.end())
                 out.push_back(std::move(word));
         }
@@ -7870,11 +7991,20 @@ std::string ExamplesFor(std::string const& directory, std::string const& questio
             continue;
 
         std::vector<std::string> const example = words(std::string_view(line).substr(0, arrow));
+        // "where", "what" and the like count towards the score, but an example must share a word
+        // about the subject too: "where is the bank" is no model for "where is Thrall".
+        static constexpr std::array<std::string_view, 9> asking =
+            { "what", "where", "which", "who", "how", "when", "should", "would", "than" };
         std::size_t shared = 0;
+        bool subject = false;
         for (std::string const& word : example)
-            shared += std::find(asked.begin(), asked.end(), word) != asked.end();
+            if (std::find(asked.begin(), asked.end(), word) != asked.end())
+            {
+                ++shared;
+                subject = subject || std::find(asking.begin(), asking.end(), word) == asking.end();
+            }
 
-        if (shared)
+        if (shared && subject)
             scored.push_back({ static_cast<float>(shared) / std::sqrt(static_cast<float>(asked.size() * example.size())),
                                std::string(Trim(line)) });
     }

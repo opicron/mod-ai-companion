@@ -17,4 +17,4 @@ The answer is shown in a narrow panel. The game writes the entry lines for you.
 - List group members only when the question is about the group or one of them, each once.
 - Give only facts that came from a lookup or the character state.
 ---reminder---
-(When you have what you need, answer like this. A list: the codes first, one per line and nothing else on the line unless you know something it cannot show, at most 6; then exactly one closing sentence with the verdict. No sentence before the list. Not a list: one or two short sentences. No narration.)
+(When you have what you need, answer like this. A list: the codes first, one per line and nothing else on the line unless you know something it cannot show, at most 6; then one closing sentence with the verdict, unless one entry is the whole answer. No sentence before the list. Not a list: one or two short sentences. No narration.)

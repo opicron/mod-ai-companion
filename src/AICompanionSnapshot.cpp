@@ -8,6 +8,9 @@
 #include "CharacterCache.h"
 #include "DBCStores.h"
 #include "Group.h"
+#include "Guild.h"
+#include "GuildMgr.h"
+#include <ctime>
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "ObjectAccessor.h"
@@ -331,6 +334,40 @@ std::string BuildSnapshot(Player* player)
     uint32 const money = player->GetMoney();
     out += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);
     out += DurabilityLine(player);
+
+    if (uint32 const nextLevelXp = player->GetUInt32Value(PLAYER_NEXT_LEVEL_XP))
+    {
+        uint32 const xp = player->GetUInt32Value(PLAYER_XP);
+        out += Acore::StringFormat("Experience: {} of {} ({} to go to level {})\n", xp, nextLevelXp,
+            nextLevelXp > xp ? nextLevelXp - xp : 0, player->GetLevel() + 1);
+    }
+
+    // Not Player::GetGuildName(): it dereferences a null guild for a character that has none.
+    if (Guild const* guild = sGuildMgr->GetGuildById(player->GetGuildId()))
+        out += "Guild: " + guild->GetName() + "\n";
+    else
+        out += "Guild: none\n";
+
+    out += ProficiencyLine(player);
+    out += Acore::StringFormat("Stats: health {}, ", player->GetMaxHealth());
+    if (uint32 const mana = player->GetMaxPower(POWER_MANA))
+        out += Acore::StringFormat("mana {}, ", mana);
+
+    out += Acore::StringFormat("armor {}, strength {:.0f}, agility {:.0f}, stamina {:.0f}, intellect {:.0f}, "
+        "spirit {:.0f}, attack power {:.0f}, spell power {}, healing power {}\n", player->GetArmor(),
+        player->GetStat(STAT_STRENGTH), player->GetStat(STAT_AGILITY), player->GetStat(STAT_STAMINA),
+        player->GetStat(STAT_INTELLECT), player->GetStat(STAT_SPIRIT),
+        player->GetTotalAttackPowerValue(BASE_ATTACK), player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_MAGIC),
+        player->SpellBaseHealingBonusDone(SPELL_SCHOOL_MASK_MAGIC));
+
+    {
+        time_t const now = GameTime::GetGameTime().count();
+        tm local{};
+        localtime_r(&now, &local);
+        char text[40];
+        if (std::strftime(text, sizeof(text), "%H:%M, %A", &local))
+            out += std::string("Server time: ") + text + "\n";
+    }
 
     out += DescribeGroup(player);
     out += "Equipped gear:\n";

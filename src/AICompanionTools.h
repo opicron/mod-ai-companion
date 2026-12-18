@@ -73,6 +73,7 @@ std::string QuestTurnIn(uint32_t questId);
 // "Holidays running now: ... Next to start: ..." for the character sheet.
 std::string WorldEventsLine();
 std::string DurabilityLine(Player* player);
+std::string ProficiencyLine(Player* player);
 
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;

@@ -928,6 +928,12 @@ bool OnlyRepeats(std::string_view sentence, std::string_view rowText, std::strin
         if (std::isdigit(static_cast<unsigned char>(word.front())) && known.find(word) == std::string::npos)
             return false;
 
+        // A yes or a no is an answer however short it is.
+        static constexpr std::array<std::string_view, 9> verdict =
+            { "yes", "no", "not", "none", "never", "cannot", "can't", "don't", "doesn't" };
+        if (std::find(verdict.begin(), verdict.end(), word) != verdict.end())
+            return false;
+
         if (word.size() < 3 || std::find(filler.begin(), filler.end(), word) != filler.end())
             continue;
 
@@ -1890,6 +1896,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(!OnlyRepeats("Take The Maiden's Fancy from Ratchet; fly from Gadgetzan to Ratchet first.",
                    "The Maiden's Fancy  Ratchet - Booty Bay  boat or zeppelin, free", "how do I get to Booty Bay?"),
             "advice the entry does not carry is kept");
+        expect(!OnlyRepeats("No.", "[Dirge Quikcleave]  Gadgetzan, Tanaris  vendor", "does he repair?"),
+            "a bare no after one entry is kept");
+        expect(!OnlyRepeats("Yes, it is in Gadgetzan.", "[Dirge Quikcleave]  Gadgetzan, Tanaris", "is there a vendor?"),
+            "a yes after one entry is kept");
 
         // Rows written one handle a line come out in the order the lookup listed them.
         expect(SortHandleRuns("R5\nR2\nR9\nR2 is closest.") == "R2\nR5\nR9\nR2 is closest.",
