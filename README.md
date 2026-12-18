@@ -21,6 +21,14 @@ It works with the language model you choose: a hosted provider with an API key, 
 - **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it, and the server tidies every answer: no repeated names, no duplicate lines. When something is simply not in your server's data, the server says so itself instead of letting the model fill the gap.
 - **It looks, but does not touch.** It never sells, equips or abandons anything.
 
+## How it answers
+
+- **Your character first.** Answers fit your level, class, faction and position, and leave out what you have done or cannot use.
+- **Never an empty answer.** When nothing fits you, the lookup widens by itself and says so: "none of these is for you now", with the reason on each line.
+- **A named thing is always answered.** A finished quest, a raid boss, another class's quest, a holiday NPC: you get it, with why it is not for you now.
+- **The server decides, the model words it.** Rows, distances, levels and verdicts come from game data; the model picks the lookup and writes one closing sentence.
+- **One row, no summary.** When one entry is the answer, that is all you see.
+
 ## Examples
 
 Answers are short on purpose: one line per item, quest, NPC or party member, each starting with a link you can hover or click, then one sentence with the verdict. The screenshots below were taken in game with the recommended `handles` style, where the server writes the lines.
@@ -223,6 +231,18 @@ The `.conf.dist` file documents each one in full.
 - **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring and bots that travel with you. Without it, everything else still works.
 - **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
 - **Any model, fewer surprises.** A model that rejects `temperature` or `max_tokens` is handled automatically, reasoning in `<think>` tags is not shown, and failed calls are retried.
+
+<details>
+<summary><b>If you change a lookup</b></summary>
+
+- Filter only for "this character, now", and fall back to what exists when that leaves nothing.
+- Say why an entry is not for the character instead of dropping it, and give every listed entry a row.
+- Decide from game data, never from text a lookup wrote.
+- No new database queries: a failed query stops the world server. Use the data the server holds in memory.
+- When the model picks the wrong lookup, add a line to `styles/examples.txt` rather than another rule.
+- After a restart, run each new lookup with `.aicompanion tool - <tool> <json>` before trusting it.
+
+</details>
 
 <details>
 <summary><b>Tests</b></summary>

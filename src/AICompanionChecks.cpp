@@ -12,6 +12,7 @@ namespace AICompanion
 namespace
 {
 constexpr std::size_t MaxMarkerBytes = 200;
+constexpr std::size_t MaxHiddenLinesKept = 30;    // entries past the cut that stay in a lookup result as text without a code
 constexpr std::size_t MaxAnswerEntries = 8;       // the style asks for six; a group check with its requirements needs eight
 constexpr std::size_t MaxAnnouncementBytes = 80;  // a longer line says more than "let me check"
 constexpr std::size_t MaxNoteWords = 6;           // of the model's own words after a row
@@ -863,6 +864,15 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
             if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
                 rows.Hide(number);
 
+            // The entry stays as text, without its code: it cannot be shown as an entry, but the
+            // model can still say that it exists, count it, or name it in a sentence. Dropping the
+            // text made a raid's loot look like two items a boss.
+            if (hidden < MaxHiddenLinesKept)
+            {
+                out.append(line.substr(0, tag));
+                out += '\n';
+            }
+
             ++hidden;
             continue;
         }
@@ -872,10 +882,12 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     }
 
     if (hidden)
-        out += "(" + std::to_string(hidden) + (ranked && sections <= 1 ? " more entries rank lower and are not shown."
-                                                                        : " more entries are not shown.")
-            + " Answer from the ones above; if the player wants others, call the lookup again with narrower "
-              "arguments.)\n";
+        out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + " of the entries above have no code"
+            + (ranked && sections <= 1 ? ": they rank lower" : "")
+            + ". Only entries with a code can be shown as entries; the others may be counted or named in the sentence."
+            + (hidden > MaxHiddenLinesKept ? " " + std::to_string(hidden - MaxHiddenLinesKept) + " more are not listed."
+                                           : std::string())
+            + ")\n";
 
     return out;
 }
@@ -1787,8 +1799,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         listing += "- entry " + std::to_string(i) + ranked.Add("row " + std::to_string(i)) + "\n";
 
     std::string const kept = KeepTopRows(listing, 3, ranked);
-    expect(kept.find("entry 3") != std::string::npos && kept.find("entry 4") == std::string::npos
-        && kept.find("(2 more entries") != std::string::npos, "only the top entries are shown");
+    expect(kept.find("entry 3" + std::string(RowTag)) != std::string::npos
+        && kept.find("entry 4\n") != std::string::npos && kept.find("entry 4" + std::string(RowTag)) == std::string::npos
+        && kept.find("(2 of the entries above have no code") != std::string::npos,
+        "only the top entries keep their code; the rest stay as text");
     expect(ranked.Find(3) && !ranked.Find(4) && !ranked.Find(5), "rows that were not shown cannot be used");
     expect(ExpandRows("R4", ranked).empty(), "a withdrawn handle shows nothing");
 
@@ -1804,10 +1818,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     }
 
     std::string const perBoss = KeepTopRows(bosses, 6, sectioned);
-    expect(perBoss.find("drop 1.4") != std::string::npos && perBoss.find("drop 1.5") == std::string::npos
-        && perBoss.find("drop 3.4") != std::string::npos && perBoss.find("drop 3.5") == std::string::npos,
-        "three sections share twice the limit: four entries each");
-    expect(perBoss.find("(3 more entries are not shown") != std::string::npos, "the note counts what every section lost");
+    expect(perBoss.find("drop 1.4" + std::string(RowTag)) != std::string::npos
+        && perBoss.find("drop 1.5" + std::string(RowTag)) == std::string::npos && perBoss.find("drop 1.5\n") != std::string::npos
+        && perBoss.find("drop 3.4" + std::string(RowTag)) != std::string::npos
+        && perBoss.find("drop 3.5" + std::string(RowTag)) == std::string::npos,
+        "three sections share twice the limit: four entries with a code each, the fifth as text");
+    expect(perBoss.find("(3 of the entries above have no code") != std::string::npos,
+        "the note counts what every section lost");
     expect(sectioned.Find(14) && !sectioned.Find(15), "rows cut from a later section cannot be used");
 
     // A replay holds its recorded rows back until a result that carries them is handed out.
