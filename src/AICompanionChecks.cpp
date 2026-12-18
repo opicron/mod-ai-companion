@@ -924,6 +924,10 @@ bool OnlyRepeats(std::string_view sentence, std::string_view rowText, std::strin
         std::string_view const word = std::string_view(lowered).substr(i, end - i);
         i = end;
         anyWord = true;
+        // A number the entry does not show ("requires level 35", "costs 12 gold") is an answer.
+        if (std::isdigit(static_cast<unsigned char>(word.front())) && known.find(word) == std::string::npos)
+            return false;
+
         if (word.size() < 3 || std::find(filler.begin(), filler.end(), word) != filler.end())
             continue;
 
@@ -1880,6 +1884,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(OnlyRepeats("The Jintha'Alor Altar is at [The Hinterlands] in Jintha'Alor, The Hinterlands.",
                    "[Jintha'Alor Altar]  [The Hinterlands (Jintha'Alor)]", "where is jinta altar?"),
             "naming the entry's place again only repeats it");
+        expect(!OnlyRepeats("The Staff of Jordan requires level 35.", "[Staff of Jordan]  not an upgrade",
+                   "what level do i need for the Staff of Jordan"),
+            "a number the entry does not show is an answer");
         expect(!OnlyRepeats("Take The Maiden's Fancy from Ratchet; fly from Gadgetzan to Ratchet first.",
                    "The Maiden's Fancy  Ratchet - Booty Bay  boat or zeppelin, free", "how do I get to Booty Bay?"),
             "advice the entry does not carry is kept");

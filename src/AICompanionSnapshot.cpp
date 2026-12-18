@@ -2,6 +2,8 @@
 
 #include "AICompanionSnapshot.h"
 #include "AICompanionTools.h"
+#include "GameTime.h"
+#include "Bag.h"
 
 #include "CharacterCache.h"
 #include "DBCStores.h"
@@ -316,6 +318,8 @@ std::string BuildSnapshot(Player* player)
         out += " (this is where the player is right now)\n";
     }
 
+    out += WorldEventsLine();
+
     if (MapEntry const* map = sMapStore.LookupEntry(player->GetMapId()))
     {
         char const* mapName = map->name[locale] && *map->name[locale] ? map->name[locale] : map->name[LOCALE_enUS];
@@ -326,6 +330,7 @@ std::string BuildSnapshot(Player* player)
 
     uint32 const money = player->GetMoney();
     out += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);
+    out += DurabilityLine(player);
 
     out += DescribeGroup(player);
     out += "Equipped gear:\n";
