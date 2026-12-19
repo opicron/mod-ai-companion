@@ -107,3 +107,13 @@ how much does epic flying, artisan riding or cold weather flying cost, when can 
 how much is dual spec, what does dual talent specialization cost => no lookup: the lookups do not hold that price; say so
 when can i get my epic mount, a faster ground mount, what does it cost => lookup_spell {"query":"Journeyman Riding"}
 when can i get my first mount, what does riding cost => lookup_spell {"query":"Apprentice Riding"}
+best cloth chest for a level 60 mage, gear for another class or level than mine => find_items {"slot":"chest","type":"cloth","for_class":"mage","for_level":60}
+what staff is good for a level 30 mage, mail shoulders for a level 45 shaman => find_items {"type":"staff","for_class":"mage","for_level":30}
+quests in Westfall for a level 15, my friend is a level 15 druid in Darkshore what quests are there => find_quests {"zone":"Darkshore","for_level":15,"for_class":"druid"}
+what if i was level 70, where should i quest; what zone should a level 25 go to => zone_info {"level":70}
+where does a horde priest train, where do alliance warriors train, where do night elves learn riding => find_nearby {"role":"class trainer","name":"priest","for_faction":"horde"}
+a level 20 rogue asks where to buy poison, food for a level 10 => find_nearby {"sells":"poison","for_level":20}
+what dungeon is good for a level 30 group, which dungeon for a level 60 party => lookup_dungeon {"level":30}
+how does a horde player get from orgrimmar to undercity, how does an alliance player get to ironforge => flight_paths {"to":"Undercity","from":"Orgrimmar","for_faction":"horde"}
+can a paladin use two-handed axes, what armor can a shaman wear, which weapons can a druid use => class_spells {"class":"paladin","min_level":80}
+what quests do i have in this zone, which of my quests are here => find_quests {"in_log":true,"zone":"Tanaris"}

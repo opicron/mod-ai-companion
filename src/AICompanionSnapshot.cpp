@@ -353,6 +353,8 @@ std::string BuildSnapshot(Player* player)
     else
         out += "Guild: none\n";
 
+    out += HomeCityLine(player);
+
     out += ProficiencyLine(player);
     out += Acore::StringFormat("Stats: health {}, ", player->GetMaxHealth());
     if (uint32 const mana = player->GetMaxPower(POWER_MANA))

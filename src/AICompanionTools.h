@@ -75,6 +75,10 @@ std::string WorldEventsLine();
 std::string DurabilityLine(Player* player);
 std::string ProficiencyLine(Player* player);
 
+// "Home city: Ironforge" - the capital of the character's side nearest to where its race starts.
+// Worked out from the game's data, so "my capital" is not left to the model's memory.
+std::string HomeCityLine(Player* player);
+
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;
 

@@ -82,6 +82,7 @@ struct Job
 {
     std::string    Id;
     std::string    UserText;
+    bool           ServerVerdict = false; // a lookup of this answer carried a Verdict or Facts line
     nlohmann::json Messages; // owned by the worker once queued
     StreamSink     Sink;
 
@@ -1016,6 +1017,10 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                 level = static_cast<uint32>(std::atoi(job.Snapshot.c_str() + at + 8));
 
             call.View = ModelView(call.Result, job.Rows, call.Name, level);
+            // Whether any lookup of this answer came with the server's own conclusion.
+            // (A plain "Facts" line of distances does not count: sentences kept on it still claimed
+            // "fits your level" and the like.)
+            job.ServerVerdict = job.ServerVerdict || call.View.find("Verdict (worked out by the server)") != std::string::npos;
         }
 
         if (job.Eval)
@@ -1266,10 +1271,26 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 std::size_t const rowStart = above.rfind('\n') == std::string::npos ? 0 : above.rfind('\n') + 1;
                 bool const underRows = above.compare(rowStart, 2, "[[") == 0 && above.find("  [[", rowStart) != std::string::npos;
                 std::size_t const cut = tidy.rfind(rest);
-                if (underRows && rest.find("  [[") == std::string::npos && cut != std::string::npos
-                    && OnlyRepeats(PlainAnswer(rest), PlainAnswer(above) + " " + above, job.UserText))
+                // With no conclusion from the server, a sentence after the entries is the model's own
+                // ranking ("is nearest", "fits your level", a district from memory): the judged answers
+                // went wrong there, so only a plain yes or no is kept.
+                bool const unbacked = !job.ServerVerdict && [&rest]
                 {
-                    Note(job, config, "closing sentence only repeated the entries: left out");
+                    std::string lowered = " " + PlainAnswer(rest) + " ";
+                    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    for (char const* word : { " yes", " no ", " no,", " not ", " none", " never", " cannot", " can't",
+                                              " don't", " doesn't", " isn't", " aren't" })
+                        if (lowered.find(word) != std::string::npos)
+                            return false;
+
+                    return true;
+                }();
+                if (underRows && rest.find("  [[") == std::string::npos && cut != std::string::npos
+                    && (unbacked || OnlyRepeats(PlainAnswer(rest), PlainAnswer(above) + " " + above, job.UserText)))
+                {
+                    Note(job, config, unbacked ? "closing sentence had no server verdict behind it: left out"
+                                               : "closing sentence only repeated the entries: left out");
                     tidy.erase(cut);
                     if (session.Shown.empty())
                         while (!tidy.empty() && tidy.back() == '\n')

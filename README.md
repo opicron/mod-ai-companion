@@ -54,6 +54,17 @@ More things to ask:
 - *What can I craft right now that still gives skill points?*
 - *Which of my quests are my bots missing?*
 - *What comes after this quest, and how many steps are left?*
+- *Is my gear ok for my level? Can I fish here? Where do I learn riding?*
+- *How do I get to Stormwind? Which boat goes to Northrend?*
+
+You can also ask for someone else. When the question states a level, a class, a side or a starting
+town, the answer is for that case and not for your own character:
+
+- *Best cloth chest for a level 60 mage?*
+- *What quests are in Westfall for a level 15?*
+- *Where does a Horde priest train?*
+- *How does a Horde player get from Orgrimmar to Undercity?*
+- *Which dungeon for a level 30 group? Can a paladin use two-handed axes?*
 - *What do I learn at level 40? What does a mage learn at 20?*
 - *Which flight points am I missing here? How do I get to Booty Bay?*
 - *How do I gain reputation with Timbermaw Hold?*
