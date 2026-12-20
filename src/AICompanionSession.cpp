@@ -710,7 +710,14 @@ void RunJob(Job& job)
             if (check)
             {
                 checkedOnce = true;
-                std::string const problem = UnbackedAnswerProblem(result.Content, ShownText(job.Messages));
+                std::string problem = UnbackedAnswerProblem(result.Content, ShownText(job.Messages));
+                // A place taken from an earlier answer of this conversation: where the character stands
+                // and what it has discovered may have changed, and a route repeated from memory came out
+                // as its last step alone. Places are looked up again each time.
+                if (problem.empty() && result.Content.find("[[loc:") != std::string::npos)
+                    problem = "it gave a place from an earlier answer without looking it up again (the character "
+                              "may have moved)";
+
                 if (!problem.empty())
                 {
                     ReleaseHeld(job, false);

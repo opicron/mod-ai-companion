@@ -18,6 +18,7 @@
 #include "Player.h"
 #include "QuestDef.h"
 #include "SharedDefines.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
 #include "WorldSession.h"
 
@@ -437,8 +438,9 @@ std::string BuildSnapshot(Player* player)
             continue;
 
         SkillLineEntry const* skill = sSkillLineStore.LookupEntry(skillId);
-        if (!skill || (skill->categoryId != SKILL_CATEGORY_PROFESSION
-                       && skill->categoryId != SKILL_CATEGORY_SECONDARY))
+        // Professions and riding: the secondary category also holds the racial skill line
+        // ("Draenei Racial 230/230"), which is no profession.
+        if (!skill || !IsProfessionOrRidingSkill(skillId))
             continue;
 
         char const* name = skill->name[locale];
