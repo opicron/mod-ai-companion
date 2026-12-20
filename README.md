@@ -76,6 +76,38 @@ town, the answer is for that case and not for your own character:
 - *Where should I level next? When is Brewfest?*
 - *How do I make my bots sell what they don't need?* (answered from a guide you write)
 
+## What it knows, and how things link
+
+Everything below is read from your server's own data when you ask. The right-hand column is what each thing leads on to: a link in an answer is a thing you can ask about next.
+
+| Thing | What you can ask | Linked to |
+|---|---|---|
+| **Item** | What it is and does, where it is used, whether it is an upgrade for you (scored for your class and spec against what you wear), how many you have in bags and bank | Its **sources**, its **uses**, its **set**, the **spell** it teaches |
+| Item: where it comes from | Sold by, quest reward, crafted, dropped, looted from chests, found inside other items, fished up, skinned, mined, herbed, pickpocketed, disenchanted, prospected, milled; each with the chance and with what the server asks first (one side, a profession, a quest, an event) | **Vendors** with price or the currency by name, **quests**, **recipes** with reagents and how the recipe is learned, **creatures** with level and place, **chests** and the **boss** they belong to, **zones** for fishing, the **gear** or **ore** or **herb** it is broken down from |
+| Item: what it is used for | Which recipes it is a reagent of, which quests ask for it, what it buys when it is a badge or token, what a key opens, what disenchanting, prospecting or milling it gives | **Recipes** by profession and skill, **quests**, **items** a vendor sells for it, **doors and chests**, the **materials** it turns into |
+| Item set | The pieces, the bonuses for wearing several, the class it is made for | **Items**, **class** |
+| **Creature (NPC)** | Where it is, its level, what it does (vendor, trainer, quest giver, flight master, innkeeper and so on), whether it is rare or tameable | **Zone** and map position, the **items** it sells, the **spells** it teaches, the **quests** it gives and takes, its **loot** |
+| Creature: loot | What it drops with chances, what of that is an upgrade for you, loot kept in a chest | **Items**, the **chest**, your **gear** |
+| Creature with no place of its own | A quest target that is a stand-in or only appears through a script | The **creatures** that count for it, or the **creature or object** that brings it out, and where those are |
+| **Object** | Where it is, what it holds, whether it is an ore vein or herb and the skill it needs | **Zone**, **items**, **quests** |
+| **Quest** | What it asks and where each target is, who gives and takes it, rewards, your progress | **Creatures**, **objects**, **items** with their sources, **givers** and **enders**, reward **items** |
+| Quest: chain and gating | What comes before and after, how many steps are left, alternatives of which only one can be done, groups that must be done as a whole, lead-in quests | Other **quests**, your **quest log** |
+| Quests to do | What you can pick up around you or in a zone, what is in your log and what is ready to hand in, quests for another level or side | **Givers** with distance, **zones** |
+| **Spell** | Who teaches it at what level and cost, whether it is a talent, what you can train now and what comes next | **Trainers**, the **item** or **quest** that teaches it, **class** |
+| **Talents** | Your trees, unspent points, the next picks of your server's build for your spec | **Spells**, **class** |
+| **Profession** | Your professions, what you can craft now, what still gives skill points, what a profession makes at any skill, who trains it | **Recipes**, **reagents**, **trainers** |
+| **Zone** | Level range, whose territory, what lives there, rares, tameable beasts, ore, herbs and fishing with the skill needed, where to level next | **Creatures**, **objects**, **quests**, **flight points**, neighbouring **zones** |
+| **Dungeon** | Level range, where the entrance is, what you need to get in, its bosses and their loot, whether your group can do it | **Bosses**, **items**, your **party**, **zone** |
+| **Travel** | Flight points you have and lack, the way to a place over flights, boats, zeppelins and portals, for you or for another side or starting town | **Flight masters**, **boats**, **zones** |
+| **Nearby** | The nearest vendor, repairer, trainer, innkeeper, flight master, banker, mailbox; who sells something you name; the nearest trainer for each of your professions | **Creatures** with distance and direction, the **items** they sell |
+| **Reputation** | Every standing, how to gain it with a faction, what each standing unlocks | **Quests**, **creatures**, **items** sold at a standing |
+| **Your character** | Gear upgrades for every slot, whether your gear is ok for your level, what is in your bags and bank, what you can safely sell | **Items** with sources, **vendors** |
+| **Your party** | Each member's level, class, gear, bag space, durability, how their quest logs differ from yours; for a bot its talents and mode | **Members**, **quests**, **items** |
+| **Events** | When a holiday runs; NPCs, quests and vendor stock that only exist during one | **Creatures**, **quests**, **items** |
+| **Your own guides** | Anything you write in a text file about your server's rules and commands | Nothing: the text is read as it is |
+
+What is not linked yet: achievements and titles, what an NPC can cast, and items that only come by mail or from a spell's random result.
+
 ## Quick start
 
 **You need**
@@ -245,11 +277,31 @@ The `.conf.dist` file documents each one in full.
 
 </details>
 
-## Measured
+## Good to know
+
+- **Privacy.** Questions and a snapshot of the asking character go to the model endpoint you configure, and nowhere else. Run the model yourself if that must stay on your network.
+- **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring, talent advice from its premade builds, and bots that travel with you. Without it, everything else still works.
+- **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
+- **Any model, fewer surprises.** A model that rejects `temperature` or `max_tokens` is handled automatically, reasoning in `<think>` tags is not shown, and failed calls are retried.
+
+<details>
+<summary><b>If you change a lookup</b></summary>
+
+- Filter only for "this character, now", and fall back to what exists when that leaves nothing.
+- Say why an entry is not for the character instead of dropping it, and give every listed entry a row.
+- Decide from game data, never from text a lookup wrote.
+- Prefer the data the server holds in memory. A failed database query stops the world server: before adding one, check the table's columns on your live database, not in the source tree.
+- When the model picks the wrong lookup, add a line to `styles/examples.txt` rather than another rule.
+- After a restart, run each new lookup with `.aicompanion tool - <tool> <json>` before trusting it.
+
+</details>
+
+<details>
+<summary><b>Measured on the author's server</b></summary>
 
 Numbers from the author's own server, in December 2026: one mid-size language model run locally behind an OpenAI-compatible endpoint, reasoning off, temperature 0. Questions were asked through the console as random bot characters of every class and level. A different model or server will give different numbers; the method is the part to copy (see Tests below).
 
-### How good the answers are
+#### How good the answers are
 
 A second, stronger model read every answer next to the lookup results it was built from and marked it flawed for any wrong statement, fact from memory, missing key part, wrong lookup or untidy layout.
 
@@ -276,7 +328,7 @@ What was wrong in the 304-question round (an answer can have several):
 - With reasoning switched on, answers without a finding rose from 47 to 60 of 98, at about 2 seconds more per answer.
 - A separate check without any model compares every server verdict with the numbers in the same result and with the database: 10,044 checks over 159 characters, 5 failed, all five from test data that had gone stale.
 
-### How repeatable they are
+#### How repeatable they are
 
 The same 40 questions asked twice:
 
@@ -285,7 +337,7 @@ The same 40 questions asked twice:
 | Same lookups with the same arguments | 30 of 40 | 37 of 40 |
 | Identical whole answer | 5 of 40 | 16 of 40 |
 
-### How fast they are
+#### How fast they are
 
 | | |
 |---|---|
@@ -308,7 +360,7 @@ Several questions at once (the same five questions, model server allowing six in
 
 The first token still arrives within about a second at every width; the streams share the model's output speed. Four at once is where the gain levels off, which is why `AICompanion.Workers` is 4 here.
 
-### What the server's data holds
+#### What the server's data holds
 
 Counts from this server's world database, to show why some rules exist:
 
@@ -321,23 +373,6 @@ Counts from this server's world database, to show why some rules exist:
 | Creatures that count as a kill of another one (quest stand-ins) | 495 |
 | Creatures only brought out by another creature's or object's script | 206 |
 | Items that can be disenchanted | 18,527, sharing 56 disenchant tables |
-
-## Good to know
-
-- **Privacy.** Questions and a snapshot of the asking character go to the model endpoint you configure, and nowhere else. Run the model yourself if that must stay on your network.
-- **With [mod-playerbots](https://github.com/mod-playerbots/mod-playerbots)** you also get upgrade scoring, talent advice from its premade builds, and bots that travel with you. Without it, everything else still works.
-- **The model matters.** The server supplies the facts; a small model may still ignore them. Use one that handles tool calling well.
-- **Any model, fewer surprises.** A model that rejects `temperature` or `max_tokens` is handled automatically, reasoning in `<think>` tags is not shown, and failed calls are retried.
-
-<details>
-<summary><b>If you change a lookup</b></summary>
-
-- Filter only for "this character, now", and fall back to what exists when that leaves nothing.
-- Say why an entry is not for the character instead of dropping it, and give every listed entry a row.
-- Decide from game data, never from text a lookup wrote.
-- Prefer the data the server holds in memory. A failed database query stops the world server: before adding one, check the table's columns on your live database, not in the source tree.
-- When the model picks the wrong lookup, add a line to `styles/examples.txt` rather than another rule.
-- After a restart, run each new lookup with `.aicompanion tool - <tool> <json>` before trusting it.
 
 </details>
 
