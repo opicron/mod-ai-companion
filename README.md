@@ -33,14 +33,32 @@ A hosted provider with an API key or a model on your own machine: any OpenAI-com
 
 Answers are short on purpose: one line for each item, quest, NPC or party member, starting with a link, then one sentence with the verdict. These were taken in game.
 
-| | |
-|---|---|
-| **"What should I upgrade first, and where do I get it?"**<br>![The best upgrade for each slot with its source, and the one to go for](screenshots/gear-upgrade.jpg) | **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear, with drop chances](screenshots/dungeon-loot.jpg) |
-| **"What quests can I pick up around here?"**<br>![Available quests with their givers](screenshots/quests-nearby.jpg) | **"Where are the nearest repair vendor, innkeeper and flight master?"**<br>![The nearest of each service; click a name for a waypoint](screenshots/nearest-services.jpg) |
-| **"How do I get to Booty Bay?"**<br>![The flight and the boat to take, step by step](screenshots/flight-route.jpg) | **"What should I train right now?"**<br>![Spells the trainer offers now, with prices](screenshots/class-spells.jpg) |
-| **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby, and whether any drops an upgrade](screenshots/rares.jpg) | **"Where can a hunter tame a scorpid in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
-| **"What is linen cloth used for?"**<br>![The recipes and quests an item is needed for, and how many you have](screenshots/used-for.jpg) | **"What does copper ore prospect into, and where does strange dust come from?"**<br>![What prospecting gives with chances, and what to disenchant for a material](screenshots/breakdown.jpg) |
-| **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's free bag space, gear condition and gold](screenshots/bot-setup.jpg) |
+<table>
+<tr>
+<td width="50%" valign="top"><b>"What should I upgrade first, and where do I get it?"</b><br><img src="screenshots/gear-upgrade.jpg" width="390" alt="The best upgrade for each slot with its source, and the one to go for"></td>
+<td width="50%" valign="top"><b>"What is worth getting in Zul'Farrak for me?"</b><br><img src="screenshots/dungeon-loot.jpg" width="390" alt="Dungeon loot judged against the character's gear, with drop chances"></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>"What quests can I pick up around here?"</b><br><img src="screenshots/quests-nearby.jpg" width="390" alt="Available quests with their givers"></td>
+<td width="50%" valign="top"><b>"Where are the nearest repair vendor, innkeeper and flight master?"</b><br><img src="screenshots/nearest-services.jpg" width="390" alt="The nearest of each service; click a name for a waypoint"></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>"How do I get to Booty Bay?"</b><br><img src="screenshots/flight-route.jpg" width="390" alt="The flight and the boat to take, step by step"></td>
+<td width="50%" valign="top"><b>"What should I train right now?"</b><br><img src="screenshots/class-spells.jpg" width="390" alt="Spells the trainer offers now, with prices"></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>"Are there any rare mobs near me worth killing?"</b><br><img src="screenshots/rares.jpg" width="390" alt="Rare creatures nearby, and whether any drops an upgrade"></td>
+<td width="50%" valign="top"><b>"Where can a hunter tame a scorpid in this zone?"</b><br><img src="screenshots/tame-pet.jpg" width="390" alt="Tameable creatures of a pet family in the zone"></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>"What is linen cloth used for?"</b><br><img src="screenshots/used-for.jpg" width="390" alt="The recipes and quests an item is needed for, and how many you have"></td>
+<td width="50%" valign="top"><b>"What does copper ore prospect into, and where does strange dust come from?"</b><br><img src="screenshots/breakdown.jpg" width="390" alt="What prospecting gives with chances, and what to disenchant for a material"></td>
+</tr>
+<tr>
+<td width="50%" valign="top"><b>"Can my party do Zul'Farrak?"</b><br><img src="screenshots/party-check.jpg" width="390" alt="A member-by-member group check with a verdict"></td>
+<td width="50%" valign="top"><b>"How are my bots set up?"</b><br><img src="screenshots/bot-setup.jpg" width="390" alt="Each bot's free bag space, gear condition and gold"></td>
+</tr>
+</table>
 
 ## Ask it anything you would ask a veteran
 
