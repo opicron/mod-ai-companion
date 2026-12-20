@@ -35,11 +35,12 @@ Answers are short on purpose: one line for each item, quest, NPC or party member
 
 | | |
 |---|---|
-| **"Which legs would be an upgrade for me, and where do I get them?"**<br>![Gear upgrades with their sources](screenshots/gear-upgrade.jpg) | **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear](screenshots/dungeon-loot.jpg) |
-| **"What quests can I pick up around here?"**<br>![Available quests with giver, distance and direction](screenshots/quests-nearby.jpg) | **"Where are the nearest repair vendor, innkeeper and flight master?"**<br>![Nearest services with distance and direction](screenshots/nearest-services.jpg) |
-| **"How do I get to Booty Bay?"**<br>![The boat to take, found by the travel lookup](screenshots/flight-route.jpg) | **"What should I train right now?"**<br>![Spells the trainer offers now, as spell links](screenshots/class-spells.jpg) |
-| **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby with what they drop](screenshots/rares.jpg) | **"Where can a hunter tame a scorpid in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
-| **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's talents and the role it is set to](screenshots/bot-setup.jpg) |
+| **"What should I upgrade first, and where do I get it?"**<br>![The best upgrade for each slot with its source, and the one to go for](screenshots/gear-upgrade.jpg) | **"What is worth getting in Zul'Farrak for me?"**<br>![Dungeon loot judged against the character's gear, with drop chances](screenshots/dungeon-loot.jpg) |
+| **"What quests can I pick up around here?"**<br>![Available quests with their givers](screenshots/quests-nearby.jpg) | **"Where are the nearest repair vendor, innkeeper and flight master?"**<br>![The nearest of each service; click a name for a waypoint](screenshots/nearest-services.jpg) |
+| **"How do I get to Booty Bay?"**<br>![The flight and the boat to take, step by step](screenshots/flight-route.jpg) | **"What should I train right now?"**<br>![Spells the trainer offers now, with prices](screenshots/class-spells.jpg) |
+| **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby, and whether any drops an upgrade](screenshots/rares.jpg) | **"Where can a hunter tame a scorpid in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
+| **"What is linen cloth used for?"**<br>![The recipes and quests an item is needed for, and how many you have](screenshots/used-for.jpg) | **"What does copper ore prospect into, and where does strange dust come from?"**<br>![What prospecting gives with chances, and what to disenchant for a material](screenshots/breakdown.jpg) |
+| **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's free bag space, gear condition and gold](screenshots/bot-setup.jpg) |
 
 ## Ask it anything you would ask a veteran
 
