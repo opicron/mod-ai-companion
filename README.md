@@ -1,39 +1,37 @@
 # mod-ai-companion
 
-**Ask your game a question and get an answer that is true for your character, on your server.**
+**The guildmate who knows everything about your server, and is always online.**
 
-No more second monitor full of database sites and forum threads about the wrong patch. Open a small panel in game, ask in your own words, and the answer arrives line by line a few seconds later. It already knows your class, gear, stats, talents, quests, party and where you are standing.
-
-The answers are not a language model's guesswork. Every fact is looked up, at that moment, in your own server's data: the real item, the real loot table, the real spawn point.
-
-It works with the language model you choose: a hosted provider with an API key, or one you run yourself. Any OpenAI-compatible endpoint will do.
+Ask a question in your own words, in game. A few seconds later you have the answer: the real item, the real vendor, the real drop chance, for *your* character, standing where *you* stand. No second monitor, no database site for the wrong patch, no chatbot making things up.
 
 ![Hovering a spell link in an answer about what to train](screenshots/tooltip.jpg)
 
-## What you get
+## Why you will keep it open
 
-- **Stop alt-tabbing.** Items, quests, NPCs, vendors, trainers, dungeons and professions in one place.
-- **Advice for *your* character.** "Is this an upgrade?" is scored for your class and spec against what you wear.
-- **Everything is a link.** Items, quests, NPCs, spells, objects and map locations: hover for tooltips, click an NPC, quest, object, dungeon or place to set a waypoint (with Zygor Guides Viewer or TomTom), and optionally Alt-click to travel there.
-- **It knows where you are.** "Nearest repair vendor" comes with distance and direction.
-- **Your party counts.** "Can we do Zul'Farrak?" gets a real answer, bots included.
-- **Teach it your server.** Drop a text file about your rules or commands in a folder and it reads it.
-- **It checks itself.** An answer that names things nobody looked up is thrown away and asked again before you see it, and the server tidies every answer: no repeated names, no duplicate lines. When something is simply not in your server's data, the server says so itself instead of letting the model fill the gap.
-- **It looks, but does not touch.** It never sells, equips or abandons anything.
+**It answers from your server, not from memory.**
+Language models are confident and often wrong about a game from 2008, and they know nothing about what your server changed. Here the model never supplies a fact. It picks what to look up; your server looks it up in its own live data and writes the lines. If something is not in your server's data, you are told so.
 
-## How it answers
+**It already knows you.**
+Class, level, spec, gear, bags, quest log, reputation, professions, flight points, party, position. You never explain yourself. "Is this an upgrade?" is scored for your spec against what you wear. "Nearest repair" is the one nearest to *you*, with distance and direction.
 
-- **Your character first.** Answers fit your level, class, faction and position, and leave out what you have done or cannot use.
-- **Never an empty answer.** When nothing fits you, the lookup widens by itself and says so: "none of these is for you now", with the reason on each line.
-- **A named thing is always answered.** A finished quest, a raid boss, another class's quest, a holiday NPC: you get it, with why it is not for you now.
-- **The server decides, the model words it.** Rows, distances, levels and verdicts come from game data; the model picks the lookup and writes one closing sentence.
-- **One row, no summary.** When one entry is the answer, that is all you see.
-- **It says what the server asks first.** A drop that only falls for one side, a vendor item only sold during an event or at a standing: the line says so, and what your character cannot get is not offered to it.
-- **Real chances.** A drop from a shared loot table reads "about 0.005% chance", worked out through the table, not "a small part of that".
+**It tells you what applies to you, and why the rest does not.**
+A quest you finished, a trainer for another class, a vendor on the other side's turf, a drop that only falls for the Horde, an item only sold during Winter Veil: you get the answer with the reason on the line, not an empty reply and not a wrong one.
 
-## Examples
+**Every name is a link.**
+Hover an item, spell or quest for its tooltip. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
 
-Answers are short on purpose: one line per item, quest, NPC or party member, each starting with a link you can hover or click, then one sentence with the verdict. The screenshots below were taken in game with the recommended `handles` style, where the server writes the lines.
+**Your whole group counts.**
+"Can we do Zul'Farrak?" checks every member, bots included: level, gear, quests. "Which of my quests are my bots missing?" just works.
+
+**It looks, it never touches.**
+Read-only by design. It will not sell, equip, abandon or spend anything.
+
+**Your model, your rules.**
+A hosted provider with an API key or a model on your own machine: any OpenAI-compatible endpoint with tool calling. Your questions go to the endpoint you choose and nowhere else.
+
+## See it
+
+Answers are short on purpose: one line for each item, quest, NPC or party member, starting with a link, then one sentence with the verdict. These were taken in game.
 
 | | |
 |---|---|
@@ -43,42 +41,50 @@ Answers are short on purpose: one line per item, quest, NPC or party member, eac
 | **"Are there any rare mobs near me worth killing?"**<br>![Rare creatures nearby with what they drop](screenshots/rares.jpg) | **"Where can a hunter tame a scorpid in this zone?"**<br>![Tameable creatures of a pet family in the zone](screenshots/tame-pet.jpg) |
 | **"Can my party do Zul'Farrak?"**<br>![A member-by-member group check with a verdict](screenshots/party-check.jpg) | **"How are my bots set up?"**<br>![Each bot's talents and the role it is set to](screenshots/bot-setup.jpg) |
 
-More things to ask:
+## Ask it anything you would ask a veteran
 
-- *Which of my quests is nearest? Where do I hand in the finished ones?*
-- *Which talents should I take?*
-- *Can I use swords? Can I wear mail yet?*
-- *Where does Dalewind Trousers drop? What do I need to craft a Mooncloth Bag?*
-- *Who sells arrows in Stormwind? Where can I buy a wand?*
-- *How much does epic flying cost?*
+**Gearing up**
+- *What should I upgrade first? Is my gear ok for my level?*
+- *Which legs would be an upgrade for me, and where do I get them?*
+- *Is this better than what I wear? What is worth getting in Zul'Farrak for me?*
 - *What should I sell?*
-- *What can the mining trainer teach me at 50 to 60?*
-- *What can I craft right now that still gives skill points?*
-- *Which of my quests are my bots missing?*
+
+**Getting things**
+- *Where does Dalewind Trousers drop? Who sells arrows in Stormwind?*
+- *What do I need to craft a Mooncloth Bag, and where do I learn the recipe?*
+- *Where does strange dust come from? What does copper ore prospect into?*
+- *What is linen cloth used for? What can I buy with Emblems of Heroism? What does this key open?*
+
+**Questing and levelling**
+- *What quests can I pick up around here? Which of mine can I hand in?*
 - *What comes after this quest, and how many steps are left?*
-- *Is my gear ok for my level? Can I fish here? Where do I learn riding?*
-- *What is linen cloth used for? What does copper ore prospect into? Where does strange dust come from?*
-- *What can I buy with Emblems of Heroism? What does this key open? Which set is this robe part of?*
-- *How do I get to Stormwind? Which boat goes to Northrend?*
+- *Where should I level next? Which dungeon should I run?*
+- *Are there any rares near me worth killing?*
 
-You can also ask for someone else. When the question states a level, a class, a side or a starting
-town, the answer is for that case and not for your own character:
+**Your character**
+- *Which talents should I take? What can I train right now?*
+- *How do I gain reputation with Timbermaw Hold? What do I get at Revered?*
+- *What can I craft right now that still gives skill points? Where can I mine tin around here?*
+- *Where do I learn riding, and what does it cost?*
 
-- *Best cloth chest for a level 60 mage?*
-- *What quests are in Westfall for a level 15?*
-- *Where does a Horde priest train?*
-- *How does a Horde player get from Orgrimmar to Undercity?*
-- *Which dungeon for a level 30 group? Can a paladin use two-handed axes?*
-- *What do I learn at level 40? What does a mage learn at 20?*
-- *Which flight points am I missing here? How do I get to Booty Bay?*
-- *How do I gain reputation with Timbermaw Hold?*
-- *Where can I mine tin around here? Where can I tame a cat?*
-- *Where should I level next? When is Brewfest?*
-- *How do I make my bots sell what they don't need?* (answered from a guide you write)
+**Getting around**
+- *How do I get to Booty Bay? Which boat goes to Northrend?*
+- *Which flight points am I missing? Where is the nearest innkeeper, mailbox, flight master?*
 
-## What it knows, and how things link
+**Your group and your bots**
+- *Can my party do Zul'Farrak? Who needs a repair? How are my bots set up?*
 
-Everything below is read from your server's own data when you ask. The right-hand column is what each thing leads on to: a link in an answer is a thing you can ask about next.
+**For someone else**
+State a level, a class, a side or a starting town and the answer is for that case, not for you:
+- *Best cloth chest for a level 60 mage? What does a hunter learn at 40?*
+- *How does a Horde player get from Orgrimmar to Undercity? Where do night elves learn riding?*
+
+**Your own server**
+- *How do I make my bots sell what they don't need?* Drop a text file about your rules and commands in a folder; it reads the right one before answering.
+
+## Everything is connected
+
+The companion does not just hold facts, it follows the threads between them: an item to the boss whose chest holds it, the recipe that uses it, the quest that asks for it, the vendor who sells it and what that vendor wants first. The right-hand column is where each thing leads.
 
 | Thing | What you can ask | Linked to |
 |---|---|---|
@@ -106,9 +112,18 @@ Everything below is read from your server's own data when you ask. The right-han
 | **Events** | When a holiday runs; NPCs, quests and vendor stock that only exist during one | **Creatures**, **quests**, **items** |
 | **Your own guides** | Anything you write in a text file about your server's rules and commands | Nothing: the text is read as it is |
 
-What is not linked yet: achievements and titles, what an NPC can cast, and items that only come by mail or from a spell's random result.
+Not linked yet: achievements and titles, what an NPC can cast, and items that only come by mail or from a spell's random result.
 
-## Quick start
+## What makes the answers trustworthy
+
+- **The server writes the lines.** Names, places, distances, prices, levels and chances on each line come straight from game data; the model only chooses which lines to show and adds one sentence.
+- **The server reaches the verdict.** "Nearest", "an upgrade", "behind for your level", "ready to hand in" are worked out by the server, not guessed from a list.
+- **Answers are checked before you see them.** One that names things nobody looked up is thrown away and asked again. Repeated names and duplicate lines are removed.
+- **It knows what the server asks first.** One side only, a profession, a finished quest, a standing, a running event: the game's own test is applied to your character, and what you cannot get is not offered to you.
+- **Real chances.** A drop from a shared loot table reads "about 0.005% chance", worked out through the table.
+- **Never an empty answer.** When nothing fits you, the search widens by itself and says so.
+
+## Install in three steps
 
 **You need**
 
@@ -133,7 +148,7 @@ What is not linked yet: achievements and titles, what an NPC can cast, and items
    ```
 3. Copy `addon/AICompanion` into the client's `Interface/AddOns`.
 
-Then type `/ai hello` in game.
+Then type `/ai hello` in game. That is all.
 
 ## In game
 
@@ -256,6 +271,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
+| `AICompanion.CompactTools` | empty | Experiment: a few broader tools in place of several lookups (`me`, `route`, `nearby`). |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |
