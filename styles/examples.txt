@@ -119,3 +119,7 @@ what dungeon is good for a level 30 group, which dungeon for a level 60 party =>
 how does a horde player get from orgrimmar to undercity, how does an alliance player get to ironforge => flight_paths {"to":"Undercity","from":"Orgrimmar","for_faction":"horde"}
 can a paladin use two-handed axes, what armor can a shaman wear, which weapons can a druid use => class_spells {"class":"paladin","min_level":80}
 what quests do i have in this zone, which of my quests are here => find_quests {"in_log":true,"zone":"Tanaris"}
+what is linen cloth used for, what do i need copper ore for, which quests need this item => lookup_item {"query":"Linen Cloth"}
+what does this item disenchant into, what do i get from prospecting copper ore or milling peacebloom => lookup_item {"query":"Copper Ore"}
+where does strange dust come from, what do i disenchant for it, which ore gives tigerseye => item_sources {"query":"Strange Dust"}
+what can i buy with emblems of heroism, what are these badges for => lookup_item {"query":"Emblem of Heroism"}

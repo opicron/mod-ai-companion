@@ -752,6 +752,9 @@ std::string ItemUse(ItemTemplate const& proto)
     return out;
 }
 
+std::string ItemBreakdown(ItemTemplate const& proto);
+std::string ItemUsedFor(ItemTemplate const& proto);
+
 std::string ItemDetails(ItemTemplate const& proto, Player* player)
 {
     std::string out = ItemBrief(proto) + "\n";
@@ -779,6 +782,8 @@ std::string ItemDetails(ItemTemplate const& proto, Player* player)
         out += "  description: " + proto.Description + "\n";
 
     out += ItemUse(proto);
+    out += ItemBreakdown(proto);
+    out += ItemUsedFor(proto);
     out += proto.SellPrice ? "  vendor sell price: " + Money(proto.SellPrice) + "\n" : "  cannot be sold to vendors\n";
 
     uint32 const carried = player ? player->GetItemCount(proto.ItemId, false) : 0;
@@ -4600,12 +4605,16 @@ enum LootKind : uint8
     LOOT_KIND_ITEM,
     LOOT_KIND_FISHING,
     LOOT_KIND_REFERENCE,
+    LOOT_KIND_DISENCHANT,  // keyed by an item's disenchant id
+    LOOT_KIND_PROSPECTING, // keyed by the ore
+    LOOT_KIND_MILLING,     // keyed by the herb
     MAX_LOOT_KIND
 };
 
 constexpr char const* LootTables[MAX_LOOT_KIND] = {
     "creature_loot_template", "skinning_loot_template", "pickpocketing_loot_template", "gameobject_loot_template",
-    "item_loot_template", "fishing_loot_template", "reference_loot_template"
+    "item_loot_template", "fishing_loot_template", "reference_loot_template", "disenchant_loot_template",
+    "prospecting_loot_template", "milling_loot_template"
 };
 
 struct LootRow
@@ -4624,6 +4633,9 @@ struct LootContent
     uint32 Reference = 0;
     float  Chance = 0.0f;
     bool   Quest = false;
+    uint32 Group = 0; // rows of one group: one of them is picked
+    uint32 Min = 1;
+    uint32 Max = 1;
 };
 
 // The core keeps loot templates private, so "what drops this item" needs its own reverse index.
@@ -4641,8 +4653,8 @@ SourceIndex BuildSourceIndex()
     SourceIndex index;
     for (uint8 kind = 0; kind < MAX_LOOT_KIND; ++kind)
     {
-        QueryResult result = WorldDatabase.Query("SELECT Entry, Item, Reference, Chance, QuestRequired FROM {}",
-            LootTables[kind]);
+        QueryResult result = WorldDatabase.Query("SELECT Entry, Item, Reference, Chance, QuestRequired, GroupId, "
+            "MinCount, MaxCount FROM {}", LootTables[kind]);
         if (!result)
             continue;
 
@@ -4657,7 +4669,8 @@ SourceIndex BuildSourceIndex()
                 index.ByItem[kind][fields[1].Get<uint32>()].push_back(row);
 
             index.Contents[kind][row.Entry].push_back({ reference ? 0 : fields[1].Get<uint32>(),
-                static_cast<uint32>(std::abs(reference)), row.Chance, row.Quest });
+                static_cast<uint32>(std::abs(reference)), row.Chance, row.Quest, fields[5].Get<uint32>(),
+                fields[6].Get<uint32>(), fields[7].Get<uint32>() });
         } while (result->NextRow());
     }
 
@@ -4717,16 +4730,93 @@ std::vector<uint32> ReferencesContaining(SourceIndex const& index, uint32 itemId
     return out;
 }
 
+// The chance of one row of a loot table, in percent. The data leaves a row at 0 when it is one of a
+// group that share what the rows with a chance leave over: one item of a group is picked.
+float RowChance(std::vector<LootContent> const& rows, LootContent const& row)
+{
+    if (row.Chance > 0.0f || !row.Group)
+        return row.Chance;
+
+    float stated = 0.0f;
+    uint32 open = 0;
+    for (LootContent const& other : rows)
+        if (other.Group == row.Group)
+        {
+            stated += other.Chance;
+            open += other.Chance <= 0.0f;
+        }
+
+    return open ? std::max(0.0f, 100.0f - stated) / open : 0.0f;
+}
+
+// What one roll of a loot table yields: item -> chance in percent, shared tables followed through.
+// A reference table's yield is kept: many creatures point at the same few.
+std::map<uint32, float> const& ReferenceYield(SourceIndex const& index, uint32 reference, uint32 depth = 0);
+
+std::map<uint32, float> LootYield(SourceIndex const& index, LootKind kind, uint32 lootId, uint32 depth = 0)
+{
+    std::map<uint32, float> yield;
+    auto const found = index.Contents[kind].find(lootId);
+    if (found == index.Contents[kind].end() || depth > 4)
+        return yield;
+
+    for (LootContent const& row : found->second)
+    {
+        float const chance = RowChance(found->second, row);
+        if (!row.Reference)
+            yield[row.Item] += chance;
+        else
+            for (auto const& [item, inner] : ReferenceYield(index, row.Reference, depth + 1))
+                yield[item] += chance * inner / 100.0f;
+    }
+
+    return yield;
+}
+
+std::map<uint32, float> const& ReferenceYield(SourceIndex const& index, uint32 reference, uint32 depth)
+{
+    static std::unordered_map<uint32, std::map<uint32, float>> known;
+    if (auto const found = known.find(reference); found != known.end())
+        return found->second;
+
+    std::map<uint32, float> yield = LootYield(index, LOOT_KIND_REFERENCE, reference, depth);
+    return known.emplace(reference, std::move(yield)).first->second;
+}
+
+// The chance that one roll of this loot gives the item, whatever way it gets there.
+float ItemChance(SourceIndex const& index, LootKind kind, uint32 lootId, uint32 itemId)
+{
+    auto const found = index.Contents[kind].find(lootId);
+    if (found == index.Contents[kind].end())
+        return 0.0f;
+
+    float total = 0.0f;
+    for (LootContent const& row : found->second)
+    {
+        if (!row.Reference && row.Item != itemId)
+            continue;
+
+        float const chance = RowChance(found->second, row);
+        if (!row.Reference)
+            total += chance;
+        else if (auto const& inner = ReferenceYield(index, row.Reference); inner.count(itemId))
+            total += chance * inner.at(itemId) / 100.0f;
+    }
+
+    return std::min(total, 100.0f);
+}
+
 struct Drop
 {
     float Chance = 0.0f;
     bool  Quest = false;
     bool  Shared = false; // reached through a reference table; Chance is then the chance to roll that table
+    float Real = 0.0f;    // the item's own chance, worked out through groups and shared tables; 0: not known
 
     // Best first: direct drops before shared tables, then by chance.
     bool operator<(Drop const& other) const
     {
-        return Shared != other.Shared ? !Shared : Chance > other.Chance;
+        return Shared != other.Shared ? !Shared : (Real > 0.0f ? Real : Chance) > (other.Real > 0.0f ? other.Real : other.Chance);
     }
 };
 
@@ -4737,19 +4827,25 @@ std::map<uint32, Drop> CollectDrops(SourceIndex const& index, LootKind kind, uin
     std::map<uint32, Drop> drops;
     if (auto const found = index.ByItem[kind].find(itemId); found != index.ByItem[kind].end())
         for (LootRow const& row : found->second)
-            drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, false });
+            drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, false,
+                row.Chance > 0.0f ? 0.0f : ItemChance(index, kind, row.Entry, itemId) });
 
     for (uint32 const reference : references)
         if (auto const found = index.ByReference[kind].find(reference); found != index.ByReference[kind].end())
             for (LootRow const& row : found->second)
-                drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, true });
+                drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, true, ItemChance(index, kind, row.Entry, itemId) });
 
     return drops;
 }
 
 std::string ChanceText(Drop const& drop)
 {
-    std::string out = drop.Shared
+    // The item's own chance when it could be worked out. The words "shared loot table" and "loot group"
+    // stay: they say why the number is small, and the checks of test runs look for them.
+    std::string out = drop.Real > 0.0f
+        ? Acore::StringFormat(drop.Shared ? "about {:.3g}% chance (its share of a shared loot table)"
+                                          : "about {:.3g}% chance (equal share of a loot group)", drop.Real)
+        : drop.Shared
         ? (drop.Chance >= 0.05f
               ? Acore::StringFormat("one of several items in a shared loot table that is rolled {:.3g}% of the time, "
                                     "so its own chance is a small part of that", drop.Chance)
@@ -5365,6 +5461,291 @@ std::string ShortSource(ItemTemplate const& proto, Player* player)
     return Dim("special source");
 }
 
+// ---------------------------------------------------------------------------------------------
+// Breaking items down (disenchanting, prospecting, milling) and what an item is used for
+// ---------------------------------------------------------------------------------------------
+
+// "item:10940 Strange Dust 80% (1-2)" for every item one roll of a loot table yields, likeliest first.
+std::string YieldText(SourceIndex const& index, LootKind kind, uint32 lootId)
+{
+    std::map<uint32, std::pair<uint32, uint32>> counts; // item -> how many at once, for rows that name it directly
+    if (auto const rows = index.Contents[kind].find(lootId); rows != index.Contents[kind].end())
+        for (LootContent const& row : rows->second)
+            if (!row.Reference)
+                counts[row.Item] = { row.Min, row.Max };
+
+    std::vector<std::pair<float, uint32>> yield;
+    for (auto const& [item, chance] : LootYield(index, kind, lootId))
+        if (chance > 0.0f && sObjectMgr->GetItemTemplate(item))
+            yield.emplace_back(chance, item);
+
+    std::sort(yield.begin(), yield.end(), [](auto const& left, auto const& right)
+    {
+        return left.first != right.first ? left.first > right.first : left.second < right.second;
+    });
+
+    constexpr std::size_t MaxYieldListed = 8;
+    std::string out;
+    for (std::size_t i = 0; i < std::min(yield.size(), MaxYieldListed); ++i)
+    {
+        auto const count = counts.find(yield[i].second);
+        out += Acore::StringFormat("{}{} {:.3g}%{}", out.empty() ? "" : ", ", ItemRef(yield[i].second), yield[i].first,
+            count == counts.end() || count->second.second <= 1 ? std::string()
+                : count->second.first == count->second.second ? Acore::StringFormat(" ({} at once)", count->second.first)
+                : Acore::StringFormat(" ({}-{} at once)", count->second.first, count->second.second));
+    }
+
+    if (yield.size() > MaxYieldListed)
+        out += Acore::StringFormat(", and {} more", yield.size() - MaxYieldListed);
+
+    return out;
+}
+
+// What breaking this item down gives: disenchanting gear, prospecting ore, milling herbs.
+std::string ItemBreakdown(ItemTemplate const& proto)
+{
+    SourceIndex const& index = Sources();
+    std::string out;
+    if (proto.DisenchantID)
+        if (std::string const yield = YieldText(index, LOOT_KIND_DISENCHANT, proto.DisenchantID); !yield.empty())
+            out += Acore::StringFormat("  disenchants into (an enchanter with Enchanting {} or more): {}\n",
+                proto.RequiredDisenchantSkill, yield);
+
+    if (std::string const yield = YieldText(index, LOOT_KIND_PROSPECTING, proto.ItemId); !yield.empty())
+        out += Acore::StringFormat("  prospecting 5 of it (Jewelcrafting{}) gives: {}\n",
+            proto.RequiredSkillRank ? Acore::StringFormat(" {}", proto.RequiredSkillRank) : std::string(), yield);
+
+    if (std::string const yield = YieldText(index, LOOT_KIND_MILLING, proto.ItemId); !yield.empty())
+        out += Acore::StringFormat("  milling 5 of it (Inscription{}) gives: {}\n",
+            proto.RequiredSkillRank ? Acore::StringFormat(" {}", proto.RequiredSkillRank) : std::string(), yield);
+
+    return out;
+}
+
+// The gear that shares one disenchant table, in a few words: there are thousands of such items.
+struct DisenchantGroup
+{
+    uint32 Count = 0;
+    uint32 MinLevel = 0;
+    uint32 MaxLevel = 0;
+    uint32 Qualities = 0; // bit for each quality seen
+    bool   Armor = false;
+    bool   Weapons = false;
+};
+
+std::unordered_map<uint32, DisenchantGroup> const& DisenchantGroups()
+{
+    static std::unordered_map<uint32, DisenchantGroup> const groups = []
+    {
+        std::unordered_map<uint32, DisenchantGroup> out;
+        for (auto const& [entry, proto] : *sObjectMgr->GetItemTemplateStore())
+        {
+            if (!proto.DisenchantID)
+                continue;
+
+            DisenchantGroup& group = out[proto.DisenchantID];
+            group.MinLevel = group.Count ? std::min(group.MinLevel, proto.ItemLevel) : proto.ItemLevel;
+            group.MaxLevel = std::max(group.MaxLevel, proto.ItemLevel);
+            group.Qualities |= 1u << proto.Quality;
+            group.Armor = group.Armor || proto.Class == ITEM_CLASS_ARMOR;
+            group.Weapons = group.Weapons || proto.Class == ITEM_CLASS_WEAPON;
+            ++group.Count;
+        }
+
+        return out;
+    }();
+    return groups;
+}
+
+// Where an item comes from by breaking other items down: the lines of item_sources for it.
+std::string BreakdownSources(SourceIndex const& index, uint32 itemId, std::vector<uint32> const& references)
+{
+    std::string out;
+    struct Line
+    {
+        float       Chance;
+        std::string Text;
+    };
+
+    std::vector<Line> lines;
+    for (auto const& [lootId, drop] : CollectDrops(index, LOOT_KIND_DISENCHANT, itemId, references))
+    {
+        auto const group = DisenchantGroups().find(lootId);
+        if (group == DisenchantGroups().end())
+            continue;
+
+        std::string qualities;
+        for (uint32 quality = ITEM_QUALITY_UNCOMMON; quality <= ITEM_QUALITY_EPIC; ++quality)
+            if (group->second.Qualities & (1u << quality))
+                qualities += (qualities.empty() ? "" : "/") + std::string(QualityName(quality));
+
+        float const chance = ItemChance(index, LOOT_KIND_DISENCHANT, lootId, itemId);
+        lines.push_back({ chance, Acore::StringFormat("- {} {} of item level {} to {} ({} items) - {:.3g}% chance\n",
+            qualities, group->second.Armor && group->second.Weapons ? "armor and weapons"
+                           : group->second.Weapons ? "weapons" : "armor",
+            group->second.MinLevel, group->second.MaxLevel, group->second.Count, chance) });
+    }
+
+    auto const flush = [&](std::string const& title)
+    {
+        if (lines.empty())
+            return;
+
+        std::sort(lines.begin(), lines.end(), [](Line const& left, Line const& right)
+        {
+            return left.Chance != right.Chance ? left.Chance > right.Chance : left.Text < right.Text;
+        });
+        out += title;
+        for (std::size_t i = 0; i < std::min(lines.size(), MaxSourcesListed); ++i)
+            out += lines[i].Text;
+
+        out += MoreLine(lines.size());
+        lines.clear();
+    };
+
+    flush("From disenchanting (an enchanter breaks gear down; likeliest first):\n");
+    for (LootKind const kind : { LOOT_KIND_PROSPECTING, LOOT_KIND_MILLING })
+    {
+        for (auto const& [lootId, drop] : CollectDrops(index, kind, itemId, references))
+            if (sObjectMgr->GetItemTemplate(lootId))
+            {
+                float const chance = ItemChance(index, kind, lootId, itemId);
+                lines.push_back({ chance, Acore::StringFormat("- {} - {:.3g}% chance for each 5\n", ItemRef(lootId), chance) });
+            }
+
+        flush(kind == LOOT_KIND_PROSPECTING ? "From prospecting ore (Jewelcrafting, 5 ore at a time):\n"
+                                            : "From milling herbs (Inscription, 5 herbs at a time):\n");
+    }
+
+    return out;
+}
+
+// What an item is used for, the other way round from "where does it come from": the recipes it is
+// a reagent of, the quests that ask for it, and what it buys when it is a token. Built once.
+struct UsedForIndex
+{
+    struct Recipe
+    {
+        uint32 Spell = 0;
+        uint32 Skill = 0;
+        uint32 Rank = 0; // skill needed to learn it
+    };
+
+    std::unordered_map<uint32, std::vector<Recipe>> Recipes; // reagent -> recipes
+    std::unordered_map<uint32, std::vector<uint32>> Quests;  // item -> quests that ask for it
+    std::unordered_map<uint32, std::vector<uint32>> Buys;    // token -> items a vendor sells for it
+};
+
+UsedForIndex const& UsedFor()
+{
+    static UsedForIndex const index = []
+    {
+        UsedForIndex out;
+        std::unordered_set<uint32> seen;
+        for (uint32 i = 0; i < sSkillLineAbilityStore.GetNumRows(); ++i)
+        {
+            SkillLineAbilityEntry const* ability = sSkillLineAbilityStore.LookupEntry(i);
+            SpellInfo const* spell = ability && IsProfessionSkill(ability->SkillLine)
+                ? sSpellMgr->GetSpellInfo(ability->Spell) : nullptr;
+            if (!spell || !seen.insert(ability->Spell).second)
+                continue;
+
+            for (uint32 r = 0; r < MAX_SPELL_REAGENTS; ++r)
+                if (spell->Reagent[r] > 0)
+                    out.Recipes[static_cast<uint32>(spell->Reagent[r])].push_back(
+                        { ability->Spell, ability->SkillLine, ability->MinSkillLineRank });
+        }
+
+        for (auto& [item, recipes] : out.Recipes)
+            std::sort(recipes.begin(), recipes.end(), [](UsedForIndex::Recipe const& left, UsedForIndex::Recipe const& right)
+            {
+                return std::tie(left.Skill, left.Rank, left.Spell) < std::tie(right.Skill, right.Rank, right.Spell);
+            });
+
+        for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+            for (uint32 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+                if (quest->RequiredItemId[i])
+                    out.Quests[quest->RequiredItemId[i]].push_back(questId);
+
+        for (auto& [item, quests] : out.Quests)
+        {
+            std::sort(quests.begin(), quests.end());
+            quests.erase(std::unique(quests.begin(), quests.end()), quests.end());
+        }
+
+        for (auto const& [itemId, vendors] : VendorsByItem())
+            for (uint32 const vendor : vendors)
+                if (ItemExtendedCostEntry const* cost = sItemExtendedCostStore.LookupEntry(SpecialCost(vendor, itemId)))
+                    for (uint32 const token : cost->reqitem)
+                        if (token && (out.Buys[token].empty() || out.Buys[token].back() != itemId))
+                            out.Buys[token].push_back(itemId);
+
+        for (auto& [token, items] : out.Buys)
+        {
+            std::sort(items.begin(), items.end());
+            items.erase(std::unique(items.begin(), items.end()), items.end());
+        }
+
+        return out;
+    }();
+    return index;
+}
+
+std::string QuestRefs(std::vector<uint32> const& quests);
+
+std::string ItemUsedFor(ItemTemplate const& proto)
+{
+    constexpr std::size_t MaxUsesListed = 6;
+    UsedForIndex const& index = UsedFor();
+    std::string out;
+    if (auto const found = index.Recipes.find(proto.ItemId); found != index.Recipes.end())
+    {
+        std::string list;
+        for (std::size_t i = 0; i < std::min(found->second.size(), MaxUsesListed); ++i)
+        {
+            UsedForIndex::Recipe const& recipe = found->second[i];
+            SpellInfo const* spell = sSpellMgr->GetSpellInfo(recipe.Spell);
+            SkillLineEntry const* skill = sSkillLineStore.LookupEntry(recipe.Skill);
+            std::string product = spell->SpellName[LOCALE_enUS];
+            for (SpellEffectInfo const& effect : spell->Effects)
+                if (effect.Effect == SPELL_EFFECT_CREATE_ITEM && effect.ItemType)
+                    product = ItemRef(effect.ItemType);
+
+            list += Acore::StringFormat("{}{} ({} {})", list.empty() ? "" : ", ", product,
+                skill && skill->name[LOCALE_enUS] ? skill->name[LOCALE_enUS] : "profession", recipe.Rank);
+        }
+
+        out += Acore::StringFormat("  a reagent in {} recipe{} (lowest skill first): {}{}\n", found->second.size(),
+            found->second.size() == 1 ? "" : "s", list,
+            found->second.size() > MaxUsesListed ? Acore::StringFormat(", and {} more", found->second.size() - MaxUsesListed)
+                                                 : std::string());
+    }
+
+    if (auto const found = index.Quests.find(proto.ItemId); found != index.Quests.end())
+    {
+        std::vector<uint32> const first(found->second.begin(),
+            found->second.begin() + std::min(found->second.size(), MaxUsesListed));
+        out += Acore::StringFormat("  asked for by {} quest{}: {}{}\n", found->second.size(),
+            found->second.size() == 1 ? "" : "s", QuestRefs(first),
+            found->second.size() > MaxUsesListed ? Acore::StringFormat(", and {} more", found->second.size() - MaxUsesListed)
+                                                 : std::string());
+    }
+
+    if (auto const found = index.Buys.find(proto.ItemId); found != index.Buys.end())
+    {
+        std::string list;
+        for (std::size_t i = 0; i < std::min(found->second.size(), MaxUsesListed); ++i)
+            list += (list.empty() ? "" : ", ") + ItemRef(found->second[i]);
+
+        out += Acore::StringFormat("  a currency: vendors sell {} item{} for it: {}{} (npc_offers on a vendor lists its "
+            "stock with the prices)\n", found->second.size(), found->second.size() == 1 ? "" : "s", list,
+            found->second.size() > MaxUsesListed ? Acore::StringFormat(", and {} more", found->second.size() - MaxUsesListed)
+                                                 : std::string());
+    }
+
+    return out;
+}
+
 std::string ItemSources(Player* player, std::string_view query)
 {
     struct RowsForSources
@@ -5438,12 +5819,13 @@ std::string ItemSources(Player* player, std::string_view query)
                   return area.empty() ? std::vector<std::string>() : std::vector<std::string>{ area };
               })
         + CreatureSources(index, LOOT_KIND_SKINNING, "Skinned, mined or herbed from", id, references)
-        + CreatureSources(index, LOOT_KIND_PICKPOCKET, "Pickpocketed from", id, references);
+        + CreatureSources(index, LOOT_KIND_PICKPOCKET, "Pickpocketed from", id, references)
+        + BreakdownSources(index, id, references);
 
     if (sources.empty())
-        return Acore::StringFormat("No source found for {}. It is not sold, dropped, crafted, fished or rewarded by "
-                                   "a quest in this database; it may come from disenchanting, prospecting, milling, "
-                                   "an event, a script, or not be obtainable at all.", ItemBrief(*proto));
+        return Acore::StringFormat("No source found for {}. It is not sold, dropped, crafted, fished, rewarded by a "
+                                   "quest or got by disenchanting, prospecting or milling in this database; it may "
+                                   "come from an event, a script, or not be obtainable at all.", ItemBrief(*proto));
 
     return Acore::StringFormat("Sources of {}:\n{}", ItemBrief(*proto), sources);
 }
@@ -11370,7 +11752,7 @@ std::string const& ToolDefinitionsJson()
 {
     static std::string const definitions = R"JSON([
 {"type":"function","function":{"name":"list_inventory","description":"Items in the player's bags and/or bank, with counts; with sell true, what in the bags is not needed and can go to a vendor. Equipped gear is already in the character state. Use sell for 'what should I sell', 'what can I throw away', 'what do I not need'.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all"],"description":"Which storage to list."},"name":{"type":"string","description":"Optional: only items whose name contains this text."},"sell":{"type":"boolean","description":"List only what is safe to sell, judged by the server: junk, gear the character cannot use, gear worse than what it wears. Never judge this yourself from prices."}},"required":[]}}},
-{"type":"function","function":{"name":"lookup_item","description":"One item by name or id: what it is, where a usable item has to be used and what it does, and for gear whether it is an upgrade over what the character wears, scored by the server. Use it for 'what does X do', 'where do I use X', 'is X better than what I wear'; never judge stats yourself.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id. For several items at once separate them with a semicolon, at most 6."}},"required":["query"]}}},
+{"type":"function","function":{"name":"lookup_item","description":"One item by name or id: what it is, where a usable item has to be used and what it does, what it is used for (the recipes it is a reagent of, the quests that ask for it, what it buys when it is a token), what disenchanting, prospecting or milling it gives, and for gear whether it is an upgrade over what the character wears, scored by the server. Use it for 'what does X do', 'what is X used for', 'what does X disenchant into', 'where do I use X', 'is X better than what I wear'; never judge stats yourself.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name, part of a name, or numeric item id. For several items at once separate them with a semicolon, at most 6."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot or type. With upgrades true and nothing else: the best upgrade for every gear slot at once; use that for 'what should I upgrade', 'is my gear ok', 'best upgrade for each slot', never one search per slot. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."},"upgrades":{"type":"boolean","description":"The character's gear as a whole: for each slot the best obtainable item that beats what is worn, biggest gain first. No other argument is needed."},"for_class":{"type":"string","description":"Only when the question is about someone else's class ('best cloth chest for a level 60 mage', 'mail shoulders a shaman can wear'): the class it is for. Never combine with usable_by_player."},"for_level":{"type":"integer","description":"Only when the question states a level that is not the asker's ('for a level 60 mage', 'a staff for level 30'): the level it is for. Never combine with usable_by_player."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only with for_class or for_level, when the question states a side ('for a horde mage')."}},"required":[]}}},
 {"type":"function","function":{"name":"item_sources","description":"Where an item comes from: vendors, quest rewards, drops, containers, gathering and crafting. Use it for any 'where do I get' or 'how do I obtain' question.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Numeric item id (preferred, as in item:123) or the item's name. For several items at once separate them with a semicolon, at most 6: \"item:2756; item:2757\"."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_nearby","description":"NPCs, and mailboxes, closest to where the player stands right now. Use it for every 'nearest', 'nearby' or 'around here' question (vendor, repair, trainer, innkeeper, flight master, bank, mailbox), one call for each kind asked about, and with sells for 'where can I buy X' and 'who sells X'; never answer those from an earlier message or from memory.","parameters":{"type":"object","properties":{"role":{"type":"string","enum":["vendor","repairs","class trainer","profession trainer","flight master","innkeeper","banker","auctioneer","stable master","battlemaster","quest giver","mailbox"],"description":"Service the NPC must offer; 'mailbox' finds the nearest mailboxes instead of an NPC."},"name":{"type":"string","description":"Optional words that must appear in the NPC's name or title, e.g. 'mining', 'reagent', 'rogue'. With role 'class trainer' and no name, only trainers for the player's own class are listed; give a class here only when the player asked about another class. For a profession trainer give the profession, e.g. 'tailoring'; for 'who trains my professions' give no name: one call returns the nearest trainer for each profession the player has; a riding trainer is a profession trainer with the name 'riding'."},"sells":{"type":"string","description":"Something to buy, as words of the item's name: 'water', 'arrow', 'fishing pole', 'bandage'. Lists the nearest vendors that really stock such an item, with the item and its price; role and name are then not needed. Never say what a vendor sells without this or npc_offers."},"zone":{"type":"string","description":"Only when the player names a place: 'in Stormwind', 'in Ironforge', 'in Booty Bay' (use its zone). Lists the matching NPCs that stand in that zone or city, on any continent, instead of the ones nearest to the player."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question is about a side, not about the asker: 'where does a horde priest train', 'where do alliance players learn riding'. Lists the NPCs that serve that side, one for each place, with no distance from the asker."},"for_level":{"type":"integer","description":"Only with sells, when the question states a level that is not the asker's ('a level 20 rogue asks where to buy poison'): the item is picked for that level."}},"required":[]}}},
