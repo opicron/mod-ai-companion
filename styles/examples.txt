@@ -11,6 +11,7 @@ where is my class trainer => find_nearby {"role":"class trainer"}
 who trains warriors, where is the rogue trainer (a class named in the question) => find_nearby {"role":"class trainer","name":"warrior"}
 where do i learn first aid, cooking, mining or another profession => find_nearby {"role":"profession trainer","name":"first aid"}
 who trains my professions, where are my profession trainers => find_nearby {"role":"profession trainer"}
+where can i buy a better weapon, who sells weapons i can use => find_nearby {"sells":"weapon"}
 where can i learn riding or to ride faster => find_nearby {"role":"profession trainer","name":"riding"}
 where can i buy water, food or drink => find_nearby {"sells":"water"}
 who sells arrows or bullets => find_nearby {"sells":"arrow"}
