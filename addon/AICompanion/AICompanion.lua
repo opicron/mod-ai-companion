@@ -1138,8 +1138,32 @@ local function SplitUtf8(text, size)
     return pieces
 end
 
+-- Links the player shift-clicked into the question. The server gets "Name (item:123)": the id says
+-- exactly which one is meant. Returns the text to send and the text to show, which keeps the links.
+local LINK_PATTERN = "|c%x%x%x%x%x%x%x%x|H(%a+):(%-?%d*)[^|]*|h%[([^|]*)%]|h|r"
+local LINK_KINDS = { item = true, quest = true, spell = true }
+
+local function ExpandLinks(text)
+    local wire, shown = {}, {}
+    local position = 1
+    while true do
+        local first, last, kind, id, name = text:find(LINK_PATTERN, position)
+        local plain = text:sub(position, (first or 0) - 1)
+        wire[#wire + 1] = plain
+        shown[#shown + 1] = Sanitize(plain)
+        if not first then
+            break
+        end
+        wire[#wire + 1] = LINK_KINDS[kind] and id ~= "" and name .. " (" .. kind .. ":" .. id .. ")" or name
+        shown[#shown + 1] = text:sub(first, last)
+        position = last + 1
+    end
+    return table.concat(wire), table.concat(shown)
+end
+
 local function Ask(text)
-    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    local shown
+    text, shown = ExpandLinks((text:gsub("^%s+", ""):gsub("%s+$", "")))
     if text == "" then
         return
     end
@@ -1154,7 +1178,7 @@ local function Ask(text)
 
     frame:Show()
     stickToEnd = true
-    AddEntry(COLOR_YOU .. "You:|r ", Sanitize(text))
+    AddEntry(COLOR_YOU .. "You:|r ", shown)
     Relayout()
 
     if state.off then
@@ -1671,6 +1695,23 @@ local function CreateUI()
     input:SetScript("OnEscapePressed", function(self)
         self:ClearFocus()
         frame:Hide()
+    end)
+
+    -- Shift-click on an item (bags, character, loot), quest or spell puts its link in the box while
+    -- the cursor is in it, as in the chat box.
+    local linkedAt
+    hooksecurefunc("ChatEdit_InsertLink", function(link)
+        if link and input:IsVisible() and input:HasFocus()
+            and #input:GetText() + #link <= MAX_REQUEST_BYTES then
+            input:Insert(link)
+            linkedAt = GetTime()
+        end
+    end)
+    -- The client does not know the link was used, so for a stack it goes on to ask how many to split.
+    hooksecurefunc("OpenStackSplitFrame", function()
+        if linkedAt == GetTime() then
+            StackSplitFrame:Hide()
+        end
     end)
 
     frame:SetScript("OnUpdate", function()
