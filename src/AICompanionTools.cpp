@@ -7,6 +7,7 @@
 
 #include "AICompanionSnapshot.h"
 #include "Bag.h"
+#include "ConditionMgr.h"
 #include "Config.h"
 #include <numeric>
 #include "CreatureData.h"
@@ -44,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1753,6 +1755,213 @@ std::string CurrencyText(uint32 extendedCost)
     return out.empty() ? std::string("a special currency") : out;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Conditions: what the server asks before a drop falls or a vendor sells
+// ---------------------------------------------------------------------------------------------
+
+// The server's conditions table gates single loot rows and single vendor items: only for one side,
+// only with a profession, only after a quest, only while an event runs. Without them "X drops Y"
+// and "Z sells it" are said to characters for whom it is not true. Read once; the core keeps the
+// loot ones where a module cannot reach them.
+struct GateIndex
+{
+    std::deque<Condition> Store;
+    std::map<std::tuple<uint32, uint32, int32>, ConditionList> By; // what is gated (kind, group, entry) -> its conditions
+};
+
+GateIndex& AllGates()
+{
+    static GateIndex index = []
+    {
+        GateIndex out;
+        QueryResult result = WorldDatabase.Query("SELECT SourceTypeOrReferenceId, SourceGroup, SourceEntry, ElseGroup, "
+            "ConditionTypeOrReference, ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition "
+            "FROM conditions WHERE SourceTypeOrReferenceId IN (1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 23) "
+            "AND ConditionTypeOrReference > 0");
+        if (!result)
+            return out;
+
+        do
+        {
+            Field* fields = result->Fetch();
+            Condition condition;
+            condition.SourceType = ConditionSourceType(fields[0].Get<int32>());
+            condition.SourceGroup = fields[1].Get<uint32>();
+            condition.SourceEntry = fields[2].Get<int32>();
+            condition.ElseGroup = fields[3].Get<uint32>();
+            condition.ConditionType = ConditionTypes(fields[4].Get<int32>());
+            condition.ConditionValue1 = fields[5].Get<uint32>();
+            condition.ConditionValue2 = fields[6].Get<uint32>();
+            condition.ConditionValue3 = fields[7].Get<uint32>();
+            condition.NegativeCondition = fields[8].Get<bool>();
+            out.Store.push_back(condition);
+            out.By[{ static_cast<uint32>(condition.SourceType), condition.SourceGroup, condition.SourceEntry }]
+                .push_back(&out.Store.back());
+        } while (result->NextRow());
+
+        return out;
+    }();
+    return index;
+}
+
+// One condition as words that follow "only": "for the Horde", "with Mining 150", "during Winter Veil".
+std::string GateWord(Condition const& condition)
+{
+    uint32 const one = condition.ConditionValue1;
+    uint32 const two = condition.ConditionValue2;
+    bool negative = condition.NegativeCondition;
+    auto const maskNames = [](uint32 mask, uint32 count, auto&& nameOf)
+    {
+        std::string names;
+        for (uint32 id = 1; id <= count; ++id)
+            if (mask & (1u << (id - 1)))
+                if (std::string const name = nameOf(id); !name.empty())
+                    names += (names.empty() ? "" : ", ") + name;
+
+        return names;
+    };
+
+    std::string words;
+    switch (condition.ConditionType)
+    {
+        case CONDITION_TEAM:
+            // "Not the Alliance" is the Horde: said as the side it is for.
+            words = ((one == ALLIANCE) != negative) ? "for the Alliance" : "for the Horde";
+            negative = false;
+            break;
+        case CONDITION_SKILL:
+            if (SkillLineEntry const* skill = sSkillLineStore.LookupEntry(one))
+                words = Acore::StringFormat("with {} {}", skill->name[LOCALE_enUS] ? skill->name[LOCALE_enUS] : "a skill",
+                    std::max<uint32>(two, 1));
+            break;
+        case CONDITION_AURA:
+        case CONDITION_SPELL:
+            if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(one))
+                words = Acore::StringFormat(condition.ConditionType == CONDITION_AURA ? "under the effect \"{}\""
+                                                                                      : "knowing the spell \"{}\"",
+                    spell->SpellName[LOCALE_enUS] ? spell->SpellName[LOCALE_enUS] : "of a spell");
+            break;
+        case CONDITION_ITEM:
+        case CONDITION_ITEM_EQUIPPED:
+            if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(one))
+                words = Acore::StringFormat("{} item:{} {}",
+                    condition.ConditionType == CONDITION_ITEM ? "while carrying" : "while wearing", one, item->Name1);
+            break;
+        case CONDITION_QUESTREWARDED:
+        case CONDITION_QUESTTAKEN:
+        case CONDITION_QUEST_COMPLETE:
+        case CONDITION_QUEST_NONE:
+        case CONDITION_QUESTSTATE:
+            if (Quest const* quest = sObjectMgr->GetQuestTemplate(one))
+                words = Acore::StringFormat(
+                    condition.ConditionType == CONDITION_QUESTREWARDED ? "after quest:{} {} is handed in"
+                    : condition.ConditionType == CONDITION_QUESTTAKEN ? "while quest:{} {} is in the log"
+                    : condition.ConditionType == CONDITION_QUEST_COMPLETE ? "while quest:{} {} is ready to hand in"
+                    : condition.ConditionType == CONDITION_QUEST_NONE ? "before quest:{} {} is ever taken"
+                                                                      : "at a certain stage of quest:{} {}",
+                    one, quest->GetTitle());
+            break;
+        case CONDITION_ACTIVE_EVENT:
+        {
+            GameEventMgr::GameEventDataMap const& events = sGameEventMgr->GetEventMap();
+            if (one < events.size() && !events[one].Description.empty())
+                words = "during the event \"" + events[one].Description + "\"";
+            break;
+        }
+        case CONDITION_REPUTATION_RANK:
+            if (FactionEntry const* faction = sFactionStore.LookupEntry(one))
+            {
+                static char const* const ranks[] = { "Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored",
+                                                     "Revered", "Exalted" };
+                uint32 lowest = 0;
+                while (lowest < 7 && !(two & (1u << lowest)))
+                    ++lowest;
+
+                words = Acore::StringFormat("at {} or better with {}", ranks[lowest],
+                    faction->name[LOCALE_enUS] ? faction->name[LOCALE_enUS] : "a faction");
+            }
+            break;
+        case CONDITION_CLASS:
+            words = "for " + maskNames(one, MAX_CLASSES - 1, [](uint32 id)
+            {
+                ChrClassesEntry const* entry = sChrClassesStore.LookupEntry(id);
+                return entry && entry->name[LOCALE_enUS] ? std::string(entry->name[LOCALE_enUS]) : std::string();
+            });
+            break;
+        case CONDITION_RACE:
+            words = "for " + maskNames(one, 11, [](uint32 id)
+            {
+                ChrRacesEntry const* entry = sChrRacesStore.LookupEntry(id);
+                return entry && entry->name[LOCALE_enUS] ? std::string(entry->name[LOCALE_enUS]) : std::string();
+            });
+            break;
+        case CONDITION_LEVEL:
+            words = Acore::StringFormat("at level {}{}", one,
+                two == 1 ? " and above (not counting it)" : two == 2 ? " and below (not counting it)"
+                : two == 3 ? " or above" : two == 4 ? " or below" : "");
+            break;
+        default:
+            break;
+    }
+
+    if (words.empty() || words == "for ")
+        return "under a special condition";
+
+    return (negative ? "unless " : "only ") + words;
+}
+
+struct Gate
+{
+    std::string Text;     // empty: nothing is asked
+    bool        Unmet = false; // the asking character does not pass (false when nobody is asking)
+};
+
+// The gate on one loot row or one vendor item. Conditions of one group all have to hold; any one
+// group is enough.
+Gate GateOf(uint32 kind, uint32 group, int32 entry)
+{
+    GateIndex& index = AllGates();
+    auto const found = index.By.find({ kind, group, entry });
+    if (found == index.By.end())
+        return {};
+
+    std::map<uint32, std::string> groups;
+    for (Condition const* condition : found->second)
+    {
+        std::string& words = groups[condition->ElseGroup];
+        std::string const word = GateWord(*condition);
+        if (words.find(word) == std::string::npos)
+            words += (words.empty() ? "" : " and ") + word;
+    }
+
+    Gate gate;
+    for (auto const& [id, words] : groups)
+        gate.Text += (gate.Text.empty() ? "" : "; or ") + words;
+
+    gate.Unmet = ActivePlayer && !sConditionMgr->IsObjectMeetToConditions(ActivePlayer, found->second);
+    return gate;
+}
+
+Gate VendorGate(uint32 vendor, uint32 item)
+{
+    return GateOf(CONDITION_SOURCE_TYPE_NPC_VENDOR, vendor, static_cast<int32>(item));
+}
+
+// Two gates that both have to be passed (a row that points at a shared table, and the row in it).
+Gate BothGates(Gate const& first, Gate const& second)
+{
+    if (first.Text.empty() || second.Text.empty())
+        return first.Text.empty() ? second : first;
+
+    return { first.Text == second.Text ? first.Text : first.Text + " and " + second.Text, first.Unmet || second.Unmet };
+}
+
+std::string GateNote(Gate const& gate)
+{
+    return gate.Text.empty() ? std::string()
+        : ", " + gate.Text + (gate.Unmet ? " (the character does not meet this)" : "");
+}
+
 std::string PriceText(uint32 vendor, ItemTemplate const& proto)
 {
     uint32 const cost = SpecialCost(vendor, proto.ItemId);
@@ -1819,6 +2028,11 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
             FactionTemplateEntry const* faction =
                 creature ? sFactionTemplateStore.LookupEntry(creature->faction) : nullptr;
             if (!creature || (anyWeapon && SpecialCost(entry, itemId)))
+                continue;
+
+            // Stock the vendor keeps back from this character (an event that is not running, a
+            // standing it lacks) is not something to send it for.
+            if (VendorGate(entry, itemId).Unmet)
                 continue;
 
             if (faction && playerFaction && faction->IsHostileTo(*playerFaction))
@@ -4985,13 +5199,34 @@ struct Drop
     bool  Quest = false;
     bool  Shared = false; // reached through a reference table; Chance is then the chance to roll that table
     float Real = 0.0f;    // the item's own chance, worked out through groups and shared tables; 0: not known
+    std::string Gate;     // what the server asks before it falls ("only for the Horde"); empty: nothing
+    bool  Unmet = false;  // the asking character does not pass that
 
-    // Best first: direct drops before shared tables, then by chance.
+    // Best first: what the character can get before what it cannot, direct drops before shared
+    // tables, then by chance.
     bool operator<(Drop const& other) const
     {
-        return Shared != other.Shared ? !Shared : (Real > 0.0f ? Real : Chance) > (other.Real > 0.0f ? other.Real : other.Chance);
+        return Unmet != other.Unmet ? !Unmet : Shared != other.Shared ? !Shared : (Real > 0.0f ? Real : Chance) > (other.Real > 0.0f ? other.Real : other.Chance);
     }
 };
+
+// What the conditions table calls each loot table.
+uint32 LootGateKind(LootKind kind)
+{
+    switch (kind)
+    {
+        case LOOT_KIND_CREATURE:    return CONDITION_SOURCE_TYPE_CREATURE_LOOT_TEMPLATE;
+        case LOOT_KIND_SKINNING:    return CONDITION_SOURCE_TYPE_SKINNING_LOOT_TEMPLATE;
+        case LOOT_KIND_PICKPOCKET:  return CONDITION_SOURCE_TYPE_PICKPOCKETING_LOOT_TEMPLATE;
+        case LOOT_KIND_GAMEOBJECT:  return CONDITION_SOURCE_TYPE_GAMEOBJECT_LOOT_TEMPLATE;
+        case LOOT_KIND_ITEM:        return CONDITION_SOURCE_TYPE_ITEM_LOOT_TEMPLATE;
+        case LOOT_KIND_FISHING:     return CONDITION_SOURCE_TYPE_FISHING_LOOT_TEMPLATE;
+        case LOOT_KIND_DISENCHANT:  return CONDITION_SOURCE_TYPE_DISENCHANT_LOOT_TEMPLATE;
+        case LOOT_KIND_PROSPECTING: return CONDITION_SOURCE_TYPE_PROSPECTING_LOOT_TEMPLATE;
+        case LOOT_KIND_MILLING:     return CONDITION_SOURCE_TYPE_MILLING_LOOT_TEMPLATE;
+        default:                    return CONDITION_SOURCE_TYPE_REFERENCE_LOOT_TEMPLATE;
+    }
+}
 
 // Loot id (of the given table) -> how that loot yields the item.
 std::map<uint32, Drop> CollectDrops(SourceIndex const& index, LootKind kind, uint32 itemId,
@@ -5000,13 +5235,22 @@ std::map<uint32, Drop> CollectDrops(SourceIndex const& index, LootKind kind, uin
     std::map<uint32, Drop> drops;
     if (auto const found = index.ByItem[kind].find(itemId); found != index.ByItem[kind].end())
         for (LootRow const& row : found->second)
+        {
+            Gate const gate = GateOf(LootGateKind(kind), row.Entry, static_cast<int32>(itemId));
             drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, false,
-                row.Chance > 0.0f ? 0.0f : ItemChance(index, kind, row.Entry, itemId) });
+                row.Chance > 0.0f ? 0.0f : ItemChance(index, kind, row.Entry, itemId), gate.Text, gate.Unmet });
+        }
 
     for (uint32 const reference : references)
         if (auto const found = index.ByReference[kind].find(reference); found != index.ByReference[kind].end())
             for (LootRow const& row : found->second)
-                drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, true, ItemChance(index, kind, row.Entry, itemId) });
+            {
+                // The row that points at the shared table can be gated, and so can the item's row in it.
+                Gate const gate = BothGates(GateOf(LootGateKind(kind), row.Entry, static_cast<int32>(reference)),
+                    GateOf(CONDITION_SOURCE_TYPE_REFERENCE_LOOT_TEMPLATE, reference, static_cast<int32>(itemId)));
+                drops.emplace(row.Entry, Drop{ row.Chance, row.Quest, true, ItemChance(index, kind, row.Entry, itemId),
+                    gate.Text, gate.Unmet });
+            }
 
     return drops;
 }
@@ -5027,6 +5271,9 @@ std::string ChanceText(Drop const& drop)
         : std::string("equal share of a loot group");
     if (drop.Quest)
         out += ", only while on the quest that needs it";
+
+    if (!drop.Gate.empty())
+        out += ", " + drop.Gate + (drop.Unmet ? " (the character does not meet this)" : "");
 
     return out;
 }
@@ -5209,6 +5456,7 @@ std::string VendorSources(ItemTemplate const& proto)
         uint32            Entry;
         VendorItem const* Item;
         bool              Hostile = false; // of the other faction: it will not sell to the character
+        Gate              Asked = {};      // what the vendor asks before it sells this item
     };
 
     std::vector<Seller> sellers;
@@ -5227,13 +5475,14 @@ std::string VendorSources(ItemTemplate const& proto)
             sFactionTemplateStore.LookupEntry(sObjectMgr->GetCreatureTemplate(entry)->faction);
         FactionTemplateEntry const* own = ActivePlayer ? ActivePlayer->GetFactionTemplateEntry() : nullptr;
         sellers.push_back({ CreaturePlace(entry).Distance, entry, *sold,
-                            faction && own && faction->IsHostileTo(*own) });
+                            faction && own && faction->IsHostileTo(*own), VendorGate(entry, proto.ItemId) });
     }
 
-    // The character's own side first, then nearest first.
+    // The character's own side first, then the ones that sell it to this character, then nearest first.
     std::stable_sort(sellers.begin(), sellers.end(), [](Seller const& left, Seller const& right)
     {
-        return left.Hostile != right.Hostile ? !left.Hostile : left.Distance < right.Distance;
+        return left.Hostile != right.Hostile ? !left.Hostile
+            : left.Asked.Unmet != right.Asked.Unmet ? !left.Asked.Unmet : left.Distance < right.Distance;
     });
     total = sellers.size();
     for (std::size_t i = 0; i < std::min(sellers.size(), MaxSourcesListed); ++i)
@@ -5250,7 +5499,8 @@ std::string VendorSources(ItemTemplate const& proto)
             sold->ExtendedCost ? "costs " + CurrencyText(sold->ExtendedCost) + ", not just gold"
                                : Money(proto.BuyPrice),
             std::string(sold->maxcount ? ", limited stock" : "")
-                + (sellers[i].Hostile ? ", of the other faction: it will not sell to the character" : ""),
+                + (sellers[i].Hostile ? ", of the other faction: it will not sell to the character" : "")
+                + GateNote(sellers[i].Asked),
             SourceRow(Parts({ place.Way, Acore::StringFormat("[[npc:{}]]", entry), place.Where,
                 sold->ExtendedCost ? Dim(CurrencyText(sold->ExtendedCost)) : Coins(proto.BuyPrice),
                 sellers[i].Hostile ? Bad("other faction") : std::string() })));
@@ -5374,7 +5624,10 @@ bool ObtainableNow(Player* player, ItemTemplate const& proto)
 {
     // Sold by a vendor that stands in the world now: a holiday stall out of season does not count.
     if (auto const vendors = VendorsByItem().find(proto.ItemId); vendors != VendorsByItem().end())
-        if (std::any_of(vendors->second.begin(), vendors->second.end(), [](uint32 vendor) { return HasSpawn(vendor); }))
+        if (std::any_of(vendors->second.begin(), vendors->second.end(), [&proto](uint32 vendor)
+            {
+                return HasSpawn(vendor) && !VendorGate(vendor, proto.ItemId).Unmet;
+            }))
             return true;
 
     // Made by a profession: a spell that belongs to no profession (a developers' "Summon Smithing
@@ -7537,10 +7790,20 @@ void CollectLoot(SourceIndex const& index, LootKind kind, uint32 lootId, bool sh
     for (LootContent const& row : found->second)
     {
         if (row.Reference)
+        {
+            // A whole shared table the character is shut out of (the other side's) is left out.
+            if (GateOf(LootGateKind(kind), lootId, static_cast<int32>(row.Reference)).Unmet)
+                continue;
+
             CollectLoot(index, LOOT_KIND_REFERENCE, row.Reference, true, shared ? tableChance : row.Chance,
                 depth + 1, out);
+        }
         else
-            out.emplace(row.Item, Drop{ shared ? tableChance : row.Chance, row.Quest, shared });
+        {
+            Gate const gate = GateOf(LootGateKind(kind), lootId, static_cast<int32>(row.Item));
+            out.emplace(row.Item, Drop{ shared ? tableChance : row.Chance, row.Quest, shared, 0.0f, gate.Text,
+                gate.Unmet });
+        }
     }
 }
 
@@ -7894,7 +8157,7 @@ std::string NpcOffers(Player* player, std::string_view query, uint32 fromLevel, 
 
             std::string const price = sold->ExtendedCost ? CurrencyText(sold->ExtendedCost) : Money(proto->BuyPrice);
             out += Acore::StringFormat("- {} - {}{}{}{}\n", ItemBrief(*proto),
-                sold->ExtendedCost ? "costs " + price : price,
+                (sold->ExtendedCost ? "costs " + price : price) + GateNote(VendorGate(creature->Entry, sold->item)),
                 proto->BuyCount > 1 ? Acore::StringFormat(" for {}", proto->BuyCount) : std::string(),
                 sold->maxcount ? ", limited stock" : "",
                 DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", sold->item),
