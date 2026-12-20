@@ -172,6 +172,14 @@ AICompanion.StylesDir = ""
 #     Default:     "" (built-in style)
 AICompanion.Style = ""
 
+# AICompanion.CompactTools
+#     Description: Experiment. Compact tools that stand in for several lookups,
+#                  separated by commas: "me" (bags, selling, upgrades, talents,
+#                  reputation, party, professions in one tool). The lookups
+#                  underneath are unchanged. Empty: the full list of lookups.
+#     Default:     ""
+AICompanion.CompactTools = ""
+
 # AICompanion.EvalFile
 #     Description: File that questions asked with the console command
 #                  ".aicompanion ask <character> <style> <question>" are

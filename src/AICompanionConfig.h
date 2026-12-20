@@ -31,6 +31,7 @@ struct Config
     std::string guidesDir;
     std::string stylesDir;
     std::string style;
+    std::string compactTools; // experiment: compact tools that stand in for several lookups ("me,route")
     std::string evalFile;
     bool        travelEnabled = false;
     uint32_t    travelMinSecurity = 2;

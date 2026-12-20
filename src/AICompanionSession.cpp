@@ -242,7 +242,7 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
 {
     nlohmann::json messages = nlohmann::json::array();
     messages.push_back({ { "role", "system" },
-                         { "content", config.systemPrompt + "\n\n" + ToolInstructions() + GuideIndex()
+                         { "content", config.systemPrompt + "\n\n" + ToolInstructionsFor() + GuideIndex()
                                           + (styleRules.empty() ? std::string()
                                                  : "\n\nHow to write your answer:\n" + styleRules) } });
     for (ChatTurn const& turn : session.History)
@@ -535,7 +535,7 @@ std::string NamedTarget(std::vector<ToolCall> const& calls)
 void RunJob(Job& job)
 {
     Config const config = GetConfig();
-    nlohmann::json const tools = nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false);
+    nlohmann::json const tools = nlohmann::json::parse(ToolDefinitionsFor(), nullptr, false);
 
     // A style that takes the final answer as a form: the model never writes free text. Every reply
     // is a tool call, a lookup or "answer" with the entries to show and one sentence, and the
@@ -1023,7 +1023,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             if (std::size_t const at = job.Snapshot.find("\nLevel: "); !level && at != std::string::npos)
                 level = static_cast<uint32>(std::atoi(job.Snapshot.c_str() + at + 8));
 
-            call.View = ModelView(call.Result, job.Rows, call.Name, level);
+            call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments), level);
             // Whether any lookup of this answer came with the server's own conclusion.
             // (A plain "Facts" line of distances does not count: sentences kept on it still claimed
             // "fits your level" and the like.)

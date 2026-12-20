@@ -2,6 +2,7 @@
 
 #include "AICompanionTools.h"
 #include "AICompanionChecks.h"
+#include "AICompanionConfig.h"
 #include "AICompanionLootLinks.h"
 #include "PoolMgr.h"
 
@@ -12551,6 +12552,256 @@ char const* ToolInstructions()
            "for two or three.";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Compact tools (an experiment, AICompanion.CompactTools): one tool with a topic stands in for
+// several lookups. The lookups underneath are the same ones; only what the model is offered and
+// has to choose from changes, so both can be asked the same questions and compared.
+// ---------------------------------------------------------------------------------------------
+
+bool CompactOn(std::string_view tool)
+{
+    std::string const chosen = "," + GetConfig().compactTools + ",";
+    return chosen.find("," + std::string(tool) + ",") != std::string::npos;
+}
+
+constexpr char const* MeDefinition = R"JSON({"type":"function","function":{"name":"me","description":"About the asking character itself, one topic for each call. bags: what it carries (location, name). sell: what in its bags is not needed and can go to a vendor, judged by the server; for 'what should I sell', 'what can I throw away'. upgrades: the best obtainable upgrade for every gear slot at once and whether its gear is ok for its level; for 'what should I upgrade', 'is my gear ok', never one search per slot. talents: its trees, unspent points and the next picks of this server's build for its spec; for 'which talents should I take'. reputation: every standing, or with faction how to gain standing there and what each standing unlocks. party: the other group members, bots included (member, detail). professions: its professions and what it can craft. Equipped gear, quests and position are already in the character state.","parameters":{"type":"object","properties":{"about":{"type":"string","enum":["bags","sell","upgrades","talents","reputation","party","professions"],"description":"The topic."},"location":{"type":"string","enum":["bags","bank","all"],"description":"With bags: which storage to list."},"name":{"type":"string","description":"With bags: only items whose name contains this text."},"faction":{"type":"string","description":"With reputation: faction name or part of it, for example Timbermaw Hold."},"member":{"type":"string","description":"With party: only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"With party: gear also lists what each member wears, bags what each carries."}},"required":["about"]}}})JSON";
+
+// A compact call as the lookup underneath it. False when it is no compact call.
+bool ToClassic(std::string& name, nlohmann::json& arguments)
+{
+    // Two are the same lookup under a shorter name, with the same arguments.
+    if (name == "route" || name == "nearby")
+    {
+        name = name == "route" ? "flight_paths" : "find_nearby";
+        return true;
+    }
+
+    if (name != "me")
+        return false;
+
+    std::string const about = arguments.value("about", std::string());
+    nlohmann::json out = nlohmann::json::object();
+    auto const carry = [&](char const* key)
+    {
+        if (arguments.contains(key))
+            out[key] = arguments[key];
+    };
+
+    if (about == "bags")
+    {
+        name = "list_inventory";
+        carry("location");
+        carry("name");
+    }
+    else if (about == "sell")
+    {
+        name = "list_inventory";
+        out["sell"] = true;
+    }
+    else if (about == "upgrades")
+    {
+        name = "find_items";
+        out["upgrades"] = true;
+    }
+    else if (about == "talents")
+        name = "talents";
+    else if (about == "reputation")
+    {
+        name = "reputation";
+        carry("faction");
+    }
+    else if (about == "party")
+    {
+        name = "party_status";
+        carry("member");
+        carry("detail");
+    }
+    else if (about == "professions")
+        name = "profession_info";
+    else
+        return false;
+
+    arguments = std::move(out);
+    return true;
+}
+
+// The other way round, for the worked examples: a lookup as the compact call that stands in for it.
+bool ToCompact(std::string& name, nlohmann::json& arguments)
+{
+    if ((name == "flight_paths" && CompactOn("route")) || (name == "find_nearby" && CompactOn("nearby")))
+    {
+        name = name == "flight_paths" ? "route" : "nearby";
+        return true;
+    }
+
+    if (!CompactOn("me"))
+        return false;
+
+    nlohmann::json out = nlohmann::json::object();
+    auto const carry = [&](char const* key)
+    {
+        if (arguments.contains(key))
+            out[key] = arguments[key];
+    };
+
+    if (name == "list_inventory")
+    {
+        bool const sell = arguments.value("sell", false);
+        out["about"] = sell ? "sell" : "bags";
+        if (!sell)
+        {
+            carry("location");
+            carry("name");
+        }
+    }
+    else if (name == "find_items" && arguments.value("upgrades", false))
+        out["about"] = "upgrades";
+    else if (name == "talents")
+        out["about"] = "talents";
+    else if (name == "reputation")
+    {
+        out["about"] = "reputation";
+        carry("faction");
+    }
+    else if (name == "party_status")
+    {
+        out["about"] = "party";
+        carry("member");
+        carry("detail");
+    }
+    else if (name == "profession_info" && arguments.empty())
+        out["about"] = "professions";
+    else
+        return false;
+
+    name = "me";
+    arguments = std::move(out);
+    return true;
+}
+
+// "what should i sell => list_inventory {...}" with every lookup in it written as its compact call.
+std::string CompactExample(std::string const& line)
+{
+    std::string out;
+    std::size_t at = 0;
+    while (at < line.size())
+    {
+        // A call is a tool name, a space and a flat object of arguments.
+        std::size_t const open = line.find(" {", at);
+        std::size_t const close = open == std::string::npos ? open : line.find('}', open);
+        if (close == std::string::npos)
+            break;
+
+        std::size_t start = open;
+        while (start > at && (std::isalnum(static_cast<unsigned char>(line[start - 1])) || line[start - 1] == '_'))
+            --start;
+
+        std::string name = line.substr(start, open - start);
+        nlohmann::json arguments = nlohmann::json::parse(line.substr(open + 1, close - open), nullptr, false);
+        out += line.substr(at, start - at);
+        if (!name.empty() && arguments.is_object() && ToCompact(name, arguments))
+            out += name + " " + arguments.dump();
+        else
+            out += line.substr(start, close + 1 - start);
+
+        at = close + 1;
+    }
+
+    return out + line.substr(at);
+}
+
+// Text written for the full list of lookups (a result that says "call find_nearby", the tool
+// instructions) with the names of the compact tools that are switched on.
+std::string CompactNames(std::string text)
+{
+    auto const rename = [&text](std::string_view from, std::string_view to)
+    {
+        for (std::size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+            text.replace(at, from.size(), to);
+    };
+
+    if (CompactOn("route"))
+        rename("flight_paths", "route");
+
+    if (CompactOn("nearby"))
+        rename("find_nearby", "nearby");
+
+    return text;
+}
+
+std::string ToolDefinitionsFor()
+{
+    bool const me = CompactOn("me");
+    bool const route = CompactOn("route");
+    bool const nearby = CompactOn("nearby");
+    if (!me && !route && !nearby)
+        return ToolDefinitionsJson();
+
+    nlohmann::json tools = nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false);
+    nlohmann::json kept = nlohmann::json::array();
+    if (me)
+        kept.push_back(nlohmann::json::parse(MeDefinition, nullptr, false));
+
+    for (auto& tool : tools)
+    {
+        std::string const name = tool["function"].value("name", std::string());
+        if (me && (name == "list_inventory" || name == "talents" || name == "reputation" || name == "party_status"))
+            continue;
+
+        // The whole-gear search moved to the compact tool: the item search no longer offers it.
+        if (me && name == "find_items")
+        {
+            tool["function"]["parameters"]["properties"].erase("upgrades");
+            std::string description = tool["function"].value("description", std::string());
+            std::size_t const from = description.find(" With upgrades true");
+            std::size_t const to = description.find(" Use lookup_item instead");
+            if (from != std::string::npos && to != std::string::npos && to > from)
+                description.erase(from, to - from);
+
+            tool["function"]["description"] = description;
+        }
+
+        // The same lookup under a shorter name and with a shorter description; its arguments stay.
+        if (route && name == "flight_paths")
+        {
+            tool["function"]["name"] = "route";
+            tool["function"]["description"] = "Getting somewhere, and the flight points and boats of a place. With "
+                "to: the way there from where the player stands, as steps, over flights, boats and zeppelins; for "
+                "'how do I get to X', 'can I fly to X', 'is there a boat to X'. Without to: the flight points of the "
+                "player's side, closest first, each known or not discovered yet, and the boats of the zone; for "
+                "'which flight paths am I missing', 'where is the flight point in X'.";
+        }
+
+        if (nearby && name == "find_nearby")
+        {
+            tool["function"]["name"] = "nearby";
+            tool["function"]["description"] = "What is closest to where the player stands right now: NPCs by the "
+                "service they offer, mailboxes, and with sells the vendors that stock something. For every "
+                "'nearest', 'nearby', 'around here', 'where can I buy X' and 'who sells X' question, one call for "
+                "each kind asked about; never answer those from an earlier message or from memory.";
+        }
+
+        kept.push_back(tool);
+    }
+
+    return CompactNames(kept.dump());
+}
+
+std::string ToolInstructionsFor()
+{
+    return CompactNames(ToolInstructions());
+}
+
+std::string ClassicToolName(std::string const& name, std::string const& argumentsJson)
+{
+    std::string classic = name;
+    nlohmann::json arguments = nlohmann::json::parse(argumentsJson.empty() ? "{}" : argumentsJson, nullptr, false);
+    if (arguments.is_object())
+        ToClassic(classic, arguments);
+
+    return classic;
+}
+
 std::string ExamplesFor(std::string const& directory, std::string const& question)
 {
     constexpr std::size_t MaxExamples = 4;
@@ -12643,7 +12894,7 @@ std::string ExamplesFor(std::string const& directory, std::string const& questio
     std::stable_sort(scored.begin(), scored.end(), [](auto const& a, auto const& b) { return a.first > b.first; });
     std::string out;
     for (std::size_t i = 0; i < std::min(scored.size(), MaxExamples); ++i)
-        out += "- " + scored[i].second + "\n";
+        out += "- " + CompactNames(CompactExample(scored[i].second)) + "\n";
 
     return out;
 }
@@ -12703,7 +12954,44 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name)
 
 std::string RunTool(Player* player, std::string const& name, std::string const& argumentsJson);
 
+std::string ExecuteClassic(Player* player, std::string const& name, std::string const& argumentsJson, bool* usable,
+    RowBook* rows);
+
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson, bool* usable,
+    RowBook* rows)
+{
+    // A compact tool is checked against its own definition, then run as the lookup underneath it.
+    if (name == "me")
+    {
+        nlohmann::json arguments = nlohmann::json::parse(argumentsJson.empty() ? "{}" : argumentsJson, nullptr, false);
+        nlohmann::json const definition = nlohmann::json::parse(MeDefinition, nullptr, false);
+        std::string const problem = arguments.is_object()
+            ? ArgumentProblem(definition["function"]["parameters"], arguments)
+            : std::string("The arguments are not a JSON object.");
+        std::string classic = name;
+        if (!problem.empty() || !ToClassic(classic, arguments))
+        {
+            if (usable)
+                *usable = false;
+
+            return (problem.empty() ? std::string("Give about: bags, sell, upgrades, talents, reputation, party or "
+                                                  "professions.")
+                                    : problem)
+                + " Nothing was looked up; call the tool again with corrected arguments.";
+        }
+
+        return CompactNames(ExecuteClassic(player, classic, arguments.dump(), usable, rows));
+    }
+
+    // The same lookup under a shorter name: its arguments are checked as that lookup's.
+    if (name == "route" || name == "nearby")
+        return CompactNames(ExecuteClassic(player, name == "route" ? "flight_paths" : "find_nearby", argumentsJson,
+            usable, rows));
+
+    return CompactNames(ExecuteClassic(player, name, argumentsJson, usable, rows));
+}
+
+std::string ExecuteClassic(Player* player, std::string const& name, std::string const& argumentsJson, bool* usable,
     RowBook* rows)
 {
     LastLookupMissed = false;

@@ -59,6 +59,16 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
 // Empty when there is no such file or nothing in it resembles the question. Reads the file each time.
 std::string ExamplesFor(std::string const& directory, std::string const& question);
 
+// The tool definitions sent to the model: ToolDefinitionsJson(), with the compact tools switched on
+// in the configuration standing in for the lookups they replace. Safe from any thread.
+std::string ToolDefinitionsFor();
+
+// The tool instructions with the names of the compact tools that are switched on.
+std::string ToolInstructionsFor();
+
+// The lookup a call runs as: a compact tool's call as the lookup underneath it, anything else as it is.
+std::string ClassicToolName(std::string const& name, std::string const& argumentsJson);
+
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
 // With `rows`, list lookups register a finished line for each entry there and tag the entry with its
