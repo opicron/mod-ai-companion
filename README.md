@@ -28,6 +28,8 @@ It works with the language model you choose: a hosted provider with an API key, 
 - **A named thing is always answered.** A finished quest, a raid boss, another class's quest, a holiday NPC: you get it, with why it is not for you now.
 - **The server decides, the model words it.** Rows, distances, levels and verdicts come from game data; the model picks the lookup and writes one closing sentence.
 - **One row, no summary.** When one entry is the answer, that is all you see.
+- **It says what the server asks first.** A drop that only falls for one side, a vendor item only sold during an event or at a standing: the line says so, and what your character cannot get is not offered to it.
+- **Real chances.** A drop from a shared loot table reads "about 0.005% chance", worked out through the table, not "a small part of that".
 
 ## Examples
 
@@ -55,6 +57,8 @@ More things to ask:
 - *Which of my quests are my bots missing?*
 - *What comes after this quest, and how many steps are left?*
 - *Is my gear ok for my level? Can I fish here? Where do I learn riding?*
+- *What is linen cloth used for? What does copper ore prospect into? Where does strange dust come from?*
+- *What can I buy with Emblems of Heroism? What does this key open? Which set is this robe part of?*
 - *How do I get to Stormwind? Which boat goes to Northrend?*
 
 You can also ask for someone else. When the question states a level, a class, a side or a starting
@@ -241,6 +245,83 @@ The `.conf.dist` file documents each one in full.
 
 </details>
 
+## Measured
+
+Numbers from the author's own server, in December 2026: one mid-size language model run locally behind an OpenAI-compatible endpoint, reasoning off, temperature 0. Questions were asked through the console as random bot characters of every class and level. A different model or server will give different numbers; the method is the part to copy (see Tests below).
+
+### How good the answers are
+
+A second, stronger model read every answer next to the lookup results it was built from and marked it flawed for any wrong statement, fact from memory, missing key part, wrong lookup or untidy layout.
+
+| Round | Questions | Without any flaw |
+|---|---|---|
+| First bot round | 72 | 33% |
+| After nine rounds of fixes | 60 to 72 each | about 60% |
+| 304-question round, 38 characters | 304 | 69% |
+
+What was wrong in the 304-question round (an answer can have several):
+
+| Kind of flaw | Answers |
+|---|---|
+| The lookup's result was wrong or lacked something | 36 |
+| A key part of the answer was missing | 28 |
+| Layout: a sentence that repeats the rows, prose where rows existed | 23 |
+| A wrong statement | 20 |
+| A server verdict that misleads | 18 |
+| A fact from the model's memory | 16 |
+| The wrong lookup was chosen | 2 |
+
+- Questions about someone else ("best chest for a level 60 mage") scored about the same as questions about the asker: roughly two thirds without a flaw.
+- The biggest single gain came from the server dropping the model's closing sentence unless a lookup had worked out a verdict to back it.
+- With reasoning switched on, answers without a finding rose from 47 to 60 of 98, at about 2 seconds more per answer.
+- A separate check without any model compares every server verdict with the numbers in the same result and with the database: 10,044 checks over 159 characters, 5 failed, all five from test data that had gone stale.
+
+### How repeatable they are
+
+The same 40 questions asked twice:
+
+| | Temperature 0.5 | Temperature 0, with worked examples |
+|---|---|---|
+| Same lookups with the same arguments | 30 of 40 | 37 of 40 |
+| Identical whole answer | 5 of 40 | 16 of 40 |
+
+### How fast they are
+
+| | |
+|---|---|
+| Time for one answer | median 3.3 s, mean 4.5 s |
+| Model calls per question | 2 (choose the lookup, then word the answer) |
+| Questions answered with exactly one lookup | 92% |
+| Prompt size | about 9,000 tokens per call, of which the 24 lookup definitions are about 5,500 |
+| Share of the prompt served from the model server's cache | 85% and more: the long start of the request never changes |
+| A lookup on the game thread | a few milliseconds for most; about 230 ms for the whole-gear upgrade search |
+| Answer style `handles` against `table` | 4 s against 6 s on average over 90 questions |
+
+Several questions at once (the same five questions, model server allowing six in parallel):
+
+| At the same time | Each answer takes | Answers per minute |
+|---|---|---|
+| 1 | about 3.2 s | 18 |
+| 2 | about 3.9 s | |
+| 4 | about 6.0 s | 37 |
+| 5 | about 7.5 s | 36 |
+
+The first token still arrives within about a second at every width; the streams share the model's output speed. Four at once is where the gain levels off, which is why `AICompanion.Workers` is 4 here.
+
+### What the server's data holds
+
+Counts from this server's world database, to show why some rules exist:
+
+| | |
+|---|---|
+| Drops the server only gives under a condition (one side, a profession, a quest, an effect) | 1,499 loot rows, plus 334 rows in shared loot tables |
+| Vendor items only sold under a condition (an event running, a standing, a quest) | 243 |
+| Quests only offered under a condition | 328 |
+| Bosses whose loot sits in a chest, not on the boss | 207 pairs |
+| Creatures that count as a kill of another one (quest stand-ins) | 495 |
+| Creatures only brought out by another creature's or object's script | 206 |
+| Items that can be disenchanted | 18,527, sharing 56 disenchant tables |
+
 ## Good to know
 
 - **Privacy.** Questions and a snapshot of the asking character go to the model endpoint you configure, and nowhere else. Run the model yourself if that must stay on your network.
@@ -254,7 +335,7 @@ The `.conf.dist` file documents each one in full.
 - Filter only for "this character, now", and fall back to what exists when that leaves nothing.
 - Say why an entry is not for the character instead of dropping it, and give every listed entry a row.
 - Decide from game data, never from text a lookup wrote.
-- No new database queries: a failed query stops the world server. Use the data the server holds in memory.
+- Prefer the data the server holds in memory. A failed database query stops the world server: before adding one, check the table's columns on your live database, not in the source tree.
 - When the model picks the wrong lookup, add a line to `styles/examples.txt` rather than another rule.
 - After a restart, run each new lookup with `.aicompanion tool - <tool> <json>` before trusting it.
 
@@ -276,6 +357,6 @@ The `.conf.dist` file documents each one in full.
 
 ## Credits and license
 
-Built on [AzerothCore](https://www.azerothcore.org/). Several lookups and the answer checks were prompted by comparing notes with [mod-llm-guide](https://github.com/Hokken/mod-llm-guide); the code here is independent. Bundles [cpp-httplib](https://github.com/yhirose/cpp-httplib) and [JSON for Modern C++](https://github.com/nlohmann/json) (both MIT). Released under the [GNU GPL v2 or later](LICENSE).
+Built on [AzerothCore](https://www.azerothcore.org/). Several lookups and the answer checks were prompted by comparing notes with [mod-llm-guide](https://github.com/Hokken/mod-llm-guide); the code here is independent. Bundles [cpp-httplib](https://github.com/yhirose/cpp-httplib) and [JSON for Modern C++](https://github.com/nlohmann/json) (both MIT). Released under the [GNU GPL v2 or later](LICENSE). The cross-links between things (what an item is used for, disenchanting, boss chests, quest stand-ins) and the way drop chances are worked out follow what the [AoWoW](https://github.com/Sarjuuk/aowow) database viewer derives from the same tables, and its hand-kept list of bosses whose loot is in a chest is included. Reading the server's conditions table was prompted by [acore-data](https://github.com/avirar/acore-data).
 
 World of Warcraft is a trademark of Blizzard Entertainment. This project is not affiliated with or endorsed by Blizzard.
