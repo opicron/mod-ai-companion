@@ -2,6 +2,7 @@
 
 #include "AICompanionTools.h"
 #include "AICompanionChecks.h"
+#include "AICompanionLootLinks.h"
 #include "PoolMgr.h"
 
 #include "AICompanionSnapshot.h"
@@ -754,6 +755,7 @@ std::string ItemUse(ItemTemplate const& proto)
 
 std::string ItemBreakdown(ItemTemplate const& proto);
 std::string ItemUsedFor(ItemTemplate const& proto);
+std::string ItemSetText(ItemTemplate const& proto);
 
 std::string ItemDetails(ItemTemplate const& proto, Player* player)
 {
@@ -782,6 +784,7 @@ std::string ItemDetails(ItemTemplate const& proto, Player* player)
         out += "  description: " + proto.Description + "\n";
 
     out += ItemUse(proto);
+    out += ItemSetText(proto);
     out += ItemBreakdown(proto);
     out += ItemUsedFor(proto);
     out += proto.SellPrice ? "  vendor sell price: " + Money(proto.SellPrice) + "\n" : "  cannot be sold to vendors\n";
@@ -1123,6 +1126,80 @@ std::string EncounterDungeon(uint32 entry)
     return found == byBoss.end() ? std::string() : found->second;
 }
 
+// Whether a creature stands somewhere in the world (defined with the spawn index further down).
+bool HasSpawn(uint32 entry);
+
+// The creatures whose kill counts as a kill of another one: a quest often asks for an invisible
+// stand-in ("Kill Credit: ...") and the creatures to fight are the ones that give credit for it.
+std::vector<uint32> const& KillCreditGivers(uint32 entry)
+{
+    static std::unordered_map<uint32, std::vector<uint32>> const givers = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> out;
+        for (auto const& [id, creature] : *sObjectMgr->GetCreatureTemplates())
+            for (uint32 const credit : creature.KillCredit)
+                if (credit && credit != id)
+                    out[credit].push_back(id);
+
+        for (auto& [credit, list] : out)
+            std::sort(list.begin(), list.end());
+
+        return out;
+    }();
+    static std::vector<uint32> const none;
+    auto const found = givers.find(entry);
+    return found == givers.end() ? none : found->second;
+}
+
+// Who brings a creature out that has no spawn of its own: the creatures (positive) and objects
+// (negative) whose script summons it. Read once from the scripts table.
+std::vector<int32> const& Summoners(uint32 entry)
+{
+    static std::unordered_map<uint32, std::vector<int32>> const summoners = []
+    {
+        std::unordered_map<uint32, std::vector<int32>> out;
+        QueryResult result = WorldDatabase.Query("SELECT source_type, entryorguid, action_param1 FROM smart_scripts "
+            "WHERE action_type = 12 AND source_type IN (0, 1)");
+        if (!result)
+            return out;
+
+        do
+        {
+            Field* fields = result->Fetch();
+            bool const object = fields[0].Get<uint32>() == 1;
+            int32 source = fields[1].Get<int32>();
+            uint32 const summoned = fields[2].Get<uint32>();
+            // A negative source is one spawn, not a kind of creature or object.
+            if (source < 0)
+            {
+                if (object)
+                {
+                    GameObjectData const* data = sObjectMgr->GetGameObjectData(static_cast<uint32>(-source));
+                    source = data ? static_cast<int32>(data->id) : 0;
+                }
+                else
+                {
+                    CreatureData const* data = sObjectMgr->GetCreatureData(static_cast<uint32>(-source));
+                    source = data ? static_cast<int32>(data->id) : 0;
+                }
+            }
+
+            if (!source || !summoned || (!object && static_cast<uint32>(source) == summoned))
+                continue;
+
+            std::vector<int32>& list = out[summoned];
+            int32 const key = object ? -source : source;
+            if (std::find(list.begin(), list.end(), key) == list.end())
+                list.push_back(key);
+        } while (result->NextRow());
+
+        return out;
+    }();
+    static std::vector<int32> const none;
+    auto const found = summoners.find(entry);
+    return found == summoners.end() ? none : found->second;
+}
+
 // Where a creature spawns, e.g. "Tanaris (Gadgetzan) 51.2, 28.6"; empty when it has no static spawn.
 // Cached: spawn data does not change while the server runs, and the scan is long.
 std::string const& NpcLocation(uint32 entry)
@@ -1169,6 +1246,40 @@ std::string const& NpcLocation(uint32 entry)
     if (text.empty())
         if (std::string const dungeon = EncounterDungeon(entry); !dungeon.empty())
             text = dungeon + " (inside the dungeon; a boss that appears during the run, so it has no map position)";
+
+    // Still nowhere: it is a stand-in that other creatures give credit for, or something a creature
+    // or an object brings out. Where those are is where to go. (One step only: no chains.)
+    static bool nested = false;
+    if (text.empty() && !nested)
+    {
+        nested = true;
+        for (uint32 const giver : KillCreditGivers(entry))
+            if (std::string const there = NpcLocation(giver); !there.empty())
+            {
+                CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(giver);
+                text = Acore::StringFormat("{} (it has no spawn of its own: killing npc:{} {} there counts for it)",
+                    there, giver, creature ? creature->Name : std::string());
+                break;
+            }
+
+        if (text.empty())
+            for (int32 const summoner : Summoners(entry))
+            {
+                std::string const there = summoner > 0 ? NpcLocation(static_cast<uint32>(summoner))
+                                                       : ObjectLocation(static_cast<uint32>(-summoner));
+                if (there.empty())
+                    continue;
+
+                CreatureTemplate const* creature = summoner > 0 ? sObjectMgr->GetCreatureTemplate(summoner) : nullptr;
+                GameObjectTemplate const* object = summoner < 0 ? sObjectMgr->GetGameObjectTemplate(-summoner) : nullptr;
+                text = Acore::StringFormat("{} (it has no spawn of its own: {}:{} {} there brings it out)", there,
+                    summoner > 0 ? "npc" : "object", std::abs(summoner),
+                    creature ? creature->Name : object ? object->name : std::string());
+                break;
+            }
+
+        nested = false;
+    }
 
     return cache.emplace(entry, std::move(text)).first->second;
 }
@@ -2634,11 +2745,32 @@ std::string QuestDetails(Quest const& quest, Player* player)
         if (target > 0)
         {
             std::string const& location = NpcLocation(target);
-            RowPlace const place = CreaturePlace(static_cast<uint32>(target));
+            // The arrow of the row points at the creature to fight when the target itself is a
+            // stand-in with no spawn.
+            uint32 pointAt = static_cast<uint32>(target);
+            if (!HasSpawn(pointAt))
+            {
+                for (uint32 const giver : KillCreditGivers(pointAt))
+                    if (HasSpawn(giver))
+                    {
+                        pointAt = giver;
+                        break;
+                    }
+
+                if (pointAt == static_cast<uint32>(target))
+                    for (int32 const summoner : Summoners(pointAt))
+                        if (summoner > 0 && HasSpawn(static_cast<uint32>(summoner)))
+                        {
+                            pointAt = static_cast<uint32>(summoner);
+                            break;
+                        }
+            }
+
+            RowPlace const place = CreaturePlace(pointAt);
             out += Acore::StringFormat("  needs: {}x {} - {}{}\n", quest.RequiredNpcOrGoCount[i], NpcRef(target),
                 location.empty() ? std::string("no fixed spawn: summoned during the quest, or inside an instance")
                                  : "found in " + location,
-                finished ? std::string() : DisplayRow(Parts({ place.Way, Acore::StringFormat("[[npc:{}]]", target),
+                finished ? std::string() : DisplayRow(Parts({ place.Way, Acore::StringFormat("[[npc:{}]]", pointAt),
                     Dim(Acore::StringFormat("{}x for the quest", quest.RequiredNpcOrGoCount[i])), place.Where })));
         }
         else if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(-target))
@@ -2697,6 +2829,37 @@ std::string QuestDetails(Quest const& quest, Player* player)
     if (uint32 const next = quest.GetNextQuestInChain())
         if (Quest const* following = sObjectMgr->GetQuestTemplate(next))
             out += Acore::StringFormat("  next in chain: quest:{} {}\n", next, following->GetTitle());
+
+    // What gates it beyond "the one before": a quest that has to be in the log, a set of
+    // alternatives of which one is done, a group that has to be done as a whole, a lead-in.
+    if (int32 const before = quest.GetPrevQuestId(); before < 0)
+        if (Quest const* other = sObjectMgr->GetQuestTemplate(static_cast<uint32>(-before)))
+            out += Acore::StringFormat("  only offered while quest:{} {} is in the log (accepted, not yet handed in)\n",
+                -before, other->GetTitle());
+
+    if (int32 const group = quest.GetExclusiveGroup())
+    {
+        std::string others;
+        std::size_t count = 0;
+        auto const bounds = sObjectMgr->mExclusiveQuestGroups.equal_range(group);
+        for (auto member = bounds.first; member != bounds.second; ++member)
+            if (Quest const* other = member->second != id ? sObjectMgr->GetQuestTemplate(member->second) : nullptr)
+                if (++count <= 6)
+                    others += Acore::StringFormat("{}quest:{} {}", others.empty() ? "" : ", ", member->second,
+                        other->GetTitle());
+
+        if (count)
+            out += Acore::StringFormat(group > 0 ? "  one of a set of alternatives: only one of them can be done, and "
+                                                   "taking one closes the others: {}{}\n"
+                                                 : "  one of a group that all have to be done before what follows "
+                                                   "them opens: {}{}\n", others,
+                count > 6 ? Acore::StringFormat(", and {} more", count - 6) : std::string());
+    }
+
+    if (uint32 const leadsTo = quest.GetBreadcrumbForQuestId())
+        if (Quest const* other = sObjectMgr->GetQuestTemplate(leadsTo))
+            out += Acore::StringFormat("  an optional lead-in to quest:{} {}: it is no longer offered once that one "
+                                       "is taken or done\n", leadsTo, other->GetTitle());
 
     if (QuestFollowers().count(id) || QuestPredecessors().count(id))
         out += "  part of a chain: call quest_chain with this id for every stage in order and the character's "
@@ -4693,7 +4856,8 @@ SourceIndex BuildSourceIndex()
     for (uint32 spellId = 1; spellId < sSpellMgr->GetSpellInfoStoreSize(); ++spellId)
         if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId))
             for (SpellEffectInfo const& effect : spell->Effects)
-                if (effect.Effect == SPELL_EFFECT_CREATE_ITEM && effect.ItemType)
+                if ((effect.Effect == SPELL_EFFECT_CREATE_ITEM || effect.Effect == SPELL_EFFECT_CREATE_ITEM_2)
+                    && effect.ItemType)
                     index.CraftedBy.emplace(effect.ItemType, spellId);
 
     return index;
@@ -4749,6 +4913,15 @@ float RowChance(std::vector<LootContent> const& rows, LootContent const& row)
     return open ? std::max(0.0f, 100.0f - stated) / open : 0.0f;
 }
 
+// A row that points at a shared table rolls that table MaxCount times: the chance that at least one
+// of the rolls gives a thing that has `inner` percent in one roll.
+float RolledChance(LootContent const& row, float chance, float inner)
+{
+    float const once = chance * inner / 100.0f;
+    return row.Max <= 1 ? once
+        : chance * (1.0f - std::pow(1.0f - std::min(inner, 100.0f) / 100.0f, static_cast<float>(row.Max)));
+}
+
 // What one roll of a loot table yields: item -> chance in percent, shared tables followed through.
 // A reference table's yield is kept: many creatures point at the same few.
 std::map<uint32, float> const& ReferenceYield(SourceIndex const& index, uint32 reference, uint32 depth = 0);
@@ -4767,7 +4940,7 @@ std::map<uint32, float> LootYield(SourceIndex const& index, LootKind kind, uint3
             yield[row.Item] += chance;
         else
             for (auto const& [item, inner] : ReferenceYield(index, row.Reference, depth + 1))
-                yield[item] += chance * inner / 100.0f;
+                yield[item] += RolledChance(row, chance, inner);
     }
 
     return yield;
@@ -4800,7 +4973,7 @@ float ItemChance(SourceIndex const& index, LootKind kind, uint32 lootId, uint32 
         if (!row.Reference)
             total += chance;
         else if (auto const& inner = ReferenceYield(index, row.Reference); inner.count(itemId))
-            total += chance * inner.at(itemId) / 100.0f;
+            total += RolledChance(row, chance, inner.at(itemId));
     }
 
     return std::min(total, 100.0f);
@@ -5305,6 +5478,8 @@ std::string QuestSources(uint32 itemId, Player* player = nullptr)
     return total ? Acore::StringFormat("From quests ({}):\n", total) + out + MoreLine(total) : std::string();
 }
 
+std::string LearnedFrom(uint32 spellId);
+
 std::string CraftSources(SourceIndex const& index, uint32 itemId)
 {
     std::string out;
@@ -5329,8 +5504,10 @@ std::string CraftSources(SourceIndex const& index, uint32 itemId)
                     reagents += Acore::StringFormat("{}{} item:{} {}", reagents.empty() ? "" : ", ",
                         info->ReagentCount[i], reagent->ItemId, reagent->Name1);
 
-        out += Acore::StringFormat("- spell \"{}\"{}{}\n", info->SpellName[LOCALE_enUS],
-            skillName.empty() ? "" : " (" + skillName + ")", reagents.empty() ? "" : "; it takes " + reagents);
+        std::string const learned = LearnedFrom(spell->second);
+        out += Acore::StringFormat("- spell \"{}\"{}{}{}\n", info->SpellName[LOCALE_enUS],
+            skillName.empty() ? "" : " (" + skillName + ")", reagents.empty() ? "" : "; it takes " + reagents,
+            learned.empty() ? std::string() : ". The recipe is " + learned);
     }
 
     return out.empty() ? out : "Created by:\n" + out;
@@ -5557,6 +5734,8 @@ std::unordered_map<uint32, DisenchantGroup> const& DisenchantGroups()
     return groups;
 }
 
+std::vector<uint32> BossesOfChest(uint32 object);
+
 // Where an item comes from by breaking other items down: the lines of item_sources for it.
 std::string BreakdownSources(SourceIndex const& index, uint32 itemId, std::vector<uint32> const& references)
 {
@@ -5692,6 +5871,166 @@ UsedForIndex const& UsedFor()
 }
 
 std::string QuestRefs(std::vector<uint32> const& quests);
+std::string ClassNameOf(uint8 classId);
+
+// How a spell is learned other than from a class trainer or as a talent: the items that teach it
+// (a recipe, a tome), the quests that give it, the trainers of a profession. Built once.
+struct TaughtBy
+{
+    std::unordered_map<uint32, std::vector<uint32>> Items;   // spell -> items that teach it when used
+    std::unordered_map<uint32, std::vector<uint32>> Quests;  // spell -> quests that give it
+    std::unordered_map<uint32, uint32> TrainerSkill;         // spell -> skill a trainer asks for it (0: none)
+};
+
+TaughtBy const& SpellTeachers()
+{
+    static TaughtBy const index = []
+    {
+        TaughtBy out;
+        for (auto const& [id, item] : *sObjectMgr->GetItemTemplateStore())
+            for (auto const& use : item.Spells)
+                if (use.SpellId > 0 && use.SpellTrigger == ITEM_SPELLTRIGGER_LEARN_SPELL_ID)
+                    out.Items[static_cast<uint32>(use.SpellId)].push_back(id);
+
+        for (auto& [spell, items] : out.Items)
+            std::sort(items.begin(), items.end());
+
+        for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+            for (int32 const spell : { quest->GetRewSpellCast(), static_cast<int32>(quest->GetRewSpell()) })
+                if (spell > 0)
+                    if (SpellInfo const* info = sSpellMgr->GetSpellInfo(spell))
+                    {
+                        // The spell a quest casts usually teaches another one; that one is what is learned.
+                        bool taught = false;
+                        for (SpellEffectInfo const& effect : info->Effects)
+                            if (effect.Effect == SPELL_EFFECT_LEARN_SPELL && effect.TriggerSpell)
+                            {
+                                out.Quests[effect.TriggerSpell].push_back(questId);
+                                taught = true;
+                            }
+
+                        if (!taught)
+                            out.Quests[static_cast<uint32>(spell)].push_back(questId);
+                    }
+
+        for (auto& [spell, quests] : out.Quests)
+        {
+            std::sort(quests.begin(), quests.end());
+            quests.erase(std::unique(quests.begin(), quests.end()), quests.end());
+        }
+
+        for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
+            if (Trainer::Trainer const* trainer = sObjectMgr->GetTrainer(entry);
+                trainer && trainer->GetTrainerType() == Trainer::Type::Tradeskill)
+                for (Trainer::Spell const& spell : trainer->GetSpells())
+                    out.TrainerSkill.emplace(spell.SpellId, spell.ReqSkillRank);
+
+        return out;
+    }();
+    return index;
+}
+
+// "learned from a trainer at skill 50" / "taught by item:2553 Recipe: ... (where that comes from)" / "given by quest ...".
+std::string LearnedFrom(uint32 spellId)
+{
+    TaughtBy const& index = SpellTeachers();
+    std::string out;
+    auto const add = [&out](std::string const& part) { out += (out.empty() ? "" : "; ") + part; };
+    if (auto const trainer = index.TrainerSkill.find(spellId); trainer != index.TrainerSkill.end())
+        add(trainer->second ? Acore::StringFormat("taught by the profession's trainers at skill {}", trainer->second)
+                            : std::string("taught by the profession's trainers"));
+
+    if (auto const items = index.Items.find(spellId); items != index.Items.end())
+        for (std::size_t i = 0; i < std::min<std::size_t>(items->second.size(), 2); ++i)
+            if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(items->second[i]))
+                add(Acore::StringFormat("taught by {}{} - {}", ItemRef(item->ItemId),
+                    item->RequiredSkillRank ? Acore::StringFormat(" (needs skill {})", item->RequiredSkillRank)
+                                            : std::string(),
+                    SourceHint(*item, ActivePlayer)));
+
+    if (auto const quests = index.Quests.find(spellId); quests != index.Quests.end())
+    {
+        std::vector<uint32> const first(quests->second.begin(),
+            quests->second.begin() + std::min<std::size_t>(quests->second.size(), 3));
+        add("given by " + QuestRefs(first));
+    }
+
+    return out;
+}
+
+// The set an item belongs to: its pieces and what wearing several of them gives.
+std::string ItemSetText(ItemTemplate const& proto)
+{
+    ItemSetEntry const* set = proto.ItemSet ? sItemSetStore.LookupEntry(proto.ItemSet) : nullptr;
+    if (!set || !set->name[LOCALE_enUS])
+        return {};
+
+    std::string pieces;
+    uint32 count = 0;
+    for (uint32 const piece : set->itemId)
+        if (piece && sObjectMgr->GetItemTemplate(piece))
+        {
+            ++count;
+            pieces += (pieces.empty() ? "" : ", ") + ItemRef(piece);
+        }
+
+    std::string bonuses;
+    for (uint32 i = 0; i < MAX_ITEM_SET_SPELLS; ++i)
+        if (SpellInfo const* bonus = set->spells[i] ? sSpellMgr->GetSpellInfo(set->spells[i]) : nullptr)
+        {
+            // What the bonus does, as far as its numbers say: the game's own sentence is not on the server.
+            std::string does;
+            for (SpellEffectInfo const& effect : bonus->Effects)
+            {
+                if (effect.Effect != SPELL_EFFECT_APPLY_AURA)
+                    continue;
+
+                int32 const amount = effect.CalcValue();
+                char const* what = effect.ApplyAuraName == SPELL_AURA_MOD_STAT ? "to a stat"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_RESISTANCE ? "armor or resistance"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_ATTACK_POWER ? "attack power"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_DAMAGE_DONE ? "spell power"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_HEALING_DONE ? "healing"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_RATING ? "to a combat rating"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_INCREASE_HEALTH ? "health"
+                    : effect.ApplyAuraName == SPELL_AURA_MOD_POWER_REGEN ? "mana regeneration" : nullptr;
+                if (what && amount)
+                    does += Acore::StringFormat("{}{}{} {}", does.empty() ? "" : ", ", amount > 0 ? "+" : "", amount, what);
+            }
+
+            bonuses += Acore::StringFormat("{}{} pieces: {}{}", bonuses.empty() ? "" : "; ",
+                set->items_to_triggerspell[i], bonus->SpellName[LOCALE_enUS] ? bonus->SpellName[LOCALE_enUS] : "a bonus",
+                does.empty() ? std::string() : " (" + does + ")");
+        }
+
+    uint8 const made = ItemSetClass(proto.ItemSet);
+    return Acore::StringFormat("  part of the set \"{}\" ({} pieces{}): {}\n{}", set->name[LOCALE_enUS], count,
+        made ? ", made for the " + ClassNameOf(made) : std::string(), pieces,
+        bonuses.empty() ? std::string() : "  set bonuses: " + bonuses + "\n");
+}
+
+// What a key opens: the objects whose lock asks for the item.
+std::unordered_map<uint32, std::vector<uint32>> const& KeyOpens()
+{
+    static std::unordered_map<uint32, std::vector<uint32>> const index = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> locks; // lock -> key items
+        for (uint32 i = 0; i < sLockStore.GetNumRows(); ++i)
+            if (LockEntry const* lock = sLockStore.LookupEntry(i))
+                for (uint32 slot = 0; slot < MAX_LOCK_CASE; ++slot)
+                    if (lock->Type[slot] == LOCK_KEY_ITEM && lock->Index[slot])
+                        locks[i].push_back(lock->Index[slot]);
+
+        std::unordered_map<uint32, std::vector<uint32>> out;
+        for (auto const& [entry, object] : *sObjectMgr->GetGameObjectTemplates())
+            if (auto const lock = locks.find(object.GetLockId()); lock != locks.end() && !object.name.empty())
+                for (uint32 const key : lock->second)
+                    out[key].push_back(entry);
+
+        return out;
+    }();
+    return index;
+}
 
 std::string ItemUsedFor(ItemTemplate const& proto)
 {
@@ -5729,6 +6068,26 @@ std::string ItemUsedFor(ItemTemplate const& proto)
             found->second.size() == 1 ? "" : "s", QuestRefs(first),
             found->second.size() > MaxUsesListed ? Acore::StringFormat(", and {} more", found->second.size() - MaxUsesListed)
                                                  : std::string());
+    }
+
+    if (auto const found = KeyOpens().find(proto.ItemId); found != KeyOpens().end())
+    {
+        // Many doors share a name: each name once, with where the first of them stands.
+        std::string list;
+        std::vector<std::string> named;
+        for (uint32 const entry : found->second)
+        {
+            GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(entry);
+            if (std::find(named.begin(), named.end(), object->name) != named.end() || named.size() >= MaxUsesListed)
+                continue;
+
+            named.push_back(object->name);
+            std::string const& location = ObjectLocation(entry);
+            list += Acore::StringFormat("{}object:{} {}{}", list.empty() ? "" : "; ", entry, object->name,
+                location.empty() ? std::string() : ", " + location);
+        }
+
+        out += "  a key: it opens " + list + "\n";
     }
 
     if (auto const found = index.Buys.find(proto.ItemId); found != index.Buys.end())
@@ -5799,7 +6158,17 @@ std::string ItemSources(Player* player, std::string_view query)
             owners != index.Owners[LOOT_KIND_GAMEOBJECT].end())
             for (uint32 const entry : owners->second)
                 if (GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(entry))
-                    names.push_back("object \"" + object->name + "\"");
+                {
+                    // A boss's chest: the boss is what a player knows it by.
+                    std::string bosses;
+                    for (uint32 const boss : BossesOfChest(entry))
+                        if (CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(boss);
+                            creature && bosses.find(creature->Name) == std::string::npos)
+                            bosses += Acore::StringFormat("{}npc:{} {}", bosses.empty() ? "" : ", ", boss, creature->Name);
+
+                    names.push_back("object \"" + object->name + "\""
+                        + (bosses.empty() ? std::string() : " (the chest of " + bosses + ")"));
+                }
 
         return names;
     };
@@ -7305,6 +7674,32 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
     return out;
 }
 
+// The chests that hold a boss's loot (entries of game objects), from the hand-kept list.
+std::vector<uint32> ChestsOf(uint32 npc)
+{
+    std::vector<uint32> chests;
+    for (auto const& [boss, chest] : BossChests)
+        if (boss == npc && std::find(chests.begin(), chests.end(), chest) == chests.end()
+            && sObjectMgr->GetGameObjectTemplate(chest))
+            chests.push_back(chest);
+
+    return chests;
+}
+
+// The bosses whose loot a chest holds.
+std::vector<uint32> BossesOfChest(uint32 object)
+{
+    std::vector<uint32> bosses;
+    for (auto const& [boss, chest] : BossChests)
+        if (chest == object && sObjectMgr->GetCreatureTemplate(boss))
+            bosses.push_back(boss);
+
+    return bosses;
+}
+
+// Adds what the boss's chest holds to its drops; returns the note that says so, empty without a chest.
+std::string AddChestLoot(SourceIndex const& index, std::initializer_list<uint32> entries, std::map<uint32, Drop>& drops);
+
 std::string LootTable(Player* player, nlohmann::json const& arguments)
 {
     std::string const qualityText = Normalize(StringArgument(arguments, "min_quality"));
@@ -7361,8 +7756,9 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
 
             std::map<uint32, Drop> drops;
             CollectLoot(index, LOOT_KIND_CREATURE, boss->lootid, false, 0.0f, 0, drops);
+            std::string const chest = AddChestLoot(index, { encounter->creditEntry, boss->Entry }, drops);
             std::string const lines = LootLines(player, scorer, drops, minQuality, usableOnly, MaxBossLootListed);
-            out += Acore::StringFormat("- {}, level {}:\n{}", NpcRef(encounter->creditEntry), LevelText(*boss),
+            out += Acore::StringFormat("- {}, level {}{}:\n{}", NpcRef(encounter->creditEntry), LevelText(*boss), chest,
                 !lines.empty() ? lines
                 : usableOnly && !drops.empty() ? "  - nothing here that the character can use\n"
                 : "  - nothing listed on the boss itself (the loot may be in a chest)\n");
@@ -7373,13 +7769,15 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
 
     std::string problem;
     CreatureTemplate const* creature = ResolveNpc(Trim(StringArgument(arguments, "npc")),
-        [](CreatureTemplate const& candidate) { return candidate.lootid != 0; }, "creature with loot", problem);
+        [](CreatureTemplate const& candidate) { return candidate.lootid != 0 || !ChestsOf(candidate.Entry).empty(); },
+        "creature with loot", problem);
     if (!creature)
         return problem.empty() ? "Give npc (a creature id or name) or dungeon (an id from lookup_dungeon)."
                                : problem;
 
     std::map<uint32, Drop> drops;
     CollectLoot(index, LOOT_KIND_CREATURE, creature->lootid, false, 0.0f, 0, drops);
+    std::string const chest = AddChestLoot(index, { creature->Entry }, drops);
     bool anyUpgrade = false;
     std::string const lines = LootLines(player, scorer, drops, minQuality, usableOnly, MaxLootListed, &anyUpgrade,
         creature->minlevel > player->GetLevel() + 5);
@@ -7393,6 +7791,7 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
     }
 
     return Acore::StringFormat("Loot of {}{}", NpcDetails(*creature), header)
+        + (chest.empty() ? std::string() : "Its loot is not on the creature:" + chest + ".\n")
         + (lines.empty() ? "  - nothing of that quality\n" : lines)
         + (creature->minlevel > player->GetLevel() + 5
                ? Acore::StringFormat("Verdict (worked out by the server): {} is level {}, {} above the character, so "
@@ -7401,6 +7800,26 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
            : lines.empty() || anyUpgrade || !ItemScorer::Available() ? std::string()
                : std::string("Verdict (worked out by the server): nothing listed here is an upgrade for the "
                              "character. Say that.\n"));
+}
+
+std::string AddChestLoot(SourceIndex const& index, std::initializer_list<uint32> entries, std::map<uint32, Drop>& drops)
+{
+    std::string note;
+    std::vector<uint32> done;
+    for (uint32 const entry : entries)
+        for (uint32 const chest : ChestsOf(entry))
+        {
+            if (std::find(done.begin(), done.end(), chest) != done.end())
+                continue;
+
+            done.push_back(chest);
+            GameObjectTemplate const* object = sObjectMgr->GetGameObjectTemplate(chest);
+            CollectLoot(index, LOOT_KIND_GAMEOBJECT, object->GetLootId(), false, 0.0f, 0, drops);
+            note += Acore::StringFormat("{} the chest object:{} {} that appears when it is defeated",
+                note.empty() ? " (the loot is in" : " or", chest, object->name);
+        }
+
+    return note.empty() ? note : note + ")";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -10900,6 +11319,10 @@ std::string LookupSpell(Player* player, std::string_view query)
         auto const found = origins.find(id);
         if (found != origins.end())
             return describe(id, found->second);
+
+        if (std::string const learned = sSpellMgr->GetSpellInfo(id) ? LearnedFrom(id) : std::string(); !learned.empty())
+            return Acore::StringFormat("{} is not taught by a class trainer and is not a talent. It is {}.\n",
+                SpellRef(id), learned);
 
         return sSpellMgr->GetSpellInfo(id)
             ? Acore::StringFormat("{} is not taught by a class trainer and is not a talent: it comes from an item, "
