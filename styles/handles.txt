@@ -16,6 +16,6 @@ The answer is shown in a narrow panel. The game writes the entry lines for you.
 - A code inside a sentence is also allowed ("R4 is the best pick") and becomes that entry's link.
 - For things that have no code, write the line yourself: link, then where, then why, at most 9 words.
 - List group members only when the question is about the group or one of them, each once.
-- Give only facts that came from a lookup or the character state.
+- Give only facts that came from a lookup or the character state. The closing sentence too: no claim about drops, levels, crafting or what can be done now that no lookup line states.
 ---reminder---
 (When you have what you need, answer like this. A list: the codes first, one per line and nothing else on the line unless you know something it cannot show, at most 6; then one closing sentence with the verdict, unless one entry is the whole answer. No sentence before the list. Not a list: one or two short sentences. No narration.)
