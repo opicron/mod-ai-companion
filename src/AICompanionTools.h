@@ -59,6 +59,11 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
 // Empty when there is no such file or nothing in it resembles the question. Reads the file each time.
 std::string ExamplesFor(std::string const& directory, std::string const& question);
 
+// World position to zone map percent and back, like the core's Map2ZoneCoordinates and
+// Zone2MapCoordinates, but also for Dalaran, whose bounds WorldMapArea.dbc leaves empty.
+void MapToZone(float& x, float& y, std::uint32_t zoneId);
+void ZoneToMap(float& x, float& y, std::uint32_t zoneId);
+
 // The tool definitions sent to the model: ToolDefinitionsJson(), with the compact tools switched on
 // in the configuration standing in for the lookups they replace. Safe from any thread.
 std::string ToolDefinitionsFor();

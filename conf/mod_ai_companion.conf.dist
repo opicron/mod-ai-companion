@@ -173,17 +173,19 @@ AICompanion.StylesDir = ""
 AICompanion.Style = ""
 
 # AICompanion.CompactTools
-#     Description: Experiment. Compact tools that stand in for several lookups,
-#                  separated by commas: "me" (bags, selling, upgrades, talents,
-#                  reputation, party, professions in one tool), "route" and
-#                  "nearby" (the flight and nearest lookups under a shorter
-#                  name), "find" (every list in one tool: items, quests,
-#                  creatures, gathering, spells, recipes), "explain" (everything
-#                  about one named thing in one tool: item, sources, npc,
-#                  offers, loot, object, quest, chain, spell, zone, dungeon).
-#                  The lookups underneath are unchanged. Empty: the full list.
-#     Default:     ""
-AICompanion.CompactTools = ""
+#     Description: Compact tools that stand in for several lookups, so the
+#                  model chooses from 6 tools instead of 24. Separated by
+#                  commas: "me" (bags, selling, upgrades, talents, reputation,
+#                  party, professions in one tool), "route" and "nearby" (the
+#                  flight and nearest lookups under a shorter name), "find"
+#                  (every list in one tool: items, quests, creatures,
+#                  gathering, spells, recipes), "explain" (everything about one
+#                  named thing in one tool: item, sources, npc, offers, loot,
+#                  object, quest, chain, spell, zone, dungeon). The lookups
+#                  underneath are unchanged. Leave one out to offer its
+#                  lookups separately again; "" offers the full list.
+#     Default:     "me,route,nearby,find,explain"
+AICompanion.CompactTools = "me,route,nearby,find,explain"
 
 # AICompanion.EvalFile
 #     Description: File that questions asked with the console command

@@ -320,7 +320,7 @@ std::string BuildSnapshot(Player* player)
         // Map coordinates as the zone map shows them, when the zone has a map.
         float x = player->GetPositionX();
         float y = player->GetPositionY();
-        Map2ZoneCoordinates(x, y, player->GetZoneId());
+        MapToZone(x, y, player->GetZoneId());
         if (x != player->GetPositionX() && x >= 0.0f && x <= 100.0f && y >= 0.0f && y <= 100.0f)
             out += Acore::StringFormat(" at {:.1f}, {:.1f}", x, y);
 

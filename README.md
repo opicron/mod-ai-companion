@@ -290,7 +290,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
-| `AICompanion.CompactTools` | empty | Experiment: a few broader tools in place of several lookups (`me`, `route`, `nearby`). |
+| `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 24. Leave one out to offer its lookups separately; empty offers the full list. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |

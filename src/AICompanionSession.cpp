@@ -1481,7 +1481,7 @@ void HandleWaypoint(Player* player, std::string_view rest)
     float x = target.X;
     float y = target.Y;
     if (zone)
-        Map2ZoneCoordinates(x, y, zoneId);
+        MapToZone(x, y, zoneId);
 
     if (!zone || !zone->area_name[LOCALE_enUS] || x == target.X || x < 0.0f || x > 100.0f || y < 0.0f || y > 100.0f)
     {
