@@ -90,6 +90,7 @@ ubrs, lbrs => lookup_dungeon {"name":"Blackrock Spire"}
 rfd, rfk => lookup_dungeon {"name":"Razorfen"}
 bfd => lookup_dungeon {"name":"Blackfathom Deeps"}
 sfk => lookup_dungeon {"name":"Shadowfang Keep"}
+what does the innkeeper in booty bay sell, the weaponsmith in gadgetzan (a town inside a zone is named) => find_nearby {"role":"innkeeper","zone":"Booty Bay"}
 who sells arrows in Stormwind, a mage trainer in Ironforge, the bank in Booty Bay (a place is named) => find_nearby {"sells":"arrow","zone":"Stormwind City"}
 where is saronite ore, where does a herb grow that is not in this zone => lookup_object {"query":"Saronite Deposit"}
 what can a 450 tailor make, what does an engineer make at 300 (a profession the character may not have) => profession_info {"profession":"Tailoring","skill":450}
