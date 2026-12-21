@@ -175,8 +175,13 @@ AICompanion.Style = ""
 # AICompanion.CompactTools
 #     Description: Experiment. Compact tools that stand in for several lookups,
 #                  separated by commas: "me" (bags, selling, upgrades, talents,
-#                  reputation, party, professions in one tool). The lookups
-#                  underneath are unchanged. Empty: the full list of lookups.
+#                  reputation, party, professions in one tool), "route" and
+#                  "nearby" (the flight and nearest lookups under a shorter
+#                  name), "find" (every list in one tool: items, quests,
+#                  creatures, gathering, spells, recipes), "explain" (everything
+#                  about one named thing in one tool: item, sources, npc,
+#                  offers, loot, object, quest, chain, spell, zone, dungeon).
+#                  The lookups underneath are unchanged. Empty: the full list.
 #     Default:     ""
 AICompanion.CompactTools = ""
 
