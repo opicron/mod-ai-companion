@@ -56,7 +56,7 @@ Answers are short on purpose: one line for each item, quest, NPC or party member
 </tr>
 <tr>
 <td width="50%" valign="top"><b>"Can my party do Zul'Farrak?"</b><br><img src="screenshots/party-check.jpg" width="390" alt="A member-by-member group check with a verdict"></td>
-<td width="50%" valign="top"><b>"How are my bots set up?"</b><br><img src="screenshots/bot-setup.jpg" width="390" alt="Each bot's free bag space, gear condition and gold"></td>
+<td width="50%" valign="top"><b>"How are my bots set up?"</b><br><img src="screenshots/bot-setup.jpg" width="390" alt="Each bot's spec and the mode it plays in, with a mismatch highlighted"></td>
 </tr>
 </table>
 
