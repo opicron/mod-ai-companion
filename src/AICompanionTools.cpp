@@ -1715,6 +1715,8 @@ char const* ShortDirection(std::string_view direction)
     return "";
 }
 
+bool InOtherSideTown(Player* player, GameObjectData const& object);
+
 // The spell focus objects a player can ask for by kind: "where is a forge" is no NPC.
 constexpr uint32 FocusAnvil = 1;
 constexpr uint32 FocusForge = 3;
@@ -1776,7 +1778,7 @@ std::string NearestMailboxes(Player* player, AreaTableEntry const* inZone = null
         AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId);
         AreaTableEntry const* subzone = sAreaTableStore.LookupEntry(areaId);
         if ((zone && zone->team == hostileTeam) || (subzone && subzone->team == hostileTeam)
-            || std::find(areas.begin(), areas.end(), areaId) != areas.end())
+            || std::find(areas.begin(), areas.end(), areaId) != areas.end() || InOtherSideTown(player, *data))
             continue;
 
         areas.push_back(areaId);
@@ -2211,10 +2213,12 @@ NpcBar BarOf(uint32 factionTemplate, Player* player, std::string_view deal = "se
         ReputationMgr const& reputation = player->GetReputationMgr();
         // An aura can force a rank (a disguise): the core asks that first.
         ReputationRank const* forced = reputation.GetForcedRankIfAny(faction);
-        if ((forced ? *forced : reputation.GetRank(group)) >= REP_NEUTRAL)
+        // The other side's cities first, whatever the standing says: a player never gets past Hated with
+        // them, but random bots are given Exalted with every city and were sent to Kargath's vendors.
+        bar.OtherSide = !forced && OpposingSideFaction(group, player);
+        if (!bar.OtherSide && (forced ? *forced : reputation.GetRank(group)) >= REP_NEUTRAL)
             return bar;
 
-        bar.OtherSide = OpposingSideFaction(group, player);
         if (!bar.OtherSide)
         {
             std::string const name = group->name[LOCALE_enUS] ? group->name[LOCALE_enUS] : "its faction";
@@ -6263,6 +6267,21 @@ bool HasAnySource(uint32 itemId)
 // its own gives it.
 uint32 RecipeSkill(SkillLineAbilityEntry const& ability);
 
+// Whether a creature stands anywhere, dungeons and raids included: CreatureSpawns() holds the open
+// world only, and called the bosses of Razorfen Kraul "nowhere in the world".
+bool SpawnedAnywhere(uint32 entry)
+{
+    static std::unordered_set<uint32> const spawned = []
+    {
+        std::unordered_set<uint32> out;
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+            out.insert(data.id);
+
+        return out;
+    }();
+    return spawned.count(entry) > 0;
+}
+
 std::pair<std::string, std::string> UpgradeCaveat(Player* player, ItemTemplate const& proto)
 {
     if (auto const vendors = VendorsByItem().find(proto.ItemId); vendors != VendorsByItem().end())
@@ -6293,7 +6312,7 @@ std::pair<std::string, std::string> UpgradeCaveat(Player* player, ItemTemplate c
         if (auto const owners = index.Owners[LOOT_KIND_CREATURE].find(lootId); owners != index.Owners[LOOT_KIND_CREATURE].end())
         {
             droppers += owners->second.size();
-            spawned += std::count_if(owners->second.begin(), owners->second.end(), [](uint32 entry) { return HasSpawn(entry); });
+            spawned += std::count_if(owners->second.begin(), owners->second.end(), SpawnedAnywhere);
             best = std::max(best, drop.Real > 0.0f ? drop.Real : drop.Chance);
         }
 
@@ -7413,6 +7432,62 @@ SpawnsByEntry const& CreatureSpawns()
 
     return spawns;
 }
+
+bool OpposingSideFaction(FactionEntry const* faction, Player* player);
+
+// Whether an object stands in a town of the other side or a hostile camp: the game marks only some
+// towns so (not Kargath or Brackenwall Village, in contested zones), so the people around it decide:
+// the nearest NPC offering a service within 60 yards.
+bool InOtherSideTown(Player* player, GameObjectData const& object)
+{
+    constexpr float TownRadius = 60.0f;
+    constexpr float CampRadius = 30.0f; // a camp without services (Grimtotem Post): whoever stands closest
+    float nearest = TownRadius;
+    float nearestAny = CampRadius;
+    CreatureTemplate const* closest = nullptr;
+    CreatureTemplate const* closestAny = nullptr;
+    // Every spawn, not CreatureSpawns(): that list leaves out the mobs that make a camp hostile.
+    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+    {
+        if (data.mapid != object.mapid)
+            continue;
+
+        float const away = std::hypot(data.posX - object.posX, data.posY - object.posY);
+        if (away >= nearest && away >= nearestAny)
+            continue;
+
+        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
+        if (!creature || IsPlaceholderNpc(creature->Name) || creature->type == CREATURE_TYPE_CRITTER
+            || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER))
+            continue;
+
+        if (creature->npcflag && away < nearest)
+        {
+            nearest = away;
+            closest = creature;
+        }
+
+        if (away < nearestAny)
+        {
+            nearestAny = away;
+            closestAny = creature;
+        }
+    }
+
+    if (!closest)
+        closest = closestAny;
+
+    if (!closest)
+        return false;
+
+    // Hostile to the character's side (Warsong Lumber Camp's "Horde Generic", a Grimtotem camp), or one
+    // of the other side's cities.
+    FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(closest->faction);
+    FactionEntry const* group = faction ? sFactionStore.LookupEntry(faction->faction) : nullptr;
+    return HostileToSide(closest->faction, player->GetTeamId() == TEAM_ALLIANCE)
+        || (faction && faction->IsHostileToPlayers()) || (group && OpposingSideFaction(group, player));
+}
+
 
 SpawnsByEntry const& ObjectSpawns()
 {
@@ -10082,6 +10157,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         {
             SpawnPoint  From, To;
             std::string Name, FromLabel, ToLabel;
+            bool        Portal = false; // walked or clicked through, not boarded
         };
 
         uint32 const hostileTeam = alliance ? AREATEAM_HORDE : AREATEAM_ALLY;
@@ -10116,7 +10192,74 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             if (Landmass(from) == Landmass(to))
                 continue;
 
-            edges.push_back({ from, to, "the portal there", PlaceText(from), PlaceText(to) });
+            edges.push_back({ from, to, "the portal there", PlaceText(from), PlaceText(to), true });
+        }
+
+        // Portals and orbs that are objects casting a teleport (the city portals in Dalaran and
+        // Shattrath, the Orb of Translocation between Undercity and Silvermoon). Not those in the other
+        // side's towns or leading into its cities, and not the Death Knights' portal to Acherus.
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllGOData())
+        {
+            GameObjectTemplate const* object = IsOpenWorldMap(data.mapid) ? sObjectMgr->GetGameObjectTemplate(data.id)
+                                                                          : nullptr;
+            uint32 const spellId = !object ? 0
+                : object->type == GAMEOBJECT_TYPE_SPELLCASTER ? object->spellcaster.spellId
+                : object->type == GAMEOBJECT_TYPE_GOOBER ? object->goober.spellId : 0;
+            SpellInfo const* spell = spellId ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+            if (!spell || (!other && object->name.find("Acherus") != std::string::npos
+                              && player->getClass() != CLASS_DEATH_KNIGHT))
+                continue;
+
+            // A spell that casts the teleport (the Orbs of Translocation: a script effect whose spell_scripts
+            // row casts it): followed one step.
+            if (std::none_of(std::begin(spell->Effects), std::end(spell->Effects),
+                    [](SpellEffectInfo const& effect) { return effect.Effect == SPELL_EFFECT_TELEPORT_UNITS; }))
+                for (uint8 index = 0; index < MAX_SPELL_EFFECTS; ++index)
+                {
+                    SpellEffectInfo const& effect = spell->Effects[index];
+                    uint32 next = (effect.Effect == SPELL_EFFECT_TRIGGER_SPELL || effect.Effect == SPELL_EFFECT_FORCE_CAST)
+                        ? effect.TriggerSpell : 0;
+                    if (effect.Effect == SPELL_EFFECT_SCRIPT_EFFECT)
+                        if (auto const script = sSpellScripts.find(spell->Id | (uint32(index) << 24));
+                            script != sSpellScripts.end())
+                            for (auto const& [delay, step] : script->second)
+                                if (step.command == SCRIPT_COMMAND_CAST_SPELL)
+                                    next = step.CastSpell.SpellID;
+
+                    if (SpellInfo const* cast = next ? sSpellMgr->GetSpellInfo(next) : nullptr)
+                    {
+                        spell = cast;
+                        break;
+                    }
+                }
+
+            for (uint8 effect = 0; effect < MAX_SPELL_EFFECTS; ++effect)
+            {
+                if (spell->Effects[effect].Effect != SPELL_EFFECT_TELEPORT_UNITS)
+                    continue;
+
+                SpellTargetPosition const* target = sSpellMgr->GetSpellTargetPosition(spell->Id, SpellEffIndex(effect));
+                if (!target || !IsOpenWorldMap(target->target_mapId))
+                    break;
+
+                SpawnPoint const from{ data.mapid, data.posX, data.posY, data.posZ };
+                SpawnPoint const to{ target->target_mapId, target->target_X, target->target_Y, target->target_Z };
+                AreaTableEntry const* arrival = sAreaTableStore.LookupEntry(
+                    sMapMgr->GetZoneId(PHASEMASK_NORMAL, to.Map, to.X, to.Y, to.Z));
+                // Whose town a portal stands in does not change: worked out once for each side.
+                static std::unordered_map<uint64, bool> otherTown;
+                uint64 const key = (uint64(spawnId) << 1) | (alliance ? 1u : 0u);
+                auto cached = otherTown.find(key);
+                if (!other && cached == otherTown.end())
+                    cached = otherTown.emplace(key, InOtherSideTown(player, data)).first;
+
+                if (Landmass(from) == Landmass(to) || (arrival && arrival->team == hostileTeam)
+                    || (!other && cached->second))
+                    break;
+
+                edges.push_back({ from, to, object->name, PlaceText(from), PlaceText(to), true });
+                break;
+            }
         }
 
         auto const span = [](SpawnPoint const& a, float x, float y) { return std::hypot(a.X - x, a.Y - y); };
@@ -10149,11 +10292,33 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                         { &first, &second } });
         }
 
+        // Nothing in two crossings (from the Exodar to Northrend it takes three): once more with three.
+        if (ways.empty())
+            for (Edge const& first : edges)
+            {
+                if (Landmass(first.From) != ownLand || Landmass(first.To) == ownLand)
+                    continue;
+
+                for (Edge const& second : edges)
+                {
+                    if (Landmass(second.From) != Landmass(first.To) || Landmass(second.To) == Landmass(first.To)
+                        || Landmass(second.To) == ownLand || Landmass(second.To) == targetLand)
+                        continue;
+
+                    for (Edge const& third : edges)
+                        if (Landmass(third.From) == Landmass(second.To) && lands(third))
+                            ways.push_back({ span(first.From, px, py) + span(first.To, second.From.X, second.From.Y)
+                                                 + span(second.To, third.From.X, third.From.Y)
+                                                 + span(third.To, target->x, target->y),
+                                { &first, &second, &third } });
+                }
+            }
+
         out += Acore::StringFormat("{} is on another continent than the character, so no flight goes there directly. ",
             target->name[LOCALE_enUS]);
         if (ways.empty())
             return out + "The lookups know no boat, zeppelin or portal of the character's faction that leads there in "
-                         "one or two crossings. Say that; do not describe a route from memory.";
+                         "three crossings or fewer. Say that; do not describe a route from memory.";
 
         std::sort(ways.begin(), ways.end(), [](Way const& a, Way const& b)
         {
@@ -10193,10 +10358,12 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                     last->Name == "the portal there" ? std::string("the portal") : last->Name, last->FromLabel,
                     last->ToLabel,
                     option.Legs.size() > 1 ? Acore::StringFormat("; its departure is on another continent than the start: "
-                                                 "first take {} to get there", option.Legs.front()->Name)
+                                                 "first take {} to get there", option.Legs.front()->Portal && option.Legs.front()->Name != "the portal there"
+                                                 ? "the " + option.Legs.front()->Name : option.Legs.front()->Name)
                                            : std::string(),
                     DisplayRow(Parts({ crossingPlace(last->From, fromTown),
-                        last->Name == "the portal there" ? std::string("portal to") : "take " + last->Name + " to",
+                        last->Name == "the portal there" ? std::string("portal to")
+                            : last->Portal ? "use the " + last->Name + " to" : "take " + last->Name + " to",
                         crossingPlace(last->To, toTown) })));
             }
 
@@ -10255,9 +10422,9 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             }
 
             std::string const freshNote = fresh
-                ? Acore::StringFormat(" The flight master of {} stands {:.0f} yards from there and is not discovered "
-                      "yet: talking to it discovers it, and flights to other discovered points start there.",
-                      fresh->name[LOCALE_enUS], freshAway)
+                ? Acore::StringFormat(" But the flight point {} is only {:.0f} yards from where this part starts and is "
+                      "not discovered yet: talking to its flight master discovers it, and flights to the points the "
+                      "character has discovered can start there.", fresh->name[LOCALE_enUS], freshAway)
                 : std::string();
             Hop const walk{ Acore::StringFormat("on foot, {:.0f} yards {} in a straight line; no flight the character "
                                 "knows covers it, and the lookups cannot route over the ground.{}", direct, direction,
@@ -10353,7 +10520,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             std::string const fromTown(Trim(leg->FromLabel.substr(0, leg->FromLabel.find_first_of(",["))));
             std::string const toTown(Trim(leg->ToLabel.substr(0, leg->ToLabel.find_first_of(",["))));
             // Each thing to do is a line with its own entry: where to go, and how.
-            bool const portal = leg->Name == "the portal there";
+            bool const portal = leg->Portal;
+            std::string const through = leg->Name == "the portal there" ? std::string("the portal") : "the " + leg->Name;
             // Already where the crossing leaves from (a journey that starts in that town): no step to get there.
             bool const ledThere = span(at, leg->From.X, leg->From.Y) >= 700.0f;
             if (ledThere)
@@ -10368,7 +10536,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             DungeonProgressionRequirements const* gate = sObjectMgr->GetAccessRequirement(leg->To.Map, REGULAR_DIFFICULTY);
             bool const tooLow = gate && gate->levelMin > (other ? 0u : player->GetLevel());
             out += Acore::StringFormat("- from {}: {} to {}{}{}\n", fromTown,
-                portal ? std::string("walk through the portal") : "take the boat or zeppelin " + leg->Name + " (free)",
+                portal ? "use " + through : "take the boat or zeppelin " + leg->Name + " (free)",
                 leg->ToLabel,
                 tooLow ? (other ? Acore::StringFormat("; this needs level {}", gate->levelMin)
                                 : Acore::StringFormat("; the character is level {} and this needs level {}: it cannot go "
@@ -10377,7 +10545,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 // The place of departure with its arrow only when no step led to it (a journey that starts
                 // there): otherwise the step before already shows it, and its name alone is enough.
                 DisplayRow(Parts({ "From " + fromTown,
-                    portal ? std::string("through the portal to") : "take " + leg->Name + " to",
+                    portal ? "use " + through + " to" : "take " + leg->Name + " to",
                     stepPlace(leg->To, toTown),
                     tooLow ? Bad(Acore::StringFormat("needs level {}", gate->levelMin)) : std::string() })));
             at = leg->To;
