@@ -2250,16 +2250,20 @@ std::string BarNote(NpcBar const& bar)
     return bar.Text.empty() ? std::string() : ", " + bar.Text;
 }
 
+// The price is for a stack the vendor sells together: water and food come five at a time, so "40s"
+// read as the price of one Morning Glory Dew.
 std::string PriceText(uint32 vendor, ItemTemplate const& proto)
 {
     uint32 const cost = SpecialCost(vendor, proto.ItemId);
-    return cost ? CurrencyText(cost) + " (not gold)" : Money(proto.BuyPrice);
+    std::string const stack = proto.BuyCount > 1 ? Acore::StringFormat(" for {}", proto.BuyCount) : std::string();
+    return cost ? CurrencyText(cost) + " (not gold)" + stack : Money(proto.BuyPrice) + stack;
 }
 
 std::string PricePart(uint32 vendor, ItemTemplate const& proto)
 {
     uint32 const cost = SpecialCost(vendor, proto.ItemId);
-    return cost ? Dim(CurrencyText(cost)) : Coins(proto.BuyPrice);
+    std::string const stack = proto.BuyCount > 1 ? Dim(Acore::StringFormat("for {}", proto.BuyCount)) : std::string();
+    return Parts({ cost ? Dim(CurrencyText(cost)) : Coins(proto.BuyPrice), stack });
 }
 
 bool ClassUsesAs(uint8 cls, uint32 level, ItemTemplate const& proto);
@@ -2668,8 +2672,22 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
     for (auto const& [entry, data] : found)
         listed.emplace_back(NpcBarOf(entry, player, "serve"), data);
 
-    std::stable_sort(listed.begin(), listed.end(),
-        [](auto const& a, auto const& b) { return a.first.Order() < b.first.Order(); });
+    // Of those that serve it, the character's own side's people before those who serve everyone: in
+    // Dalaran the Alliance's own innkeeper came fourth, behind neutral assistants, and only the first
+    // rows get shown.
+    bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
+    auto const ownSide = [alliance](CreatureData const* data)
+    {
+        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data->id);
+        return creature && HostileToSide(creature->faction, !alliance) && !HostileToSide(creature->faction, alliance);
+    };
+    std::stable_sort(listed.begin(), listed.end(), [&ownSide](auto const& a, auto const& b)
+    {
+        if (a.first.Order() != b.first.Order())
+            return a.first.Order() < b.first.Order();
+
+        return ownSide(a.second) && !ownSide(b.second);
+    });
     std::string out = Acore::StringFormat("In {} ({} found{}):\n", zoneName, listed.size(),
         listed.size() > MaxListed ? Acore::StringFormat(", the first {}", MaxListed) : std::string());
     for (std::size_t i = 0; i < std::min(listed.size(), MaxListed); ++i)
@@ -6192,6 +6210,8 @@ std::unordered_map<uint32, std::vector<uint32>> const& VendorsByItem()
     return index;
 }
 
+bool SpawnedAnywhere(uint32 entry);
+
 std::unordered_map<uint32, std::vector<uint32>> const& QuestsByItem()
 {
     static std::unordered_map<uint32, std::vector<uint32>> const index = []
@@ -6204,14 +6224,61 @@ std::unordered_map<uint32, std::vector<uint32>> const& QuestsByItem()
         };
 
         std::vector<uint32> ids;
+        std::unordered_set<uint32> fromQuests; // items some quest hands out
         for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+        {
             ids.push_back(questId);
+            fromQuests.insert(quest->GetSrcItemId());
+            for (uint32 const item : quest->RewardItemId)
+                fromQuests.insert(item);
+
+            for (uint32 const item : quest->RewardChoiceItemId)
+                fromQuests.insert(item);
+        }
+
+        // Whether an item a quest asks for can be got at all: sold, made, dropped by something that
+        // still stands somewhere, found in an object or a container, or handed out by a quest. The old
+        // Naxxramas quests (Frostfire Robe, Glacial Vest) ask for drops of creatures no longer spawned,
+        // and their rewards were offered as obtainable.
+        SourceIndex const& index = Sources();
+        auto const obtainable = [&](uint32 item)
+        {
+            if (!item || fromQuests.count(item) || VendorsByItem().count(item) || index.CraftedBy.count(item))
+                return true;
+
+            std::vector<uint32> const references = ReferencesContaining(index, item);
+            for (LootKind const kind : { LOOT_KIND_GAMEOBJECT, LOOT_KIND_ITEM, LOOT_KIND_FISHING, LOOT_KIND_SKINNING,
+                                         LOOT_KIND_PICKPOCKET, LOOT_KIND_DISENCHANT, LOOT_KIND_PROSPECTING,
+                                         LOOT_KIND_MILLING })
+                if (!CollectDrops(index, kind, item, references).empty())
+                    return true;
+
+            for (auto const& [lootId, drop] : CollectDrops(index, LOOT_KIND_CREATURE, item, references))
+                if (auto const owners = index.Owners[LOOT_KIND_CREATURE].find(lootId);
+                    owners != index.Owners[LOOT_KIND_CREATURE].end()
+                    && std::any_of(owners->second.begin(), owners->second.end(), SpawnedAnywhere))
+                    return true;
+
+            return false;
+        };
 
         std::sort(ids.begin(), ids.end());
         for (uint32 const questId : ids)
         {
             Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
-            add(quest->GetSrcItemId(), questId);
+            bool doable = true;
+            for (uint32 const item : quest->RequiredItemId)
+                if (item && item != quest->GetSrcItemId() && !obtainable(item))
+                    doable = false;
+
+            if (!doable)
+                continue;
+
+            // An item that starts a quest is "handed out" by quests in the data too (the Arena Master
+            // trinket, given on accepting both Arena Master quests): it is found elsewhere, not from them.
+            ItemTemplate const* srcItem = sObjectMgr->GetItemTemplate(quest->GetSrcItemId());
+            if (!srcItem || !srcItem->StartQuest)
+                add(quest->GetSrcItemId(), questId);
             for (uint32 i = 0; i < QUEST_REWARD_CHOICES_COUNT; ++i)
                 add(quest->RewardChoiceItemId[i], questId);
 
@@ -10099,6 +10166,37 @@ bool DeathKnightOnlyNode(TaxiNodesEntry const& node, Player* player)
         && std::string_view(node.name[LOCALE_enUS]).substr(0, 7) == "Acherus";
 }
 
+// A way under or through the ground between two places of one continent: a small map of its own
+// that two doors in the open world lead into (the Deeprun Tram, Stormwind to Ironforge). Free and
+// needs no flight point. Empty when the start and the end are not at its two doors.
+std::string TunnelNote(SpawnPoint const& from, SpawnPoint const& to)
+{
+    constexpr float NearDoor = 900.0f;
+    std::map<uint32, std::vector<AreaTrigger const*>> doors; // inner map -> its doors in the open world
+    for (auto const& [triggerId, teleport] : sObjectMgr->GetAllAreaTriggerTeleports())
+        if (AreaTrigger const* trigger = sObjectMgr->GetAreaTrigger(triggerId);
+            trigger && IsOpenWorldMap(trigger->map) && teleport.target_mapId != trigger->map)
+            // A small map of the open world that is no continent (the tram's map 369).
+            if (MapEntry const* inner = sMapStore.LookupEntry(teleport.target_mapId);
+                inner && !inner->Instanceable() && !inner->IsContinent())
+                doors[teleport.target_mapId].push_back(trigger);
+
+    for (auto const& [inner, entrances] : doors)
+        for (AreaTrigger const* a : entrances)
+            for (AreaTrigger const* b : entrances)
+                if (a != b && a->map == from.Map && b->map == to.Map
+                    && std::hypot(a->x - from.X, a->y - from.Y) < NearDoor && std::hypot(b->x - to.X, b->y - to.Y) < NearDoor
+                    && std::hypot(a->x - b->x, a->y - b->y) > 2 * NearDoor)
+                {
+                    MapEntry const* map = sMapStore.LookupEntry(inner);
+                    return Acore::StringFormat(" Also: {} links the two, free and without a flight point: go in at {} "
+                        "and come out at {}.", map && map->name[LOCALE_enUS] ? map->name[LOCALE_enUS] : "a tunnel",
+                        PlaceText({ a->map, a->x, a->y, a->z }), PlaceText({ b->map, b->x, b->y, b->z }));
+                }
+
+    return {};
+}
+
 std::string FlightRoute(Player* player, std::string const& to, bool* crossing = nullptr, SpawnPoint const* fromPoint = nullptr,
     int forSide = -1)
 {
@@ -10856,7 +10954,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
 
     return out + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
         "destination is picked on the flight map. Price about {} before reputation discounts. Flying time is not "
-        "known here.", hops.size(), Money(total)) + rows;
+        "known here.", hops.size(), Money(total)) + TunnelNote(origin, { target->map_id, target->x, target->y, target->z })
+        + rows;
 }
 
 // The flight data also holds points nobody can fly to from a flight master: a developers' "Filming"
