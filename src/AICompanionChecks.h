@@ -92,6 +92,13 @@ public:
 
     std::size_t Size() const { return _rows.size(); }
 
+    // A lookup result that says its entries are the whole answer ("show all of them, in this order",
+    // "show every one": a route, the items of one standing): its handles, in order, are remembered as
+    // a group. FillPinned then shows the whole group wherever the answer shows one of them, so the
+    // model does not decide which of them survive.
+    void NotePinned(std::string_view result);
+    std::vector<std::vector<std::size_t>> const& Pinned() const { return _pinned; }
+
     // Every row in handle order, a withdrawn one as an empty string: for saving a question and
     // loading it again.
     std::vector<std::string> const& All() const { return _rows; }
@@ -104,7 +111,17 @@ public:
 private:
     std::vector<std::string> _rows; // a withdrawn row is empty
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
+    std::vector<std::vector<std::size_t>> _pinned;
 };
+
+// The most entries of a pinned group that are shown; the rest is counted as "more not shown".
+inline constexpr std::size_t MaxPinnedEntries = 14;
+
+// In the model's text (complete lines, handles not yet expanded): the first entry line of a pinned
+// group becomes every handle of the group, one a line, in order; later entry lines of that group
+// go. `done` remembers which groups were filled, over the pieces of one answer. A handle inside a
+// sentence is left alone. Returns the size of the largest group filled in this piece through `filled`.
+std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<bool>& done, std::size_t* filled = nullptr);
 
 // Makes the handles of a lookup result count up in the order its lines are shown, so that "R4 to
 // R6" means lines that follow each other. A lookup may register its rows in another order (and
@@ -203,6 +220,9 @@ public:
     // Call once after the last piece: a line saying how many entries the backstop left out, or empty.
     std::string Finish();
 
+    // Lets more entries through than the usual backstop (a list the server said to show whole).
+    void Allow(std::size_t entries) { _max = std::max(_max, entries); }
+
 private:
     std::vector<std::string> _seen;
     std::string _lastLine; // the last line let through, to drop one written twice
@@ -210,6 +230,7 @@ private:
     std::size_t _entries = 0;
     std::size_t _dropped = 0;
     std::size_t _blank = 0;
+    std::size_t _max = 8; // the style asks for six; a group check with its requirements needs eight
     bool        _started = false;
 };
 

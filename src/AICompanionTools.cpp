@@ -11272,7 +11272,9 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     std::string const master = FlightMasterAt(player, *start);
     std::string const targetPlace = PlaceText({ target->map_id, target->x, target->y, target->z });
     std::size_t const marker = targetPlace.find(" [[loc:");
-    std::string const rows = Acore::StringFormat("\nStart of the trip{}\nEnd of the trip{}\n",
+    // Both rows are the trip: said in the words that make the server show them together.
+    std::string const rows = Acore::StringFormat("\nThe two entries are the whole trip: show all of them, in this "
+        "order.\nStart of the trip{}\nEnd of the trip{}\n",
         DisplayRow(Parts({ arrow({ start->map_id, start->x, start->y, start->z }),
             master.empty() ? std::string() : "[[" + master.substr(0, master.find(' ')) + "]]",
             master.empty() ? town(*start) : Dim(town(*start)),

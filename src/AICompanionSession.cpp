@@ -118,6 +118,9 @@ struct Job
     // that lie between its ends. World thread only.
     std::vector<std::size_t> Listed;
 
+    // Which pinned groups of rows (see RowBook::NotePinned) the answer has shown whole. World thread only.
+    std::vector<bool> PinnedDone;
+
     // A replayed question: no character is involved. The state it was asked in and the results of
     // its lookups come from a recording, so the model and the answer rules can be tested on the
     // same data every time. World thread only, except Replay itself, which never changes.
@@ -951,6 +954,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
     call.Usable = job.Recorded[found].value("usable", true);
     std::string const result = job.Recorded[found].value("result", std::string());
     job.Rows.ReleaseIn(result);
+    job.Rows.NotePinned(result);
     return result;
 }
 
@@ -1003,6 +1007,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             Clock::time_point const began = Clock::now();
             call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
                 job.Style.Rows ? &job.Rows : nullptr);
+            if (job.Style.Rows)
+                job.Rows.NotePinned(call.Result);
+
             lookupMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
             if (lookupMs > SlowLookupMs)
                 LOG_WARN("module.aicompanion", "mod-ai-companion: lookup {} {} took {:.0f} ms on the world thread",
@@ -1233,6 +1240,16 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         // Handles the model wrote become the lines the lookups prepared, before links are made.
         // Only for styles that work with handles: elsewhere "R2" in an answer is just text. With
         // such a style a handle no lookup gave out is dropped, never shown as a code.
+        // A list the server said to show whole is filled in here, whichever of its entries the model
+        // chose; the entry backstop then lets that many through.
+        if (job.Style.Rows)
+        {
+            std::size_t filled = 0;
+            text = FillPinned(text, job.Rows, job.PinnedDone, &filled);
+            if (filled)
+                job.Tidy.Allow(std::min(filled, MaxPinnedEntries));
+        }
+
         std::string const piece = job.Style.Rows
             ? ExpandRows(SortHandleRuns(text), job.Rows, [](std::string const& row) { return PlainAnswer(row); },
                   &job.Listed)

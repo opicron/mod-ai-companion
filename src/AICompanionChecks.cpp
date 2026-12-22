@@ -13,7 +13,6 @@ namespace
 {
 constexpr std::size_t MaxMarkerBytes = 200;
 constexpr std::size_t MaxHiddenLinesKept = 30;    // entries past the cut that stay in a lookup result as text without a code
-constexpr std::size_t MaxAnswerEntries = 8;       // the style asks for six; a group check with its requirements needs eight
 constexpr std::size_t MaxAnnouncementBytes = 80;  // a longer line says more than "let me check"
 constexpr std::size_t MaxNoteWords = 6;           // of the model's own words after a row
 constexpr std::size_t MaxRangeHandles = 12;        // "R2-R40" is not a list anyone meant to show
@@ -769,6 +768,102 @@ void RowBook::ReleaseIn(std::string_view result)
         if (ReadHandle(result.substr(tag + RowTag.size()), number, length) && number >= 1 && number <= _held.size())
             _held[number - 1] = false;
     }
+}
+
+void RowBook::NotePinned(std::string_view result)
+{
+    if (result.find("show all of them, in this order") == std::string_view::npos
+        && result.find("show every one") == std::string_view::npos
+        && result.find("show them all") == std::string_view::npos)
+        return;
+
+    std::vector<std::size_t> group;
+    for (std::size_t tag = result.find(RowTag); tag != std::string_view::npos; tag = result.find(RowTag, tag + 1))
+    {
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (ReadHandle(result.substr(tag + RowTag.size()), number, length) && Find(number)
+            && std::find(group.begin(), group.end(), number) == group.end())
+            group.push_back(number);
+    }
+
+    if (group.size() > 1)
+        _pinned.push_back(std::move(group));
+}
+
+std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<bool>& done, std::size_t* filled)
+{
+    std::vector<std::vector<std::size_t>> const& groups = rows.Pinned();
+    if (groups.empty())
+        return std::string(text);
+
+    done.resize(groups.size(), false);
+    auto const groupOf = [&groups](std::size_t number) -> std::size_t
+    {
+        for (std::size_t g = 0; g < groups.size(); ++g)
+            if (std::find(groups[g].begin(), groups[g].end(), number) != groups[g].end())
+                return g;
+
+        return groups.size();
+    };
+
+    std::string out;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        std::string_view const line = text.substr(start, end - start);
+        bool const hadBreak = end < text.size();
+        start = end + 1;
+
+        // An entry line: a handle at its start (after a bullet, a number, "**" or "[["), followed by
+        // nothing, by a colon and a note, or by more handles. "R4 is the best pick." is a sentence.
+        std::string_view rest = line;
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '-' || rest.front() == '*' || rest.front() == '['
+                                 || rest.front() == '.' || std::isdigit(static_cast<unsigned char>(rest.front()))))
+            rest.remove_prefix(1);
+
+        std::size_t number = 0;
+        std::size_t length = 0;
+        bool entry = ReadHandle(rest, number, length);
+        if (entry)
+        {
+            std::string_view after = rest.substr(length);
+            while (!after.empty() && (after.front() == '*' || after.front() == ']' || after.front() == '.'
+                                      || after.front() == ' ' || after.front() == ','))
+                after.remove_prefix(1);
+
+            std::size_t next = 0;
+            std::size_t nextLength = 0;
+            entry = after.empty() || after.front() == ':' || ReadHandle(after, next, nextLength);
+        }
+
+        std::size_t const group = entry ? groupOf(number) : groups.size();
+        if (group == groups.size())
+        {
+            out.append(line);
+            if (hadBreak)
+                out += '\n';
+
+            continue;
+        }
+
+        if (done[group])
+            continue; // the group is shown already: this line is one of its entries again
+
+        done[group] = true;
+        std::size_t shown = 0;
+        for (std::size_t const member : groups[group])
+            if (rows.Find(member))
+            {
+                out += "R" + std::to_string(member) + "\n";
+                ++shown;
+            }
+
+        if (filled)
+            *filled = std::max(*filled, shown);
+    }
+
+    return out;
 }
 
 void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
@@ -1562,7 +1657,7 @@ std::string LineTidier::Apply(std::string_view text)
                 continue;
 
             _seen.push_back(std::move(key));
-            if (++_entries > MaxAnswerEntries)
+            if (++_entries > _max)
             {
                 ++_dropped;
                 continue;
@@ -1729,6 +1824,21 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "words that look like handles stay");
     expect(ExpandRows("R4 here", book) == "plain text row here", "a row without a link lends its words");
     expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
+    {
+        RowBook pinned;
+        std::string const list = "These are all of them: show every one:\n- a" + pinned.Add("[[item:1]]") + "\n- b"
+            + pinned.Add("[[item:2]]") + "\n- c" + pinned.Add("[[item:3]]") + "\n";
+        pinned.NotePinned(list);
+        std::vector<bool> done;
+        std::size_t filled = 0;
+        expect(FillPinned("R2\nR2 is the cheapest.\n", pinned, done, &filled) == "R1\nR2\nR3\nR2 is the cheapest.\n"
+            && filled == 3, "one entry of a pinned list brings the whole list, a sentence stays");
+        expect(FillPinned("R3: nice\nDone.\n", pinned, done) == "Done.\n", "a pinned list is shown once");
+        RowBook plain;
+        plain.NotePinned("Nearest first:\n- a" + plain.Add("[[item:1]]") + "\n- b" + plain.Add("[[item:2]]") + "\n");
+        std::vector<bool> none;
+        expect(FillPinned("R2\n", plain, none) == "R2\n", "a list that is not pinned is left as the model wrote it");
+    }
     expect(ExpandRows("R1-R3 are close.", book) == "[[npc:1]], [[item:2]], [[quest:3]] are close.",
         "a range in a sentence becomes its links");
     expect(ExpandRows("R1-R2\nDone.", book) == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\nDone.",
