@@ -2500,8 +2500,14 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
 
     }
 
-    std::string const header = Acore::StringFormat("Vendors on this continent that sell \"{}\", nearest first ({} found; "
-        "each line names the matching item that suits level {} best{}):\n", words, nearest.size(), level,
+    // The order said as it is: for someone else the cities come first (see above), so "nearest first"
+    // was false and the model took a vendor 16000 yards off over one 85 yards away as "nearest".
+    std::string const header = Acore::StringFormat("Vendors on this continent that sell \"{}\", {} ({} found; "
+        "each line names the matching item that suits level {} best{}):\n", words,
+        level == player->GetLevel() ? "nearest first"
+            : "those in a city first (where any player of the side passes), then the nearest to the asker; the asker's "
+              "distance means nothing to the player asked about, so call none of them \"nearest\"",
+        nearest.size(), level,
         level == player->GetLevel() ? ", the character's own" : ", the level asked about: NOT the asker's own");
     std::string local;
     bool anyGear = false;
@@ -6443,6 +6449,15 @@ bool HasAnySource(uint32 itemId)
 // its own gives it.
 uint32 RecipeSkill(SkillLineAbilityEntry const& ability);
 
+// A chance as the player reads it: "0.02%", "0.50%", "12%"; "under 0.01%" when smaller than that.
+std::string ChanceText(float percent)
+{
+    if (percent < 0.005f)
+        return "under 0.01%";
+
+    return percent < 1.0f ? Acore::StringFormat("{:.2f}%", percent) : Acore::StringFormat("{:.0f}%", percent);
+}
+
 // Whether a creature stands anywhere, dungeons and raids included: CreatureSpawns() holds the open
 // world only, and called the bosses of Razorfen Kraul "nowhere in the world".
 bool SpawnedAnywhere(uint32 entry)
@@ -6482,15 +6497,40 @@ std::pair<std::string, std::string> UpgradeCaveat(Player* player, ItemTemplate c
     SourceIndex const& index = Sources();
     std::size_t droppers = 0;
     std::size_t spawned = 0;  // droppers that stand somewhere in the world
-    float best = 0.0f;        // the best chance per kill, in percent
+    float best = 0.0f;        // the best chance per kill or opening, in percent, of a source within reach
+    bool fromObject = false;  // that best chance is an object's
     std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
     for (auto const& [lootId, drop] : CollectDrops(index, LOOT_KIND_CREATURE, proto.ItemId, references))
         if (auto const owners = index.Owners[LOOT_KIND_CREATURE].find(lootId); owners != index.Owners[LOOT_KIND_CREATURE].end())
         {
             droppers += owners->second.size();
             spawned += std::count_if(owners->second.begin(), owners->second.end(), SpawnedAnywhere);
-            best = std::max(best, drop.Real > 0.0f ? drop.Real : drop.Chance);
+            // Only a creature the character could fight counts for the chance: the Green Winter Hat is a
+            // sure drop of a level 81 boss, which says nothing to a level 6.
+            if (std::any_of(owners->second.begin(), owners->second.end(), [player](uint32 entry)
+                {
+                    CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
+                    return creature && creature->minlevel <= player->GetLevel() + 5;
+                }))
+                best = std::max(best, drop.Real > 0.0f ? drop.Real : drop.Chance);
         }
+
+    // Objects (chests, footlockers) count as a drop too, rare ones marked as such.
+    std::size_t objects = 0;
+    for (auto const& [lootId, drop] : CollectDrops(index, LOOT_KIND_GAMEOBJECT, proto.ItemId, references))
+        if (index.Owners[LOOT_KIND_GAMEOBJECT].count(lootId))
+        {
+            ++objects;
+            if (float const chance = drop.Real > 0.0f ? drop.Real : drop.Chance; chance > best)
+            {
+                best = chance;
+                fromObject = true;
+            }
+        }
+
+    if (!droppers && objects && best < 1.0f)
+        return { "a rare find: at best " + ChanceText(best) + " from an object",
+                 Warn("rare find, " + ChanceText(best)) };
 
     // Made by the character's own profession, but not at its skill yet: Philosopher's Stone for an
     // alchemist at 200 needs 225.
@@ -6538,9 +6578,12 @@ std::pair<std::string, std::string> UpgradeCaveat(Player* player, ItemTemplate c
     if (droppers && droppers <= WorldDropCreatures && !spawned)
         return { "no creature that drops it stands in the world", Warn("no source in the world") };
 
+    if (droppers && best <= 0.0f)
+        return { "only creatures far above the character's level drop it", Warn("drops far above your level") };
+
     if (droppers && droppers <= WorldDropCreatures)
-        return { Acore::StringFormat("a rare drop: at best {:.2g}% per kill", best),
-                 Warn(Acore::StringFormat("rare drop, {:.2g}%", best)) };
+        return { "a rare drop: at best " + ChanceText(best) + (fromObject ? " from an object" : " per kill"),
+                 Warn("rare drop, " + ChanceText(best)) };
 
     if (droppers > WorldDropCreatures)
         return { "it only falls as a world drop from hundreds of creatures: there is no place to farm it",
@@ -6603,6 +6646,7 @@ bool ObtainableNow(Player* player, ItemTemplate const& proto)
     // Dropped: by something the character could fight now. A boss thirty levels above it is not a
     // source for a level 6.
     std::vector<uint32> const references = ReferencesContaining(index, proto.ItemId);
+    // Found in an object, however rarely: UpgradeCaveat marks a rare one (Trelane's Footlocker, 0.02%).
     for (auto const& [lootId, drop] : CollectDrops(index, LOOT_KIND_GAMEOBJECT, proto.ItemId, references))
         if (index.Owners[LOOT_KIND_GAMEOBJECT].count(lootId))
             return true;
@@ -10296,10 +10340,12 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     auto const arrow = [&](SpawnPoint const& point) { return other ? std::string() : Waypoint(player, point); };
     auto const distanceText = [&](SpawnPoint const& point) { return other ? std::string() : DistanceText(player, point); };
     uint32 const side = alliance ? 1 : 0;
+    // Only points of the real network: the data also holds developers' and quest-flight points ("CC
+    // Prologue - GT - Battle Flight - Start" was once given as where a journey begins).
     auto const usable = [side, player, other](TaxiNodesEntry const* node)
     {
         return node && node->MountCreatureID[side] && node->name[LOCALE_enUS] && *node->name[LOCALE_enUS]
-            && IsOpenWorldMap(node->map_id) && (other || !DeathKnightOnlyNode(*node, player));
+            && IsOpenWorldMap(node->map_id) && (other || !DeathKnightOnlyNode(*node, player)) && InTaxiNetwork(*node);
     };
 
     std::vector<NameMatch> matches;
@@ -10401,6 +10447,29 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
 
     std::sort(matches.begin(), matches.end());
     TaxiNodesEntry const* target = sTaxiNodesStore.LookupEntry(matches.front().Id);
+
+    // A city asked for by name whose flight point lies outside it (Darnassus, whose flight point is
+    // Rut'theran Village): from the same land and nearer than that flight point, the way is a walk to
+    // the city itself. From Dolanaar Darnassus is a walk west, Rut'theran lies 1740 yards south.
+    if (AreaTableEntry const* place = FindZone(to); place && place->mapid == origin.Map
+        && sMapMgr->GetZoneId(PHASEMASK_NORMAL, target->map_id, target->x, target->y, target->z) != place->ID)
+    {
+        float x = 50.0f, y = 50.0f;
+        ZoneToMap(x, y, place->ID);
+        float const cityAway = std::hypot(x - origin.X, y - origin.Y);
+        if ((x != 50.0f || y != 50.0f) && Landmass(place->mapid, x, y) == Landmass(origin.Map, origin.X, origin.Y)
+            // Nearer than its flight point, or close anyway: the middle of a city counts, not its gate.
+            && cityAway < std::max(3000.0f, std::hypot(target->x - origin.X, target->y - origin.Y)))
+        {
+            SpawnPoint const city{ place->mapid, x, y, origin.Z };
+            return Acore::StringFormat("Verdict (worked out by the server): {} has no flight point of its own and "
+                "its flight point ({}) lies outside it: it is reached on foot, {:.0f} yards {} in a straight line. Say "
+                "that; name no boat or flight.{}\n", place->area_name[LOCALE_enUS], target->name[LOCALE_enUS], cityAway,
+                CompassDirection(x - origin.X, y - origin.Y),
+                DisplayRow(Parts({ arrow(city), LabelledPlace(place->ID, x, y, place->area_name[LOCALE_enUS]),
+                    Dim("on foot") })));
+        }
+    }
 
     // No flight point discovered on this continent: a place here is reached on foot, and the way is
     // told as a distance and a direction. (Another continent is handled below: boats need no flight.)
@@ -10928,14 +10997,22 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 : first == fresh ? Acore::StringFormat("after discovering the flight point of {} by talking to its flight "
                                        "master, over points the character has discovered", from1)
                                  : std::string("over points the character has discovered");
+            // The flight point can stand a good way from where this part starts (the Caverns of Time are
+            // 1400 yards from Gadgetzan's): that walk is said, not left out.
+            std::string const reach = firstAway > 400.0f
+                ? Acore::StringFormat("go {:.0f} yards {} to the flight master at {}, then ", firstAway,
+                      CompassDirection(first->x - from.X, first->y - from.Y), from1)
+                : std::string();
+            std::string const reachPart = firstAway > 400.0f
+                ? Dim(Acore::StringFormat("{:.0f} yd to its flight master first", firstAway)) : std::string();
             if (bestAway < 700.0f)
-                return { Acore::StringFormat("fly from {} to {} ({} flight{} {})",
+                return { Acore::StringFormat("{}fly from {} to {} ({} flight{} {})", reach,
                              from1, best->name[LOCALE_enUS], flights[best->ID], flights[best->ID] == 1 ? "" : "s", over),
-                         from1, "fly to", first == fresh ? Warn("discover the flight point first") : std::string() };
+                         from1, "fly to", first == fresh ? Warn("discover the flight point first") : reachPart };
 
             if (bestAway < direct * 0.8f)
-                return { Acore::StringFormat("fly from {} to {}, the nearest point to it the character can fly to, then "
-                             "{:.0f} yards {} on foot (its own flight point is not discovered)", from1,
+                return { Acore::StringFormat("{}fly from {} to {}, the nearest point to it the character can fly to, then "
+                             "{:.0f} yards {} on foot (its own flight point is not discovered)", reach, from1,
                              best->name[LOCALE_enUS], bestAway, CompassDirection(to.X - best->x, to.Y - best->y)),
                          from1, "fly to " + town + ", then on foot to", Warn("its flight point is not discovered") };
 
