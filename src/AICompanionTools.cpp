@@ -1716,7 +1716,10 @@ char const* ShortDirection(std::string_view direction)
 }
 
 bool InOtherSideTown(Player* player, GameObjectData const& object);
-bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z);
+// Whether a point lies in a zone made for far higher levels than this one (Thorium Point, level 43 and
+// up, for a level 4 in Coldridge Valley): "nearest" in a straight line goes over mountains to it.
+bool FarAboveLevel(uint32 map, float x, float y, float z, uint32 level);
+bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z, bool camps = false);
 
 // The spell focus objects a player can ask for by kind: "where is a forge" is no NPC.
 constexpr uint32 FocusAnvil = 1;
@@ -1763,6 +1766,12 @@ std::string NearestMailboxes(Player* player, AreaTableEntry const* inZone = null
 
     std::sort(boxes.begin(), boxes.end(),
         [](auto const& left, auto const& right) { return left.first < right.first; });
+    // Those in a zone made for far higher levels after the rest (a forge at Thorium Point for a level 4).
+    std::stable_partition(boxes.begin(), boxes.end(), [player](auto const& box)
+    {
+        return !FarAboveLevel(box.second->mapid, box.second->posX, box.second->posY, box.second->posZ,
+            player->GetLevel());
+    });
 
     // One per part of a zone, and none in the other faction's towns.
     uint32 const hostileTeam = player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY;
@@ -1821,7 +1830,8 @@ std::string NearestMailboxes(Player* player, AreaTableEntry const* inZone = null
         return Acore::StringFormat("The {} in {} ({} listed):\n", kinds,
             (inTown ? inTown : inZone)->area_name[LOCALE_enUS], areas.size()) + lines;
 
-    return Acore::StringFormat("The {} nearest to the player's current position ({} listed, closest first):\n",
+    return Acore::StringFormat("The {} nearest to the player's current position ({} listed, closest first; one in a zone made for far "
+        "higher levels than the character's comes last, though it may be nearer in a straight line):\n",
         kinds, areas.size()) + lines;
 }
 
@@ -2271,6 +2281,8 @@ std::unordered_map<uint32, float> ScoreItems(Player* player, std::vector<ItemTem
 
 // Whether an NPC stands in a capital city (its first spawn). Defined after the spawn lists.
 bool StandsInCapital(uint32 entry);
+// Whether every spawn of an NPC lies in a zone made for far higher levels (see FarAboveLevel).
+bool NpcFarAboveLevel(uint32 entry, uint32 level);
 
 std::string SellersNearby(Player* player, std::string const& words, uint32 level, bool singular = false)
 {
@@ -2443,6 +2455,13 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
     }
 
     std::sort(nearest.begin(), nearest.end());
+    // Asked for someone else ("a level 20 rogue asks where to buy poison"): the asker's distance means
+    // nothing to that player, and Cenarion Hold in Silithus came first. A city of the side, where any
+    // player of it passes, goes in front.
+    if (level != player->GetLevel())
+        std::stable_partition(nearest.begin(), nearest.end(),
+            [](std::pair<float, uint32> const& entry) { return StandsInCapital(entry.second); });
+
     // A vendor whose matching item the character can use comes before a nearer one whose item is
     // for level 80.
     std::stable_partition(nearest.begin(), nearest.end(), [&](std::pair<float, uint32> const& entry)
@@ -2456,12 +2475,9 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
         uint32 const need = sellers[entry.second].Item->RequiredLevel;
         return need <= level && need + 15 >= level;
     });
-    // Asked for someone else ("a level 20 rogue asks where to buy poison"): the asker's distance means
-    // nothing to that player, and Cenarion Hold in Silithus came first. A city of the side, where any
-    // player of it passes, goes in front.
-    if (level != player->GetLevel())
-        std::stable_partition(nearest.begin(), nearest.end(),
-            [](std::pair<float, uint32> const& entry) { return StandsInCapital(entry.second); });
+    // One in a zone made for far higher levels than the level asked about comes after the rest.
+    std::stable_partition(nearest.begin(), nearest.end(),
+        [level](std::pair<float, uint32> const& entry) { return !NpcFarAboveLevel(entry.second, level); });
 
     // One that will not trade until the character has a standing with its faction comes after all
     // that trade now.
@@ -2504,7 +2520,7 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
     // was false and the model took a vendor 16000 yards off over one 85 yards away as "nearest".
     std::string const header = Acore::StringFormat("Vendors on this continent that sell \"{}\", {} ({} found; "
         "each line names the matching item that suits level {} best{}):\n", words,
-        level == player->GetLevel() ? "nearest first"
+        level == player->GetLevel() ? "nearest first (one in a zone made for far higher levels comes last)"
             : "those in a city first (where any player of the side passes), then the nearest to the asker; the asker's "
               "distance means nothing to the player asked about, so call none of them \"nearest\"",
         nearest.size(), level,
@@ -3131,9 +3147,17 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
     };
     std::stable_partition(sorted.begin(), sorted.end(),
         [&barOf](auto const& spawn) { return !barOf(spawn.second).NeedsFaction; });
+    // Those in a zone made for far higher levels after the rest: the nearest in a straight line can be
+    // behind mountains in such a zone.
+    std::stable_partition(sorted.begin(), sorted.end(), [player](auto const& spawn)
+    {
+        return !FarAboveLevel(spawn.second->mapid, spawn.second->posX, spawn.second->posY, spawn.second->posZ,
+            player->GetLevel());
+    });
 
-    std::string out = Acore::StringFormat("Nearest to the player's current position ({} found, closest first):\n",
-        sorted.size());
+    std::string out = Acore::StringFormat("Nearest to the player's current position ({} found, closest first; one in "
+        "a zone made for far higher levels than the character's comes last, though it may be nearer in a straight "
+        "line):\n", sorted.size());
     // The other faction's cities and home zones hold NPCs that are friendly on paper (a generic
     // "Priest Trainer" in Undercity) but cannot be reached; leave those places out.
     uint32 const hostileTeam = player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY;
@@ -4791,13 +4815,13 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
     {
         return value < 20.0f ? Acore::StringFormat("{:.1f}", value) : Acore::StringFormat("{:.0f}", value);
     };
-    if (usable == EQUIP_ERR_CANT_EQUIP_LEVEL_I && better)
-        return Acore::StringFormat(" | level too low to wear it yet; score {} against {} for the worn {}{}",
-            shown(score), shown(worstScore), ItemRef(worst->GetEntry()), random);
-
     std::string const wornText = offHeld
         ? ItemRef(worst->GetEntry()) + " and the off-hand " + ItemRef(offHeld->GetEntry()) + " together"
         : ItemRef(worst->GetEntry());
+    if (usable == EQUIP_ERR_CANT_EQUIP_LEVEL_I && better)
+        return Acore::StringFormat(" | level too low to wear it yet; score {} against {} for the worn {}{}",
+            shown(score), shown(worstScore), wornText, random);
+
     if (better)
         return Acore::StringFormat(" | UPGRADE: score {} against {} for the worn {}{}", shown(score),
             shown(worstScore), wornText, random);
@@ -5624,7 +5648,12 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             return { 4, "recipe" };
 
         if (teaches)
-            return { 0, "companion pet" };
+            return item->Class == ITEM_CLASS_MISC && item->SubClass == ITEM_SUBCLASS_JUNK_MOUNT
+                ? std::pair<int, char const*>{ 0, "mount" } : std::pair<int, char const*>{ 0, "companion pet" };
+
+        // Something to wear (a mask, winter clothes) has no use spell and is no material.
+        if (item->Class == ITEM_CLASS_ARMOR || item->Class == ITEM_CLASS_WEAPON)
+            return { 1, "something to wear" };
 
         if (item->HasFlag(ITEM_FLAG_HAS_LOOT))
             return { 2, "gift that opens" };
@@ -5687,7 +5716,7 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
                                    "to see others.\n", MaxFoundItems);
 
     if (holidayAll)
-        out += "Each line ends with the item's kind, read from the game's data: companion pet, toy or item to use, "
+        out += "Each line ends with the item's kind, read from the game's data: companion pet, mount, something to wear, toy or item to use, "
                "gift that opens, food or drink, recipe, material. For \"toys\" the answer is the companion pets and "
                "the toys or items to use, which come first; food, recipes, materials and gifts are not toys.\n";
 
@@ -6317,13 +6346,21 @@ std::unordered_map<uint32, std::vector<uint32>> const& QuestsByItem()
                 if (!CollectDrops(index, kind, item, references).empty())
                     return true;
 
+            // Not obtainable only when it is known to drop from creatures and none of them is in the world:
+            // neither spawned nor summoned by a script. An item with no source in the data at all (handed
+            // over in a script or a gossip) is not called unobtainable.
+            bool drops = false;
             for (auto const& [lootId, drop] : CollectDrops(index, LOOT_KIND_CREATURE, item, references))
                 if (auto const owners = index.Owners[LOOT_KIND_CREATURE].find(lootId);
-                    owners != index.Owners[LOOT_KIND_CREATURE].end()
-                    && std::any_of(owners->second.begin(), owners->second.end(), SpawnedAnywhere))
-                    return true;
+                    owners != index.Owners[LOOT_KIND_CREATURE].end())
+                {
+                    drops = true;
+                    if (std::any_of(owners->second.begin(), owners->second.end(),
+                            [](uint32 entry) { return SpawnedAnywhere(entry) || !Summoners(entry).empty(); }))
+                        return true;
+                }
 
-            return false;
+            return !drops;
         };
 
         std::sort(ids.begin(), ids.end());
@@ -6492,7 +6529,15 @@ bool SpawnedAnywhere(uint32 entry)
     {
         std::unordered_set<uint32> out;
         for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+        {
             out.insert(data.id);
+            // A heroic or 25-player version ("The Lich King (3)") is the same spawn in that mode: it has
+            // no spawn of its own, and the drops of ICC's bosses read as "no creature in the world".
+            if (CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id))
+                for (uint32 const version : creature->DifficultyEntry)
+                    if (version)
+                        out.insert(version);
+        }
 
         return out;
     }();
@@ -7712,7 +7757,49 @@ bool OpposingSideFaction(FactionEntry const* faction, Player* player);
 // Whether an object stands in a town of the other side or a hostile camp: the game marks only some
 // towns so (not Kargath or Brackenwall Village, in contested zones), so the people around it decide:
 // the nearest NPC offering a service within 60 yards.
-bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z)
+// Creature spawns by a coarse grid cell, for looking around a point without walking every spawn of
+// the world (150000 of them, once for each neutral NPC judged, froze the world thread). Built once:
+// spawn places do not change while the server runs.
+struct TownSpot
+{
+    float  X = 0.0f;
+    float  Y = 0.0f;
+    uint32 Entry = 0;
+};
+
+constexpr float TownCell = 64.0f;
+
+uint64 TownCellKey(uint32 map, float x, float y)
+{
+    int32 const cx = static_cast<int32>(std::floor(x / TownCell)) + 100000;
+    int32 const cy = static_cast<int32>(std::floor(y / TownCell)) + 100000;
+    return (uint64(map) << 44) | (uint64(cx) << 22) | uint64(cy);
+}
+
+std::unordered_map<uint64, std::vector<TownSpot>> const& TownGrid()
+{
+    static std::unordered_map<uint64, std::vector<TownSpot>> const grid = []
+    {
+        std::unordered_map<uint64, std::vector<TownSpot>> out;
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+        {
+            CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
+            if (!creature || IsPlaceholderNpc(creature->Name) || creature->type == CREATURE_TYPE_CRITTER
+                || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER))
+                continue;
+
+            out[TownCellKey(data.mapid, data.posX, data.posY)].push_back({ data.posX, data.posY, data.id });
+        }
+
+        return out;
+    }();
+    return grid;
+}
+
+// With camps (for an object: a forge, a mailbox): also a place where the nearest people are hostile
+// humanoids and nobody serves (Grimtotem Post). Not for an NPC's own spot: a wolf 25 yards from a
+// lone neutral quest giver would make it "the other side's camp".
+bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z, bool camps)
 {
     // A sanctuary (Dalaran, Shattrath) belongs to neither side: its districts are full of both sides'
     // guards, and each NPC's own faction already says whom it serves.
@@ -7723,71 +7810,63 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z)
         if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(id); area && (area->flags & AREA_FLAG_SANCTUARY))
             return false;
 
-    constexpr float TownRadius = 60.0f;
-    constexpr float CampRadius = 30.0f; // a camp without services (Grimtotem Post): whoever stands closest
-    float nearest = TownRadius;
-    float nearestAny = CampRadius;
-    CreatureTemplate const* closest = nullptr;
-    CreatureTemplate const* closestAny = nullptr;
+    constexpr float TownRadius = 60.0f;  // the other side's people serving this close: its town
+    constexpr float OwnRadius = 150.0f;  // the character's own side serving this close: a town both use
+    constexpr float CampRadius = 30.0f;
     bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
-    bool ownSide = false;
-    // Every spawn, not CreatureSpawns(): that list leaves out the mobs that make a camp hostile.
-    for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
-    {
-        if (data.mapid != map)
-            continue;
-
-        float const away = std::hypot(data.posX - x, data.posY - y);
-        if (away >= TownRadius)
-            continue;
-
-        // Someone of the character's own side serving within reach: a town both sides use (Booty Bay
-        // has a gryphon master and a wind rider master, Dalaran's Underbelly both sides' people).
-        // Looked at before the nearest is narrowed down: Gringer at 14 yards hid Gyll at 37.
-        CreatureTemplate const* const serving = data.id ? sObjectMgr->GetCreatureTemplate(data.id) : nullptr;
-        if (serving && serving->npcflag && !HostileToSide(serving->faction, alliance)
-            && HostileToSide(serving->faction, !alliance))
-            ownSide = true;
-
-        if (away >= nearest && away >= nearestAny)
-            continue;
-
-        // Someone friendly to both sides (a Winter Veil reveller next to Freewind Post's mailbox) says
-        // nothing about whose town it is.
-        CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
-        if (!creature || IsPlaceholderNpc(creature->Name) || creature->type == CREATURE_TYPE_CRITTER
-            || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER)
-            || (!HostileToSide(creature->faction, true) && !HostileToSide(creature->faction, false)))
-            continue;
-
-        if (creature->npcflag && away < nearest)
+    bool otherSide = false;
+    bool hostileCamp = false;
+    int32 const reach = static_cast<int32>(std::ceil(OwnRadius / TownCell));
+    for (int32 dx = -reach; dx <= reach; ++dx)
+        for (int32 dy = -reach; dy <= reach; ++dy)
         {
-            nearest = away;
-            closest = creature;
+            auto const cell = TownGrid().find(TownCellKey(map, x + dx * TownCell, y + dy * TownCell));
+            if (cell == TownGrid().end())
+                continue;
+
+            for (TownSpot const& spot : cell->second)
+            {
+                float const away = std::hypot(spot.X - x, spot.Y - y);
+                if (away >= OwnRadius)
+                    continue;
+
+                CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(spot.Entry);
+                if (!creature)
+                    continue;
+
+                bool const hostileToMine = HostileToSide(creature->faction, alliance);
+                bool const hostileToOther = HostileToSide(creature->faction, !alliance);
+                // Someone of the character's own side serving within reach: a town both sides use (Booty
+                // Bay has a gryphon master and a wind rider master; in Gadgetzan they stand far apart).
+                if (creature->npcflag && !hostileToMine && hostileToOther)
+                    return false;
+
+                FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(creature->faction);
+                FactionEntry const* group = faction ? sFactionStore.LookupEntry(faction->faction) : nullptr;
+                if (creature->npcflag && away < TownRadius
+                    && (hostileToMine || (group && OpposingSideFaction(group, player))))
+                    otherSide = true;
+
+                if (camps && away < CampRadius && creature->type == CREATURE_TYPE_HUMANOID
+                    && (hostileToMine || (faction && faction->IsHostileToPlayers())))
+                    hostileCamp = true;
+            }
         }
 
-        if (away < nearestAny)
-        {
-            nearestAny = away;
-            closestAny = creature;
-        }
-    }
+    return otherSide || hostileCamp;
+}
 
-    if (ownSide)
+bool NpcFarAboveLevel(uint32 entry, uint32 level)
+{
+    auto const spawns = CreatureSpawns().find(entry);
+    if (spawns == CreatureSpawns().end() || spawns->second.empty())
         return false;
 
-    if (!closest)
-        closest = closestAny;
+    for (SpawnPoint const& point : spawns->second)
+        if (!FarAboveLevel(point.Map, point.X, point.Y, point.Z, level))
+            return false;
 
-    if (!closest)
-        return false;
-
-    // Hostile to the character's side (Warsong Lumber Camp's "Horde Generic", a Grimtotem camp), or one
-    // of the other side's cities.
-    FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(closest->faction);
-    FactionEntry const* group = faction ? sFactionStore.LookupEntry(faction->faction) : nullptr;
-    return HostileToSide(closest->faction, alliance)
-        || (faction && faction->IsHostileToPlayers()) || (group && OpposingSideFaction(group, player));
+    return true;
 }
 
 bool StandsInCapital(uint32 entry)
@@ -7803,7 +7882,7 @@ bool StandsInCapital(uint32 entry)
 
 bool InOtherSideTown(Player* player, GameObjectData const& object)
 {
-    return InOtherSideTown(player, object.mapid, object.posX, object.posY, object.posZ);
+    return InOtherSideTown(player, object.mapid, object.posX, object.posY, object.posZ, true);
 }
 
 NpcBar NpcBarOf(uint32 entry, Player* player, std::string_view deal)
@@ -8184,9 +8263,13 @@ std::string NearbyPlace(uint32 zoneId, uint32 areaId, float x, float y, float di
         return {};
 
     std::string label = ">" + plain + ";";
-    std::string const area = part.empty() ? AreaName(areaId) : part;
-    if (area != zone)
-        for (char const c : area)
+    // A place with no part of its own (a city without a named district): the zone's name, so the
+    // marker does not read "<5520 yd S;>" with an empty place.
+    std::string area = part.empty() ? AreaName(areaId) : part;
+    if (area.empty() || area == zone)
+        area = zone;
+
+    for (char const c : area)
             if (label.size() < MaxPlaceLabelBytes && c != ':' && c != ';' && c != '[' && c != ']' && c != '^'
                 && c != '|' && c != '\\' && static_cast<unsigned char>(c) >= 0x20)
                 label += c;
@@ -8564,7 +8647,9 @@ std::string QuestLogNearest(Player* player, AreaTableEntry const* zone = nullptr
             for (std::string const& one : left)
                 all += (all.empty() ? "" : ", ") + one;
 
-            step.What += Acore::StringFormat("; all {} things it still asks for: {}", left.size(), all);
+            // Only after a step was found: on its own it hid the fallback that names the hand-in.
+            if (!step.What.empty())
+                step.What += Acore::StringFormat("; all {} things it still asks for: {}", left.size(), all);
         }
 
         uint32 const taker = FirstQuestNpc(sObjectMgr->GetCreatureQuestInvolvedRelationMap(), questId);
@@ -8884,6 +8969,14 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
 
                 if (bothSides && InOtherSideTown(player, point.Map, point.X, point.Y, point.Z))
                     continue;
+
+                // Or in the other side's home zone (Captain Grayson's ghost at the Westfall lighthouse
+                // gave "Keeper of the Flame" to a tauren: an Alliance zone, nobody around him).
+                if (bothSides)
+                    if (AreaTableEntry const* home = sAreaTableStore.LookupEntry(
+                            sMapMgr->GetZoneId(PHASEMASK_NORMAL, point.Map, point.X, point.Y, point.Z));
+                        home && home->team == (player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY))
+                        continue;
 
                 // The rectangle of a zone's map covers corners of its neighbours (Felwood lies inside
                 // Winterspring's): the giver has to stand in the zone itself.
@@ -10495,15 +10588,17 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     // A city asked for by name whose flight point lies outside it (Darnassus, whose flight point is
     // Rut'theran Village): from the same land and nearer than that flight point, the way is a walk to
     // the city itself. From Dolanaar Darnassus is a walk west, Rut'theran lies 1740 yards south.
+    // Only for a capital, and only when the city is nearer than that flight point: at Rut'theran itself
+    // the way in is the portal (see OnwardPortal), and "Elwynn Forest" is no city to walk to.
     if (AreaTableEntry const* place = FindZone(to); place && place->mapid == origin.Map
+        && (place->flags & AREA_FLAG_CAPITAL)
         && sMapMgr->GetZoneId(PHASEMASK_NORMAL, target->map_id, target->x, target->y, target->z) != place->ID)
     {
         float x = 50.0f, y = 50.0f;
         ZoneToMap(x, y, place->ID);
         float const cityAway = std::hypot(x - origin.X, y - origin.Y);
         if ((x != 50.0f || y != 50.0f) && Landmass(place->mapid, x, y) == Landmass(origin.Map, origin.X, origin.Y)
-            // Nearer than its flight point, or close anyway: the middle of a city counts, not its gate.
-            && cityAway < std::max(3000.0f, std::hypot(target->x - origin.X, target->y - origin.Y)))
+            && cityAway < std::hypot(target->x - origin.X, target->y - origin.Y))
         {
             SpawnPoint const city{ place->mapid, x, y, origin.Z };
             return Acore::StringFormat("Verdict (worked out by the server): {} has no flight point of its own and "
@@ -12749,7 +12844,11 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             || creature->type == CREATURE_TYPE_TOTEM || creature->type == CREATURE_TYPE_NON_COMBAT_PET
             || creature->type == CREATURE_TYPE_GAS_CLOUD || IsPlaceholderNpc(creature->Name)
             || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER) || creature->Name.find("Invisible") != std::string::npos
-            || creature->Name.find('[') != std::string::npos)
+            || creature->Name.find('[') != std::string::npos
+            // Training dummies and archery targets: nothing to kill (the dummy's script, or a thing that
+            // cannot be selected).
+            || sObjectMgr->GetScriptName(creature->ScriptID).find("dummy") != std::string::npos
+            || (creature->unit_flags & UNIT_FLAG_NOT_SELECTABLE))
             continue;
 
         if ((maxLevel && creature->minlevel > maxLevel) || (minLevel && creature->maxlevel < minLevel))
@@ -12912,6 +13011,13 @@ std::map<uint32, ZoneLevels> const& AllZoneLevels()
         return out;
     }();
     return levels;
+}
+
+bool FarAboveLevel(uint32 map, float x, float y, float z, uint32 level)
+{
+    std::map<uint32, ZoneLevels> const& levels = AllZoneLevels();
+    auto const found = levels.find(sMapMgr->GetZoneId(PHASEMASK_NORMAL, map, x, y, z));
+    return found != levels.end() && found->second.Min > 6 && found->second.Min > level + 10;
 }
 
 std::unordered_map<uint32, uint32> QuestsGivenBySide(bool alliance);
@@ -13156,6 +13262,13 @@ std::string ZoneInfo(Player* player, nlohmann::json const& arguments)
 
     if (StringArgument(arguments, "zone").empty() && wantedLevel)
     {
+        // At the highest level there is nowhere to level next.
+        uint32 const top = sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL);
+        if (player->GetLevel() >= top && wantedLevel + 1 >= top)
+            return Acore::StringFormat("Verdict (worked out by the server): the character is level {}, the highest "
+                "level on this server: there is nowhere to level next. Say that; dungeons, raids, reputations and "
+                "professions are what is left (lookup_dungeon, reputation).\n", player->GetLevel());
+
         std::string const list = fits(wantedLevel);
         return list.empty() ? Acore::StringFormat("No zone has areas of level {}.", wantedLevel)
                             : Acore::StringFormat("Zones with areas around level {} (levels are the ones the game "
