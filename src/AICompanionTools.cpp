@@ -4480,10 +4480,15 @@ public:
     }
 
     static bool Available() { return true; }
-    float Score(ItemTemplate const& proto) { return _calculator.CalculateItem(proto.ItemId); }
+    // Never below zero: the calculator weighs some stats against a spec (a caster neck came out -67 for a
+    // fury warrior), and a negative score read as a bug. Nothing is worth less than an empty slot.
+    float Score(ItemTemplate const& proto) { return std::max(0.0f, _calculator.CalculateItem(proto.ItemId)); }
     // An item the character holds, with the random stats it rolled ("of the Eagle"): without them
     // a worn green scored nothing and everything looked like an upgrade.
-    float Score(Item const& item) { return _calculator.CalculateItem(item.GetEntry(), item.GetItemRandomPropertyId()); }
+    float Score(Item const& item)
+    {
+        return std::max(0.0f, _calculator.CalculateItem(item.GetEntry(), item.GetItemRandomPropertyId()));
+    }
 
 private:
     StatsWeightCalculator _calculator;
@@ -5633,8 +5638,29 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
         return { 6, "other" };
     };
     auto const plaything = [&kindOf](ItemTemplate const* item) { return kindOf(item).first; };
+    // Items made for one race ("Flimsy Male Troll Mask"): the asker's own race, then its gender, first.
+    // Twenty masks in item order showed a troll gnome and dwarf masks.
+    std::string ownRace;
+    if (ChrRacesEntry const* race = sChrRacesStore.LookupEntry(player->getRace()); race && race->name[LOCALE_enUS])
+        ownRace = ToLower(race->name[LOCALE_enUS]);
+
+    std::string const ownGender = player->getGender() == GENDER_FEMALE ? "female" : "male";
+    auto const raceFit = [&](ItemTemplate const* item)
+    {
+        if (ownRace.empty())
+            return 0;
+
+        std::string const name = " " + ToLower(item->Name1) + " ";
+        if (name.find(" " + ownRace + " ") == std::string::npos)
+            return 0;
+
+        return name.find(" " + ownGender + " ") != std::string::npos ? 2 : 1;
+    };
     std::sort(found.begin(), found.end(), [&](ItemTemplate const* left, ItemTemplate const* right)
     {
+        if (!holiday.Events.empty() && raceFit(left) != raceFit(right))
+            return raceFit(left) > raceFit(right);
+
         if (holidayAll && plaything(left) != plaything(right))
             return plaything(left) < plaything(right);
 
@@ -9861,7 +9887,25 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
             cost += spell->MoneyCost;
         }
         else if (spell->ReqLevel <= level)
-            blocked.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {})\n", label, spell->ReqLevel) });
+        {
+            // Why not, from the trainer's own row: Summon Felsteed wants Riding, a rank its earlier rank.
+            // "Needs a talent" for all of them was wrong for most.
+            std::string why;
+            if (spell->ReqSkillLine && player->GetSkillValue(spell->ReqSkillLine) < spell->ReqSkillRank)
+            {
+                SkillLineEntry const* skill = sSkillLineStore.LookupEntry(spell->ReqSkillLine);
+                why = Acore::StringFormat("needs {} {}", skill && skill->name[LOCALE_enUS] ? skill->name[LOCALE_enUS]
+                                                                                        : "a skill", spell->ReqSkillRank);
+            }
+
+            for (uint32 const ability : spell->ReqAbility)
+                if (ability && !player->HasSpell(ability) && why.empty())
+                    why = Acore::StringFormat("needs {}{} first", GetTalentSpellCost(sSpellMgr->GetFirstSpellInChain(ability))
+                        ? "the talent " : "", SpellLabel(ability));
+
+            blocked.push_back({ spell->ReqLevel, Acore::StringFormat("- {} (level {}): {}\n", label, spell->ReqLevel,
+                why.empty() ? std::string("another requirement of the trainer") : why) });
+        }
         else if (!untakenTalent)
             later.push_back({ spell->ReqLevel, Acore::StringFormat("- level {}: {}{}\n", spell->ReqLevel, label,
                 DisplayRow(Parts({ Acore::StringFormat("[[spell:{}]]", spellId),
@@ -9960,8 +10004,8 @@ std::string ClassSpells(Player* player, nlohmann::json const& arguments)
 
     if (!blocked.empty())
     {
-        out += "The level is reached but a trainer will not teach these yet: each needs a talent the character has "
-               "not taken, or its earlier rank. Do not recommend them unless asked:\n";
+        out += "The level is reached but a trainer will not teach these yet; each line says what it needs first. Do "
+               "not recommend them unless asked:\n";
         append(blocked);
     }
 
@@ -11080,8 +11124,25 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                                           "write no sentence after them (each already says how that part is travelled).\n"));
     }
 
+    // A flight master right where the character stands that it has not talked to yet, while the start
+    // it knows is far: discovering this one may shorten the way (Talrendis Point 4 yards off, the route
+    // starting from Auberdine 5700 yards away; Theramore's next to a character whose route began at
+    // Mudsprocket and found no chain of flights).
+    std::string firstNote;
+    if (!other && start && startDistance > 1000.0f)
+        for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
+            if (TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
+                usable(node) && node->map_id == origin.Map && InTaxiNetwork(*node) && !known(node->ID)
+                && fromOrigin(node->x, node->y, node->z) < 300.0f)
+            {
+                firstNote = Acore::StringFormat("First: the flight point {} is {:.0f} yards from here and not discovered "
+                    "yet; talking to its flight master discovers it, and the trip can then start there instead. ",
+                    node->name[LOCALE_enUS], fromOrigin(node->x, node->y, node->z));
+                break;
+            }
+
     if (!cameFrom.count(target->ID))
-        return out + Acore::StringFormat("No chain of flights between discovered points leads from {} to {}: a point "
+        return out + firstNote + Acore::StringFormat("No chain of flights between discovered points leads from {} to {}: a point "
             "in between is not discovered yet, so part of the way is on foot.",
             start->name[LOCALE_enUS], target->name[LOCALE_enUS]);
 
@@ -11093,21 +11154,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         total += price[at];
     }
 
-    // A flight master right where the character stands that it has not talked to yet, while the start
-    // it knows is far: discovering this one may shorten the way (Talrendis Point 4 yards off, the route
-    // starting from Auberdine 5700 yards away).
-    if (!other && startDistance > 1000.0f)
-        for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
-            if (TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
-                usable(node) && node->map_id == origin.Map && InTaxiNetwork(*node) && !known(node->ID)
-                && fromOrigin(node->x, node->y, node->z) < 300.0f)
-            {
-                out += Acore::StringFormat("First: the flight point {} is {:.0f} yards from here and not discovered yet; "
-                    "talking to its flight master discovers it, and the trip can then start there instead. ",
-                    node->name[LOCALE_enUS], fromOrigin(node->x, node->y, node->z));
-                break;
-            }
-
+    out += firstNote;
     out += Acore::StringFormat("Flight route with the fewest flights, over points the character has discovered: "
         "start at {} ({}{})", FlightPointName(player, *start),
         PlaceText({ start->map_id, start->x, start->y, start->z }),
@@ -11186,7 +11233,10 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
             {
                 TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(starts.front().Id);
                 fromPoint = { node->map_id, node->x, node->y, node->z };
-                fromFound = true;
+                // The start named is where the asker stands (from Theramore, asked in Theramore): its own
+                // way, with its own discovered points, not a journey for someone else.
+                fromFound = !(node->map_id == player->GetMapId()
+                    && player->GetDistance(node->x, node->y, node->z) < 500.0f && !sideStated);
             }
             else
                 return Miss(Acore::StringFormat("No flight point of that side is called \"{}\", so the start is not "
@@ -12171,6 +12221,40 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
                               creature->minlevel - player->GetLevel()))
                         : Dim("level " + LevelText(*creature)),
                 Where(player, *first), rowDrop }))) });
+    }
+
+    // Asked inside a city ("any rares around here" in Orgrimmar): a city holds none, and the model then
+    // guessed a zone. The zone around it, as the nearest spawns outside the city say, is looked at instead.
+    if (rares.empty() && StringArgument(arguments, "zone").empty() && (zone->flags & AREA_FLAG_CAPITAL))
+    {
+        uint32 around = 0;
+        float nearest = 0.0f;
+        for (auto const& [entry, points] : CreatureSpawns())
+            for (SpawnPoint const& point : points)
+            {
+                if (point.Map != player->GetMapId())
+                    continue;
+
+                float const away = player->GetDistance(point.X, point.Y, point.Z);
+                if (around && away >= nearest)
+                    continue;
+
+                uint32 const zoneId = sMapMgr->GetZoneId(PHASEMASK_NORMAL, point.Map, point.X, point.Y, point.Z);
+                AreaTableEntry const* other = sAreaTableStore.LookupEntry(zoneId);
+                if (other && zoneId != zone->ID && !(other->flags & AREA_FLAG_CAPITAL) && other->area_name[LOCALE_enUS])
+                {
+                    around = zoneId;
+                    nearest = away;
+                }
+            }
+
+        if (AreaTableEntry const* other = around ? sAreaTableStore.LookupEntry(around) : nullptr)
+        {
+            nlohmann::json wider = arguments;
+            wider["zone"] = other->area_name[LOCALE_enUS];
+            return Acore::StringFormat("No rare creature has a spawn point in {}, a city. The zone around it, {}, "
+                "instead:\n", zone->area_name[LOCALE_enUS], other->area_name[LOCALE_enUS]) + RareSpawns(player, wider);
+        }
     }
 
     if (rares.empty())
