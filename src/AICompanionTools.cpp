@@ -1716,7 +1716,7 @@ char const* ShortDirection(std::string_view direction)
 }
 
 bool InOtherSideTown(Player* player, GameObjectData const& object);
-bool InOtherSideTown(Player* player, uint32 map, float x, float y);
+bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z);
 
 // The spell focus objects a player can ask for by kind: "where is a forge" is no NPC.
 constexpr uint32 FocusAnvil = 1;
@@ -7540,14 +7540,25 @@ bool OpposingSideFaction(FactionEntry const* faction, Player* player);
 // Whether an object stands in a town of the other side or a hostile camp: the game marks only some
 // towns so (not Kargath or Brackenwall Village, in contested zones), so the people around it decide:
 // the nearest NPC offering a service within 60 yards.
-bool InOtherSideTown(Player* player, uint32 map, float x, float y)
+bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z)
 {
+    // A sanctuary (Dalaran, Shattrath) belongs to neither side: its districts are full of both sides'
+    // guards, and each NPC's own faction already says whom it serves.
+    uint32 zoneId = 0;
+    uint32 areaId = 0;
+    sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, map, x, y, z);
+    for (uint32 const id : { zoneId, areaId })
+        if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(id); area && (area->flags & AREA_FLAG_SANCTUARY))
+            return false;
+
     constexpr float TownRadius = 60.0f;
     constexpr float CampRadius = 30.0f; // a camp without services (Grimtotem Post): whoever stands closest
     float nearest = TownRadius;
     float nearestAny = CampRadius;
     CreatureTemplate const* closest = nullptr;
     CreatureTemplate const* closestAny = nullptr;
+    bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
+    bool ownSide = false;
     // Every spawn, not CreatureSpawns(): that list leaves out the mobs that make a camp hostile.
     for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
     {
@@ -7555,6 +7566,17 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y)
             continue;
 
         float const away = std::hypot(data.posX - x, data.posY - y);
+        if (away >= TownRadius)
+            continue;
+
+        // Someone of the character's own side serving within reach: a town both sides use (Booty Bay
+        // has a gryphon master and a wind rider master, Dalaran's Underbelly both sides' people).
+        // Looked at before the nearest is narrowed down: Gringer at 14 yards hid Gyll at 37.
+        CreatureTemplate const* const serving = data.id ? sObjectMgr->GetCreatureTemplate(data.id) : nullptr;
+        if (serving && serving->npcflag && !HostileToSide(serving->faction, alliance)
+            && HostileToSide(serving->faction, !alliance))
+            ownSide = true;
+
         if (away >= nearest && away >= nearestAny)
             continue;
 
@@ -7579,6 +7601,9 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y)
         }
     }
 
+    if (ownSide)
+        return false;
+
     if (!closest)
         closest = closestAny;
 
@@ -7589,13 +7614,13 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y)
     // of the other side's cities.
     FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(closest->faction);
     FactionEntry const* group = faction ? sFactionStore.LookupEntry(faction->faction) : nullptr;
-    return HostileToSide(closest->faction, player->GetTeamId() == TEAM_ALLIANCE)
+    return HostileToSide(closest->faction, alliance)
         || (faction && faction->IsHostileToPlayers()) || (group && OpposingSideFaction(group, player));
 }
 
 bool InOtherSideTown(Player* player, GameObjectData const& object)
 {
-    return InOtherSideTown(player, object.mapid, object.posX, object.posY);
+    return InOtherSideTown(player, object.mapid, object.posX, object.posY, object.posZ);
 }
 
 NpcBar NpcBarOf(uint32 entry, Player* player, std::string_view deal)
@@ -7617,7 +7642,7 @@ NpcBar NpcBarOf(uint32 entry, Player* player, std::string_view deal)
         bool all = spawns != CreatureSpawns().end() && !spawns->second.empty();
         if (all)
             for (SpawnPoint const& point : spawns->second)
-                if (!InOtherSideTown(player, point.Map, point.X, point.Y))
+                if (!InOtherSideTown(player, point.Map, point.X, point.Y, point.Z))
                 {
                     all = false;
                     break;
@@ -8674,7 +8699,7 @@ std::string FindQuests(Player* player, nlohmann::json const& arguments)
                          : point.Map != player->GetMapId())
                     continue;
 
-                if (bothSides && InOtherSideTown(player, point.Map, point.X, point.Y))
+                if (bothSides && InOtherSideTown(player, point.Map, point.X, point.Y, point.Z))
                     continue;
 
                 // The rectangle of a zone's map covers corners of its neighbours (Felwood lies inside
@@ -13541,6 +13566,13 @@ std::vector<PremadeBuild> PremadeBuilds(uint8 cls, uint32 level)
 std::string Talents(Player* player)
 {
     constexpr std::size_t MaxPicksListed = 8;
+    // The first talent point comes at level 10 (a death knight starts at 55 with its own): a level 3
+    // mage was told "at level 4 your first point goes into Arcane Subtlety".
+    if (player->GetLevel() < 10 && player->getClass() != CLASS_DEATH_KNIGHT)
+        return Acore::StringFormat("Verdict (worked out by the server): the character is level {} and has no talent "
+            "points yet: the first one comes at level 10, then one more each level. Say that in one sentence; name no "
+            "talent and no other level.\n", player->GetLevel());
+
     struct Tree
     {
         TalentTabEntry const*           Tab;
