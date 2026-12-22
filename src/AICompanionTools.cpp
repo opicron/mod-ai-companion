@@ -2269,6 +2269,9 @@ std::string PricePart(uint32 vendor, ItemTemplate const& proto)
 bool ClassUsesAs(uint8 cls, uint32 level, ItemTemplate const& proto);
 std::unordered_map<uint32, float> ScoreItems(Player* player, std::vector<ItemTemplate const*> const& items);
 
+// Whether an NPC stands in a capital city (its first spawn). Defined after the spawn lists.
+bool StandsInCapital(uint32 entry);
+
 std::string SellersNearby(Player* player, std::string const& words, uint32 level, bool singular = false)
 {
     // "Where can I buy a better weapon": no word of an item's name, but every kind of weapon the
@@ -2453,6 +2456,13 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
         uint32 const need = sellers[entry.second].Item->RequiredLevel;
         return need <= level && need + 15 >= level;
     });
+    // Asked for someone else ("a level 20 rogue asks where to buy poison"): the asker's distance means
+    // nothing to that player, and Cenarion Hold in Silithus came first. A city of the side, where any
+    // player of it passes, goes in front.
+    if (level != player->GetLevel())
+        std::stable_partition(nearest.begin(), nearest.end(),
+            [](std::pair<float, uint32> const& entry) { return StandsInCapital(entry.second); });
+
     // One that will not trade until the character has a standing with its faction comes after all
     // that trade now.
     std::stable_partition(nearest.begin(), nearest.end(), [&](std::pair<float, uint32> const& entry)
@@ -4749,6 +4759,12 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
 
     float const score = scorer.Score(proto);
     char const* const random = proto.RandomProperty || proto.RandomSuffix ? ", its random stats not counted" : "";
+    // A two-hand weapon held instead of a one-hand weapon and an off-hand item replaces both.
+    Item const* const offHeld = proto.InventoryType == INVTYPE_2HWEAPON
+        && worst && worst->GetTemplate()->InventoryType != INVTYPE_2HWEAPON
+        ? player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND) : nullptr;
+    if (offHeld)
+        worstScore += scorer.Score(*offHeld);
     // Better by more than a rounding: "score 0 against 0" is not an upgrade.
     bool const better = score > worstScore * 1.02f && score - worstScore >= 0.5f;
     if (gain)
@@ -4768,12 +4784,15 @@ std::string UpgradeNote(Player* player, ItemScorer& scorer, ItemTemplate const& 
         return Acore::StringFormat(" | level too low to wear it yet; score {} against {} for the worn {}{}",
             shown(score), shown(worstScore), ItemRef(worst->GetEntry()), random);
 
+    std::string const wornText = offHeld
+        ? ItemRef(worst->GetEntry()) + " and the off-hand " + ItemRef(offHeld->GetEntry()) + " together"
+        : ItemRef(worst->GetEntry());
     if (better)
         return Acore::StringFormat(" | UPGRADE: score {} against {} for the worn {}{}", shown(score),
-            shown(worstScore), ItemRef(worst->GetEntry()), random);
+            shown(worstScore), wornText, random);
 
     return Acore::StringFormat(" | not an upgrade: score {} against {} for the worn {}{}{}", shown(score),
-        shown(worstScore), ItemRef(worst->GetEntry()), random,
+        shown(worstScore), wornText, random,
         score > worstScore ? " (a gain too small to be worth buying)" : "");
 }
 
@@ -4989,10 +5008,15 @@ std::string GearUpgrades(Player* player)
     {
         float               Score;
         ItemTemplate const* Item;
+        float               OffHand = 0.0f; // a two-hand weapon also gives up what the off hand holds: its score
     };
 
     Item const* const mainHand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
     bool const twoHander = mainHand && mainHand->GetTemplate()->InventoryType == INVTYPE_2HWEAPON;
+    // Held with a one-hand weapon: a staff replaces both, so what the off hand holds counts against it
+    // (Staff of Jordan "+8" over a one-hand blade, with an off-hand crystal left out of the sum).
+    Item const* const offHand = player->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+    float const offHandScore = !twoHander && offHand ? scorer.Score(*offHand) : 0.0f;
 
     // Candidates by the first equipment slot of their kind.
     std::map<uint8, std::vector<Candidate>> bySlot;
@@ -5017,7 +5041,9 @@ std::string GearUpgrades(Player* player)
         if (twoHander && slots.front() == EQUIPMENT_SLOT_OFFHAND)
             continue;
 
-        bySlot[slots.front()].push_back({ scorer.Score(proto), &proto });
+        bool const both = proto.InventoryType == INVTYPE_2HWEAPON && offHandScore > 0.0f;
+        bySlot[slots.front()].push_back({ scorer.Score(proto) - (both ? offHandScore : 0.0f), &proto,
+            both ? offHandScore : 0.0f });
     }
 
     struct Upgrade
@@ -5078,6 +5104,12 @@ std::string GearUpgrades(Player* player)
                     ItemRef(proto.ItemId), InventoryTypeName(proto.InventoryType),
                     fillsEmpty && candidate.Score < worn.Score + 0.5f
                         ? std::string("the slot is empty and this is plain armor to fill it (no stats to score)")
+                        : candidate.OffHand > 0.0f && offHand
+                            ? Acore::StringFormat("score {:.0f} against {:.0f} for the worn {} and the off-hand {} "
+                                  "together (held with both hands, it replaces both)", candidate.Score + candidate.OffHand,
+                                  worn.Score + candidate.OffHand,
+                                  worn.Item ? ItemRef(worn.Item) : std::string("(empty main hand)"),
+                                  ItemRef(offHand->GetEntry()))
                         : Acore::StringFormat("score {:.0f} against {:.0f} for {}", candidate.Score, worn.Score,
                               worn.Item ? "the worn " + ItemRef(worn.Item) : std::string("an empty slot")),
                     source,
@@ -6546,9 +6578,12 @@ bool ObtainableNow(Player* player, ItemTemplate const& proto)
 {
     // Sold by a vendor that stands in the world now: a holiday stall out of season does not count.
     if (auto const vendors = VendorsByItem().find(proto.ItemId); vendors != VendorsByItem().end())
-        if (std::any_of(vendors->second.begin(), vendors->second.end(), [&proto](uint32 vendor)
+        // ... and that deals with the character: Throat Piercers sold only in Tranquillien was "easy to
+        // get" for an Alliance character.
+        if (std::any_of(vendors->second.begin(), vendors->second.end(), [&proto, player](uint32 vendor)
             {
-                return HasSpawn(vendor) && !VendorGate(vendor, proto.ItemId).Unmet;
+                return HasSpawn(vendor) && !VendorGate(vendor, proto.ItemId).Unmet
+                    && !NpcBarOf(vendor, player).OtherSide;
             }))
             return true;
 
@@ -7683,6 +7718,17 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z)
     FactionEntry const* group = faction ? sFactionStore.LookupEntry(faction->faction) : nullptr;
     return HostileToSide(closest->faction, alliance)
         || (faction && faction->IsHostileToPlayers()) || (group && OpposingSideFaction(group, player));
+}
+
+bool StandsInCapital(uint32 entry)
+{
+    auto const spawns = CreatureSpawns().find(entry);
+    if (spawns == CreatureSpawns().end() || spawns->second.empty())
+        return false;
+
+    SpawnPoint const& at = spawns->second.front();
+    AreaTableEntry const* zone = sAreaTableStore.LookupEntry(sMapMgr->GetZoneId(PHASEMASK_NORMAL, at.Map, at.X, at.Y, at.Z));
+    return zone && (zone->flags & AREA_FLAG_CAPITAL);
 }
 
 bool InOtherSideTown(Player* player, GameObjectData const& object)
@@ -10166,6 +10212,40 @@ bool DeathKnightOnlyNode(TaxiNodesEntry const& node, Player* player)
         && std::string_view(node.name[LOCALE_enUS]).substr(0, 7) == "Acherus";
 }
 
+// The last step when the flight point a route ends at is not the place asked for, but a portal there
+// leads into it (Rut'theran Village to Darnassus). Empty otherwise.
+std::string OnwardPortal(SpawnPoint const& end, std::string const& to)
+{
+    AreaTableEntry const* wanted = FindArea(to);
+    if (!wanted)
+        wanted = FindZone(to);
+
+    if (!wanted)
+        return {};
+
+    auto const inWanted = [wanted](uint32 map, float x, float y, float z)
+    {
+        uint32 zoneId = 0;
+        uint32 areaId = 0;
+        sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, map, x, y, z);
+        return zoneId == wanted->ID || areaId == wanted->ID;
+    };
+
+    if (inWanted(end.Map, end.X, end.Y, end.Z))
+        return {};
+
+    for (auto const& [triggerId, teleport] : sObjectMgr->GetAllAreaTriggerTeleports())
+        if (AreaTrigger const* trigger = sObjectMgr->GetAreaTrigger(triggerId);
+            trigger && trigger->map == end.Map && std::hypot(trigger->x - end.X, trigger->y - end.Y) < 400.0f
+            && inWanted(teleport.target_mapId, teleport.target_X, teleport.target_Y, teleport.target_Z))
+            return Acore::StringFormat("- from there into {}: walk through the portal at {}{}\n",
+                wanted->area_name[LOCALE_enUS], PlaceText({ trigger->map, trigger->x, trigger->y, trigger->z }),
+                DisplayRow(Parts({ "Then", "through the portal to",
+                    PlaceLinkAt(teleport.target_mapId, teleport.target_X, teleport.target_Y, teleport.target_Z) })));
+
+    return {};
+}
+
 // A way under or through the ground between two places of one continent: a small map of its own
 // that two doors in the open world lead into (the Deeprun Tram, Stormwind to Ironforge). Free and
 // needs no flight point. Empty when the start and the end are not at its two doors.
@@ -10786,6 +10866,19 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 }
             }
 
+            // A boat between two places of one land (The Moonspray, Auberdine to Rut'theran Village): the
+            // way across the water, which a straight line "on foot" was not.
+            if (direct > 600.0f)
+                for (ShipRoute const& route : ShipRoutes())
+                    for (ShipRoute::Stop const& a : route.Stops)
+                        for (ShipRoute::Stop const& b : route.Stops)
+                            if (&a != &b && Landmass(a.Where) == Landmass(b.Where) && (!a.Town || a.Sides[side])
+                                && (!b.Town || b.Sides[side]) && span(a.Where, from.X, from.Y) < 600.0f
+                                && span(b.Where, to.X, to.Y) < 900.0f)
+                                return Hop{ Acore::StringFormat("take the boat {} (free) from {} to {}", route.Name,
+                                                a.Label, b.Label),
+                                    std::string(), "take " + route.Name + " to", std::string() };
+
             if (!first)
                 return walk;
 
@@ -10902,6 +10995,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 DisplayRow(Parts({ "From " + startsAt, last.Verb, stepPlace(goal, goalName), last.Note })));
         }
 
+        out += OnwardPortal(goal, to);
         return out + (other ? Acore::StringFormat("These entries are the whole way in order: show all of them, in this "
                                   "order, then ONE sentence that says this is the way for {} character.\n",
                                   alliance ? "an Alliance" : "a Horde")
@@ -10921,6 +11015,21 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         hops.insert(hops.begin(), at);
         total += price[at];
     }
+
+    // A flight master right where the character stands that it has not talked to yet, while the start
+    // it knows is far: discovering this one may shorten the way (Talrendis Point 4 yards off, the route
+    // starting from Auberdine 5700 yards away).
+    if (!other && startDistance > 1000.0f)
+        for (uint32 i = 0; i < sTaxiNodesStore.GetNumRows(); ++i)
+            if (TaxiNodesEntry const* node = sTaxiNodesStore.LookupEntry(i);
+                usable(node) && node->map_id == origin.Map && InTaxiNetwork(*node) && !known(node->ID)
+                && fromOrigin(node->x, node->y, node->z) < 300.0f)
+            {
+                out += Acore::StringFormat("First: the flight point {} is {:.0f} yards from here and not discovered yet; "
+                    "talking to its flight master discovers it, and the trip can then start there instead. ",
+                    node->name[LOCALE_enUS], fromOrigin(node->x, node->y, node->z));
+                break;
+            }
 
     out += Acore::StringFormat("Flight route with the fewest flights, over points the character has discovered: "
         "start at {} ({}{})", FlightPointName(player, *start),
@@ -10955,7 +11064,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     return out + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
         "destination is picked on the flight map. Price about {} before reputation discounts. Flying time is not "
         "known here.", hops.size(), Money(total)) + TunnelNote(origin, { target->map_id, target->x, target->y, target->z })
-        + rows;
+        + rows + OnwardPortal({ target->map_id, target->x, target->y, target->z }, to);
 }
 
 // The flight data also holds points nobody can fly to from a flight master: a developers' "Filming"
@@ -11321,12 +11430,28 @@ std::string Reputation(Player* player, nlohmann::json const& arguments)
             rewards.emplace_back(proto.RequiredReputationRank, itemId);
 
     std::sort(rewards.begin(), rewards.end());
+    // Asked about one standing ("what do I get at revered"): only the items of that standing. With all
+    // 23 of the Argent Dawn listed lowest first, the Revered ones were past the rows that get shown.
+    std::string const wantedText = ToLower(Trim(StringArgument(arguments, "standing")));
+    std::string onlyName;
+    if (!wantedText.empty())
+        for (uint32 r = 0; r < MAX_REPUTATION_RANK; ++r)
+            if (ToLower(RankName(r)) == wantedText)
+            {
+                onlyName = RankName(r);
+                rewards.erase(std::remove_if(rewards.begin(), rewards.end(),
+                    [r](auto const& reward) { return reward.first != r; }), rewards.end());
+            }
+
     if (rewards.empty())
-        out += "No item asks for a standing with this faction.\n";
+        out += onlyName.empty() ? "No item asks for a standing with this faction.\n"
+                                : Acore::StringFormat("No item asks for {} with this faction.\n", onlyName);
     else
     {
-        out += Acore::StringFormat("Items that need a standing with this faction ({}, the lowest standing first; each "
-            "with who sells it or the quest that gives it):\n", rewards.size());
+        out += Acore::StringFormat("Items that need {} with this faction ({}{}; each with who sells it or the quest that "
+            "gives it){}:\n", onlyName.empty() ? std::string("a standing") : onlyName, rewards.size(),
+            onlyName.empty() ? ", the lowest standing first" : "",
+            onlyName.empty() ? std::string() : ". These are all of them: show every one");
         for (std::size_t i = 0; i < std::min(rewards.size(), MaxReputationRewards); ++i)
         {
             uint32 const itemId = rewards[i].second;
@@ -14056,7 +14181,7 @@ std::string const& ToolDefinitionsJson()
 {"type":"function","function":{"name":"lookup_dungeon","description":"Dungeons and raids from this server's data: level range, enemy levels, entrance, and for a named one its bosses and entry requirements. Use it for 'what do I need to enter X' and 'which dungeons fit my level', and with group_check for 'can my group do X'. Give a name, a level, or both; with neither it lists every dungeon and raid.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Dungeon or raid name, or part of it."},"level":{"type":"integer","description":"Only instances the Dungeon Finder allows at this character level."},"group_check":{"type":"boolean","description":"Set true when the question is whether the player's group, party or bots can do the instance: adds a line per member and a verdict. Leave it out for questions about the instance itself (requirements, bosses, levels)."}},"required":[]}}},
 {"type":"function","function":{"name":"class_spells","description":"What the character's class trainers teach. Without arguments: what can be learned now, with costs, and what comes in the next few levels. With a level or range: everything taught at those levels. Use it for 'what should I train', 'what do I get at level 40'. Talents and profession recipes are not included. For one spell the player names ('when do I learn Blink') use lookup_spell instead.","parameters":{"type":"object","properties":{"class":{"type":"string","description":"Another class to list, for example mage; leave out for the character's own class. Needs a level or level range."},"min_level":{"type":"integer","description":"First character level of the range. Give only this for a single level."},"max_level":{"type":"integer","description":"Last character level of the range."}},"required":[]}}},
 {"type":"function","function":{"name":"flight_paths","description":"Flight points of the player's faction, closest first, each marked as known or not discovered yet, and the boats and zeppelins of the zone. Without zone: the continent the player is on. Use it for 'which flight paths am I missing', 'where is the flight point in X', 'can I fly to X', 'is there a boat to X'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name: only flight points in that zone."},"to":{"type":"string","description":"A town or flight point to travel to, for example Ironforge or Booty Bay: returns the way there from where the player stands, as numbered steps, with flights over the points the character has discovered. Use it for 'how do I get to X', 'fastest route to X' and 'is there a boat from A to B' (give B)."},"from":{"type":"string","description":"Only when the question names another starting town than where the asker is ('from Orgrimmar to Undercity', 'is there a boat from Booty Bay to Ratchet'): the town the journey starts in. Needs to."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question is about a side, not the asker ('how does a horde player get to Undercity'): the side whose flights and boats to use. Needs to."}},"required":[]}}},
-{"type":"function","function":{"name":"reputation","description":"The character's reputation. Without a faction: every standing. With a faction: how to gain standing and what each standing unlocks. Use it for 'how do I gain rep with X', 'what do I get at revered'.","parameters":{"type":"object","properties":{"faction":{"type":"string","description":"Faction name or part of it, for example Timbermaw Hold."}},"required":[]}}},
+{"type":"function","function":{"name":"reputation","description":"The character's reputation. Without a faction: every standing. With a faction: how to gain standing and what each standing unlocks. Use it for 'how do I gain rep with X', 'what do I get at revered'.","parameters":{"type":"object","properties":{"faction":{"type":"string","description":"Faction name or part of it, for example Timbermaw Hold."},"standing":{"type":"string","enum":["friendly","honored","revered","exalted"],"description":"Only with a faction, when the question names a standing ('what do I get at revered'): only the items of that standing."}},"required":[]}}},
 {"type":"function","function":{"name":"gathering_spots","description":"Herb and ore nodes and the fishing level of a zone, compared with the character's skills. Without zone: where the player is. Use it for 'where can I mine tin', 'what herbs grow here', 'can I fish here'. For one kind of node across the world use lookup_object with its name.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name."},"kind":{"type":"string","enum":["herbs","ore","fishing"],"description":"Only this kind; leave out for all three."}},"required":[]}}},
 {"type":"function","function":{"name":"zone_creatures","description":"The creatures of a zone that the character can fight, by level, and where most are; with rare true, the zone's rare and rare elite creatures instead. Without zone: the zone the player is in, nearest to the player first. Use it for 'what is around me', 'what can I grind here', 'where can I tame a cat', 'are there rares near me'. For one creature the player names use lookup_npc instead.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name."},"min_level":{"type":"integer","description":"Lowest creature level wanted."},"max_level":{"type":"integer","description":"Highest creature level wanted."},"tameable":{"type":"boolean","description":"Only creatures a hunter can tame."},"family":{"type":"string","description":"Only this pet family, for example cat, wolf or bear."},"rare":{"type":"boolean","description":"List the zone's rare and rare elite creatures instead; the other filters are then ignored."}},"required":[]}}},
 {"type":"function","function":{"name":"zone_info","description":"A zone, or a town or other named part of one, at a glance: where it is, level range, whose territory, flight points, and the zones that fit the character's level. With only a level: the zones for that level. Use it for 'where is X' when X is a place, 'what level is X', 'where should I go next'.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"The place as the player named it: a zone, or a town, camp or other named part of one (\"Gadgetzan\", not its zone). Leave out for the zone the player is in."},"level":{"type":"integer","description":"List zones for this level instead of the character's own."}},"required":[]}}},
@@ -14169,7 +14294,7 @@ bool CompactOn(std::string_view tool)
     return chosen.find("," + std::string(tool) + ",") != std::string::npos;
 }
 
-constexpr char const* MeDefinition = R"JSON({"type":"function","function":{"name":"me","description":"About the asking character itself, one topic for each call. bags: what it carries (location, name). sell: what in its bags is not needed and can go to a vendor, judged by the server; for 'what should I sell', 'what can I throw away'. upgrades: the best obtainable upgrade for every gear slot at once and whether its gear is ok for its level; for 'what should I upgrade', 'is my gear ok', never one search per slot. talents: its trees, unspent points and the next picks of this server's build for its spec; for 'which talents should I take'. reputation: every standing, or with faction how to gain standing there and what each standing unlocks. party: the other group members, bots included (member, detail). professions: its professions and what it can craft. Equipped gear, quests and position are already in the character state.","parameters":{"type":"object","properties":{"about":{"type":"string","enum":["bags","sell","upgrades","talents","reputation","party","professions"],"description":"The topic."},"location":{"type":"string","enum":["bags","bank","all"],"description":"With bags: which storage to list."},"name":{"type":"string","description":"With bags: only items whose name contains this text."},"faction":{"type":"string","description":"With reputation: faction name or part of it, for example Timbermaw Hold."},"member":{"type":"string","description":"With party: only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"With party: gear also lists what each member wears, bags what each carries."}},"required":["about"]}}})JSON";
+constexpr char const* MeDefinition = R"JSON({"type":"function","function":{"name":"me","description":"About the asking character itself, one topic for each call. bags: what it carries (location, name). sell: what in its bags is not needed and can go to a vendor, judged by the server; for 'what should I sell', 'what can I throw away'. upgrades: the best obtainable upgrade for every gear slot at once and whether its gear is ok for its level; for 'what should I upgrade', 'is my gear ok', never one search per slot. talents: its trees, unspent points and the next picks of this server's build for its spec; for 'which talents should I take'. reputation: every standing, or with faction how to gain standing there and what each standing unlocks. party: the other group members, bots included (member, detail). professions: its professions and what it can craft. Equipped gear, quests and position are already in the character state.","parameters":{"type":"object","properties":{"about":{"type":"string","enum":["bags","sell","upgrades","talents","reputation","party","professions"],"description":"The topic."},"location":{"type":"string","enum":["bags","bank","all"],"description":"With bags: which storage to list."},"name":{"type":"string","description":"With bags: only items whose name contains this text."},"faction":{"type":"string","description":"With reputation: faction name or part of it, for example Timbermaw Hold."},"standing":{"type":"string","enum":["friendly","honored","revered","exalted"],"description":"With reputation and a faction, when the question names a standing ('what do I get at revered'): only the items of that standing."},"member":{"type":"string","description":"With party: only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"With party: gear also lists what each member wears, bags what each carries."}},"required":["about"]}}})JSON";
 
 // find and explain: one tool with the kind of thing as its first argument stands in for several
 // lookups. Each kind is one of those lookups; its arguments keep their names, except the gathering
@@ -14365,6 +14490,7 @@ bool ToClassic(std::string& name, nlohmann::json& arguments)
     {
         name = "reputation";
         carry("faction");
+        carry("standing");
     }
     else if (about == "party")
     {
@@ -14435,6 +14561,7 @@ bool ToCompact(std::string& name, nlohmann::json& arguments)
     {
         out["about"] = "reputation";
         carry("faction");
+        carry("standing");
     }
     else if (name == "party_status")
     {
