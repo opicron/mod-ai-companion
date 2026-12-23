@@ -825,12 +825,43 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
         std::size_t number = 0;
         std::size_t length = 0;
         bool entry = ReadHandle(rest, number, length);
+        // "R2-R13" is turned down by ReadHandle (it guards against "R2-D2"): read here as a handle
+        // followed by a dash and another handle.
+        if (!entry && rest.size() > 3 && (rest[0] == 'R' || rest[0] == 'r') && IsDigit(rest[1]))
+        {
+            std::size_t digits = 1;
+            std::size_t first = 0;
+            while (digits < rest.size() && IsDigit(rest[digits]) && first < 100000)
+                first = first * 10 + static_cast<std::size_t>(rest[digits++] - '0');
+
+            std::size_t second = 0;
+            std::size_t secondLength = 0;
+            if (digits < rest.size() && rest[digits] == '-' && ReadHandle(rest.substr(digits + 1), second, secondLength))
+            {
+                entry = true;
+                number = first;
+                length = digits;
+            }
+        }
+
         if (entry)
         {
             std::string_view after = rest.substr(length);
-            while (!after.empty() && (after.front() == '*' || after.front() == ']' || after.front() == '.'
-                                      || after.front() == ' ' || after.front() == ','))
-                after.remove_prefix(1);
+            // "R2-R13", "R2 to R13", "R2 through R13": a range of entries is an entry line too.
+            auto const skip = [&after]
+            {
+                while (!after.empty() && (after.front() == '*' || after.front() == ']' || after.front() == '.'
+                                          || after.front() == ' ' || after.front() == ',' || after.front() == '-'))
+                    after.remove_prefix(1);
+            };
+            skip();
+            for (std::string_view const word : { std::string_view("to "), std::string_view("through "),
+                                                 std::string_view("and ") })
+                if (after.substr(0, word.size()) == word)
+                {
+                    after.remove_prefix(word.size());
+                    skip();
+                }
 
             std::size_t next = 0;
             std::size_t nextLength = 0;
@@ -1652,7 +1683,10 @@ std::string LineTidier::Apply(std::string_view text)
                                                                       : Trimmed(subject.substr(close + 2));
         if (close != std::string_view::npos && (after.empty() || after.front() == '-' || StartsWith(after, "[[")))
         {
-            std::string key(subject.substr(0, close + 2));
+            // An entry is known by its first link. A place link in front says where, not what: several
+            // things at one vendor's spot (the items of one quartermaster) start with the same one, and
+            // all but the first were dropped as "listed twice". Such a row is known by its whole line.
+            std::string key(StartsWith(subject, "[[loc:") ? subject : subject.substr(0, close + 2));
             if (std::find(_seen.begin(), _seen.end(), key) != _seen.end())
                 continue;
 
@@ -1825,6 +1859,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(ExpandRows("R4 here", book) == "plain text row here", "a row without a link lends its words");
     expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
     {
+        LineTidier samePlace;
+        expect(samePlace.Apply("[[loc:85:83.3:68.1:The Bulwark]]  [[item:1]]\n[[loc:85:83.3:68.1:The Bulwark]]  [[item:2]]\n"
+                               "[[loc:85:83.3:68.1:The Bulwark]]  [[item:1]]\n")
+            == "[[loc:85:83.3:68.1:The Bulwark]]  [[item:1]]\n[[loc:85:83.3:68.1:The Bulwark]]  [[item:2]]\n",
+            "two things at one place are two entries, the same row twice is one");
+    }
+    {
         RowBook pinned;
         std::string const list = "These are all of them: show every one:\n- a" + pinned.Add("[[item:1]]") + "\n- b"
             + pinned.Add("[[item:2]]") + "\n- c" + pinned.Add("[[item:3]]") + "\n";
@@ -1834,6 +1875,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(FillPinned("R2\nR2 is the cheapest.\n", pinned, done, &filled) == "R1\nR2\nR3\nR2 is the cheapest.\n"
             && filled == 3, "one entry of a pinned list brings the whole list, a sentence stays");
         expect(FillPinned("R3: nice\nDone.\n", pinned, done) == "Done.\n", "a pinned list is shown once");
+        std::vector<bool> ranged;
+        expect(FillPinned("R1-R3\n", pinned, ranged) == "R1\nR2\nR3\n"
+            && FillPinned("R2 to R3\n", pinned, ranged).empty(), "a range of a pinned list counts as its entries");
         RowBook plain;
         plain.NotePinned("Nearest first:\n- a" + plain.Add("[[item:1]]") + "\n- b" + plain.Add("[[item:2]]") + "\n");
         std::vector<bool> none;
