@@ -23,6 +23,7 @@
 #include "ItemTemplate.h"
 #include "Log.h"
 #include "MapMgr.h"
+#include "DisableMgr.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "QuestDef.h"
@@ -6367,6 +6368,11 @@ std::unordered_map<uint32, std::vector<uint32>> const& QuestsByItem()
         for (uint32 const questId : ids)
         {
             Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+            // A quest the server has switched off (the old Naxxramas armor quests: Frostfire Robe) gives
+            // nothing: the disables table says so, whatever its items drop from.
+            if (DisableMgr::IsDisabledFor(DISABLE_TYPE_QUEST, questId, nullptr))
+                continue;
+
             bool doable = true;
             for (uint32 const item : quest->RequiredItemId)
                 if (item && item != quest->GetSrcItemId() && !obtainable(item))
@@ -10450,9 +10456,14 @@ std::string TunnelNote(SpawnPoint const& from, SpawnPoint const& to)
                     && std::hypot(a->x - b->x, a->y - b->y) > 2 * NearDoor)
                 {
                     MapEntry const* map = sMapStore.LookupEntry(inner);
-                    return Acore::StringFormat(" Also: {} links the two, free and without a flight point: go in at {} "
-                        "and come out at {}.", map && map->name[LOCALE_enUS] ? map->name[LOCALE_enUS] : "a tunnel",
-                        PlaceText({ a->map, a->x, a->y, a->z }), PlaceText({ b->map, b->x, b->y, b->z }));
+                    // An entry of its own, so it is shown with the flight: left in the text, the model
+                    // gave the flight alone.
+                    std::string const name = map && map->name[LOCALE_enUS] ? map->name[LOCALE_enUS] : "a tunnel";
+                    return Acore::StringFormat("- or, free and without a flight point: the {} links the two; go in at {} "
+                        "and come out at {}{}\n", name, PlaceText({ a->map, a->x, a->y, a->z }),
+                        PlaceText({ b->map, b->x, b->y, b->z }),
+                        DisplayRow(Parts({ "Or free: " + name, PlaceLinkAt(a->map, a->x, a->y, a->z), "to",
+                            PlaceLinkAt(b->map, b->x, b->y, b->z) })));
                 }
 
     return {};
@@ -11273,7 +11284,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     std::string const targetPlace = PlaceText({ target->map_id, target->x, target->y, target->z });
     std::size_t const marker = targetPlace.find(" [[loc:");
     // Both rows are the trip: said in the words that make the server show them together.
-    std::string const rows = Acore::StringFormat("\nThe two entries are the whole trip: show all of them, in this "
+    std::string const rows = Acore::StringFormat("\nThese entries are the whole answer: show all of them, in this "
         "order.\nStart of the trip{}\nEnd of the trip{}\n",
         DisplayRow(Parts({ arrow({ start->map_id, start->x, start->y, start->z }),
             master.empty() ? std::string() : "[[" + master.substr(0, master.find(' ')) + "]]",
@@ -11284,8 +11295,9 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
 
     return out + Acore::StringFormat(". {} flight(s); the flight master chains them into one trip when the "
         "destination is picked on the flight map. Price about {} before reputation discounts. Flying time is not "
-        "known here.", hops.size(), Money(total)) + TunnelNote(origin, { target->map_id, target->x, target->y, target->z })
-        + rows + OnwardPortal({ target->map_id, target->x, target->y, target->z }, to);
+        "known here.", hops.size(), Money(total))
+        + rows + TunnelNote(origin, { target->map_id, target->x, target->y, target->z })
+        + OnwardPortal({ target->map_id, target->x, target->y, target->z }, to);
 }
 
 // The flight data also holds points nobody can fly to from a flight master: a developers' "Filming"
