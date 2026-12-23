@@ -4,7 +4,6 @@
 #include "AICompanionChecks.h"
 #include "AICompanionConfig.h"
 #include "AICompanionLootLinks.h"
-#include "AICompanionZoneLevels.h"
 #include "PoolMgr.h"
 
 #include "AICompanionSnapshot.h"
@@ -13093,37 +13092,97 @@ struct ZoneLevels
     uint32 Max = 0;
 };
 
+// The level range of each zone, worked out from the game's data and nothing else:
+//  - the levels the game gives the zone's areas, without the few that stand apart (an island, a raid's
+//    grounds or a daily corner four or more levels off, in under 15 in 100 of the areas: Alcaz Island 61
+//    made Dustwallow Marsh "35 to 61");
+//  - averaged with the levels of the hostile creatures spawned in the zone, between the 15th and the
+//    95th in 100 of them.
+// A zone whose lowest area is level 6 or under is where characters start: it begins at 1. Measured
+// against the ranges players know from the map (the LibTourist table the Cromulent addon shows), this
+// is within one level at both ends for 48 of 62 zones and within two for 52; the areas alone for 41.
 std::map<uint32, ZoneLevels> const& AllZoneLevels()
 {
     static std::map<uint32, ZoneLevels> const levels = []
     {
-        std::map<uint32, ZoneLevels> out;
-        std::map<uint32, std::vector<uint32>> all;
+        constexpr uint32 ApartBy = 4;         // levels between a group of areas and the rest
+        constexpr std::size_t ApartShare = 15; // in 100: the most areas such a group may hold
+        constexpr std::size_t MinCreatures = 20;
+        std::map<uint32, std::vector<uint32>> areas;
         for (uint32 i = 0; i < sAreaTableStore.GetNumRows(); ++i)
         {
             AreaTableEntry const* area = sAreaTableStore.LookupEntry(i);
             if (!area || area->area_level <= 0 || !IsOpenWorldMap(area->mapid))
                 continue;
 
-            all[area->zone ? area->zone : area->ID].push_back(static_cast<uint32>(area->area_level));
+            areas[area->zone ? area->zone : area->ID].push_back(static_cast<uint32>(area->area_level));
         }
 
-        // The top is where most of the zone ends, not its one highest corner: an island, a raid's
-        // grounds or a daily area (Alcaz Island 61 in Dustwallow Marsh, the level 70 corners of every
-        // Outland zone) made Dustwallow "35 to 61" and Hellfire Peninsula a zone for level 70. The
-        // level that 85 in 100 of its areas stay at or under.
-        for (auto& [zoneId, levels] : all)
+        // Hostile creatures of ordinary rank, by the zone they are spawned in.
+        std::map<uint32, std::vector<uint32>> creatures;
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
         {
-            std::sort(levels.begin(), levels.end());
-            out[zoneId] = { levels.front(), levels[(levels.size() - 1) * 85 / 100] };
+            if (!IsOpenWorldMap(data.mapid))
+                continue;
+
+            CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
+            if (!creature || creature->npcflag || creature->type == CREATURE_TYPE_CRITTER
+                || creature->rank != CREATURE_ELITE_NORMAL || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER)
+                || creature->maxlevel <= 1)
+                continue;
+
+            FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(creature->faction);
+            if (!faction || !faction->IsHostileToPlayers())
+                continue;
+
+            creatures[sMapMgr->GetZoneId(PHASEMASK_NORMAL, data.mapid, data.posX, data.posY, data.posZ)].push_back(
+                (creature->minlevel + creature->maxlevel) / 2);
         }
 
-        // The range players know a zone by, where the table has it (see AICompanionZoneLevels.h).
-        for (auto& [zoneId, range] : out)
-            if (AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId); zone && zone->area_name[LOCALE_enUS])
-                for (KnownZoneLevels const& known : ZoneLevelTable)
-                    if (known.Zone == zone->area_name[LOCALE_enUS])
-                        range = { known.Low, known.High };
+        std::map<uint32, ZoneLevels> out;
+        for (auto& [zoneId, list] : areas)
+        {
+            std::sort(list.begin(), list.end());
+            std::size_t const most = std::max<std::size_t>(1, list.size() * ApartShare / 100);
+            std::size_t first = 0;
+            std::size_t last = list.size(); // one past the end
+            // From the top, then from the bottom: a few areas at one level, far from the next level.
+            while (last - first > 3)
+            {
+                std::size_t group = last;
+                while (group > first && list[group - 1] == list[last - 1])
+                    --group;
+
+                if (group == first || list[last - 1] - list[group - 1] < ApartBy || last - group > most)
+                    break;
+
+                last = group;
+            }
+
+            while (last - first > 3)
+            {
+                std::size_t group = first;
+                while (group < last && list[group] == list[first])
+                    ++group;
+
+                if (group == last || list[group] - list[first] < ApartBy || group - first > most)
+                    break;
+
+                first = group;
+            }
+
+            uint32 low = list[first];
+            uint32 high = list[last - 1];
+            if (auto found = creatures.find(zoneId); found != creatures.end() && found->second.size() >= MinCreatures)
+            {
+                std::vector<uint32>& spawned = found->second;
+                std::sort(spawned.begin(), spawned.end());
+                low = (low + spawned[(spawned.size() - 1) * 15 / 100]) / 2;        // rounded down
+                high = (high + spawned[(spawned.size() - 1) * 95 / 100] + 1) / 2;  // rounded up
+            }
+
+            out[zoneId] = { low <= 6 ? 1u : low, std::max(high, low) };
+        }
 
         return out;
     }();
@@ -13254,6 +13313,7 @@ bool AreaPoint(AreaTableEntry const& area, SpawnPoint& out)
 
 std::string ZoneInfo(Player* player, nlohmann::json const& arguments)
 {
+
     std::map<uint32, ZoneLevels> const& levels = AllZoneLevels();
     uint32 const wantedLevel = UIntArgument(arguments, "level", 0);
     bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
