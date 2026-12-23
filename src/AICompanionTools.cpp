@@ -4,6 +4,7 @@
 #include "AICompanionChecks.h"
 #include "AICompanionConfig.h"
 #include "AICompanionLootLinks.h"
+#include "AICompanionZoneLevels.h"
 #include "PoolMgr.h"
 
 #include "AICompanionSnapshot.h"
@@ -171,6 +172,8 @@ Player* ActivePlayer = nullptr;
 // Set while item_sources builds its answer. The same source lists are also read as text by other
 // lookups (a one-line source hint for an item); their entries get rows only for item_sources.
 bool SourceRowsWanted = false;
+// find_nearby was given for_level: what is sold is for someone else, whatever the asker's level is.
+bool OtherLevelStated = false;
 
 // Registers a finished line for an entry and returns the tag that tells the model its handle. The
 // model shows the entry by writing the handle; the server puts the line in its place, so the link,
@@ -1512,6 +1515,10 @@ enum class QuestStage : uint8
     Done, Ready, InProgress, Failed, EventAway, Available, WrongClass, NeedsLevel, NeedsEarlier, Other
 };
 QuestStage StageOf(Player* player, Quest const& quest);
+// The item a quest starts from when nobody gives it (the Mages Deck starts "Mages Deck"), and whether
+// the character lacks it: such a quest cannot be picked up without the item in the bags.
+uint32 QuestStartItem(uint32 questId);
+bool LacksStartItem(Player* player, uint32 questId);
 inline bool InLog(QuestStage stage)
 {
     return stage == QuestStage::Ready || stage == QuestStage::InProgress || stage == QuestStage::Failed;
@@ -2282,6 +2289,9 @@ std::unordered_map<uint32, float> ScoreItems(Player* player, std::vector<ItemTem
 
 // Whether an NPC stands in a capital city (its first spawn). Defined after the spawn lists.
 bool StandsInCapital(uint32 entry);
+// Whether players cannot see an NPC without something special: it carries an invisibility aura (the
+// ghosts of Caer Darrow, seen only with a quest trinket, were listed as a repairer and a baker).
+bool HiddenFromPlayers(uint32 entry);
 // Whether every spawn of an NPC lies in a zone made for far higher levels (see FarAboveLevel).
 bool NpcFarAboveLevel(uint32 entry, uint32 level);
 
@@ -2459,7 +2469,7 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
     // Asked for someone else ("a level 20 rogue asks where to buy poison"): the asker's distance means
     // nothing to that player, and Cenarion Hold in Silithus came first. A city of the side, where any
     // player of it passes, goes in front.
-    if (level != player->GetLevel())
+    if (OtherLevelStated)
         std::stable_partition(nearest.begin(), nearest.end(),
             [](std::pair<float, uint32> const& entry) { return StandsInCapital(entry.second); });
 
@@ -2521,11 +2531,11 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
     // was false and the model took a vendor 16000 yards off over one 85 yards away as "nearest".
     std::string const header = Acore::StringFormat("Vendors on this continent that sell \"{}\", {} ({} found; "
         "each line names the matching item that suits level {} best{}):\n", words,
-        level == player->GetLevel() ? "nearest first (one in a zone made for far higher levels comes last)"
+        !OtherLevelStated ? "nearest first (one in a zone made for far higher levels comes last)"
             : "those in a city first (where any player of the side passes), then the nearest to the asker; the asker's "
               "distance means nothing to the player asked about, so call none of them \"nearest\"",
         nearest.size(), level,
-        level == player->GetLevel() ? ", the character's own" : ", the level asked about: NOT the asker's own");
+        !OtherLevelStated ? ", the character's own" : ", the level asked about: NOT the asker's own");
     std::string local;
     bool anyGear = false;
     bool anyUpgrade = false;
@@ -2540,7 +2550,7 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
         // better weapon" is answered and not just "who sells weapons". Only for the asker's own level.
         std::string gearPart;
         bool upgrade = false;
-        std::string const gearNote = level == player->GetLevel() ? GearNote(player, *seller.Item, gearPart, upgrade)
+        std::string const gearNote = !OtherLevelStated ? GearNote(player, *seller.Item, gearPart, upgrade)
                                                                  : std::string();
         anyGear = anyGear || !gearNote.empty();
         anyUpgrade = anyUpgrade || upgrade;
@@ -2623,7 +2633,7 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
             continue;
 
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
-        if (!creature || !creature->npcflag || IsPlaceholderNpc(creature->Name))
+        if (!creature || !creature->npcflag || IsPlaceholderNpc(creature->Name) || HiddenFromPlayers(data.id))
             continue;
 
         if (!sells.empty() ? !stock.count(data.id)
@@ -2773,6 +2783,13 @@ std::string RidingTrainerRace(uint32 entry)
     if (!trainer || trainer->GetTrainerType() != Trainer::Type::Mount || !city)
         return {};
 
+    // The trainers of Outland and Northrend teach flying to everyone of their side: no race's own
+    // (Hargen Bronzewing at Honor Hold was "the riding trainer of the Human race").
+    constexpr uint32 ExpertRiding = 34090;
+    for (Trainer::Spell const& spell : trainer->GetSpells())
+        if (spell.SpellId == ExpertRiding)
+            return {};
+
     uint32 races = 0;
     int32 highest = 0;
     for (uint32 i = 0; i < 4; ++i)
@@ -2807,6 +2824,9 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
     // A level the question states ("a level 20 rogue asks where to buy poison"): what is sold is
     // picked for that level, not the asker's.
     uint32 const level = UIntArgument(arguments, "for_level", player->GetLevel());
+    // A level the question states is someone else's, also when it happens to be the asker's own
+    // ("a level 20 rogue asks", asked by a level 20).
+    OtherLevelStated = !StringArgument(arguments, "for_level").empty();
 
     // A riding trainer: what the character has and what comes next goes in front, so the answer is
     // not just a trainer that has nothing to teach it yet.
@@ -2923,7 +2943,7 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
             return nullptr;
 
         // Invisible helpers such as "[DND] TAR Pedestal" carry vendor and repair flags too.
-        if (IsPlaceholderNpc(creature->Name))
+        if (IsPlaceholderNpc(creature->Name) || HiddenFromPlayers(data.id))
             return nullptr;
 
         // "Class trainer" means one for this character, since a rogue trainer is no use to a priest,
@@ -6289,7 +6309,7 @@ std::unordered_map<uint32, std::vector<uint32>> const& VendorsByItem()
     {
         std::unordered_map<uint32, std::vector<uint32>> out;
         for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
-            if (VendorItemData const* stock = sObjectMgr->GetNpcVendorItemList(entry))
+            if (VendorItemData const* stock = HiddenFromPlayers(entry) ? nullptr : sObjectMgr->GetNpcVendorItemList(entry))
                 for (VendorItem const* item : stock->m_items)
                     out[item->item].push_back(entry);
 
@@ -6672,8 +6692,39 @@ std::pair<std::string, std::string> UpgradeCaveat(Player* player, ItemTemplate c
 // Whether some NPC that gives the quest will deal with the character: Bashal'Aran (an Alliance quest open
 // to every race in the data) was offered as an upgrade to a Horde character. A quest no NPC gives (an
 // object, an item) passes.
+uint32 QuestStartItem(uint32 questId)
+{
+    static std::unordered_map<uint32, uint32> const starts = []
+    {
+        std::unordered_map<uint32, uint32> out;
+        for (auto const& [entry, item] : *sObjectMgr->GetItemTemplateStore())
+            if (item.StartQuest)
+                out.emplace(item.StartQuest, entry);
+
+        // Only quests nobody gives: one with a giver as well can be taken from the giver.
+        for (auto const& [giver, quest] : *sObjectMgr->GetCreatureQuestRelationMap())
+            out.erase(quest);
+
+        for (auto const& [giver, quest] : *sObjectMgr->GetGOQuestRelationMap())
+            out.erase(quest);
+
+        return out;
+    }();
+    auto const found = starts.find(questId);
+    return found == starts.end() ? 0 : found->second;
+}
+
+bool LacksStartItem(Player* player, uint32 questId)
+{
+    uint32 const item = QuestStartItem(questId);
+    return item && player && !player->HasItemCount(item, 1, true);
+}
+
 bool QuestGiverServes(Player* player, uint32 questId)
 {
+    if (LacksStartItem(player, questId))
+        return false;
+
     static std::unordered_map<uint32, std::vector<uint32>> const givers = []
     {
         std::unordered_map<uint32, std::vector<uint32>> out;
@@ -6687,10 +6738,26 @@ bool QuestGiverServes(Player* player, uint32 questId)
     if (found == givers.end())
         return true;
 
+    // ... and stands somewhere now: the Darkmoon Faire's people are away between fairs, and the Mages
+    // Deck reward was "can be picked up now". Every spawn of a giver, dungeons included, with the event
+    // it belongs to.
+    static std::unordered_map<uint32, std::vector<uint32>> const spawnsOf = []
+    {
+        std::unordered_map<uint32, std::vector<uint32>> out;
+        for (auto const& [spawnId, data] : sObjectMgr->GetAllCreatureData())
+            out[data.id].push_back(spawnId);
+
+        return out;
+    }();
+
     return std::any_of(found->second.begin(), found->second.end(), [player](uint32 entry)
     {
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(entry);
-        return creature && !NpcBarOf(creature->Entry, player).OtherSide;
+        auto const spawns = spawnsOf.find(entry);
+        // A giver with no spawn at all is summoned or scripted: not judged here.
+        bool const present = spawns == spawnsOf.end()
+            || std::any_of(spawns->second.begin(), spawns->second.end(), CreatureSpawnPresent);
+        return creature && present && !NpcBarOf(creature->Entry, player).OtherSide;
     });
 }
 
@@ -7873,6 +7940,23 @@ bool NpcFarAboveLevel(uint32 entry, uint32 level)
             return false;
 
     return true;
+}
+
+bool HiddenFromPlayers(uint32 entry)
+{
+    static std::unordered_map<uint32, bool> known;
+    if (auto const found = known.find(entry); found != known.end())
+        return found->second;
+
+    bool hidden = false;
+    if (CreatureAddon const* addon = sObjectMgr->GetCreatureTemplateAddon(entry))
+        for (uint32 const aura : addon->auras)
+            if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(aura))
+                for (SpellEffectInfo const& effect : spell->Effects)
+                    if (effect.ApplyAuraName == SPELL_AURA_MOD_INVISIBILITY)
+                        hidden = true;
+
+    return known[entry] = hidden;
 }
 
 bool StandsInCapital(uint32 entry)
@@ -12575,7 +12659,11 @@ std::string StageStatus(Player* player, Quest const& quest, bool& done, bool& op
         case QuestStage::InProgress:   return "in the log, in progress";
         case QuestStage::Failed:       return "in the log, failed";
         case QuestStage::EventAway:    return "not available now: it belongs to " + EventWhen(quest.GetEventIdForQuest());
-        case QuestStage::Available:    return "can be picked up now";
+        case QuestStage::Available:
+            return LacksStartItem(player, quest.GetQuestId())
+                ? "not yet: it starts from " + ItemRef(QuestStartItem(quest.GetQuestId())) + ", which the character does "
+                  "not have"
+                : std::string("can be picked up now");
         case QuestStage::WrongClass:   return "not for this character's race or class" + QuestFor(quest);
         case QuestStage::NeedsLevel:   return Acore::StringFormat("not yet: needs level {}", quest.GetMinLevel());
         case QuestStage::NeedsEarlier: return "not yet: an earlier stage comes first";
@@ -13010,17 +13098,32 @@ std::map<uint32, ZoneLevels> const& AllZoneLevels()
     static std::map<uint32, ZoneLevels> const levels = []
     {
         std::map<uint32, ZoneLevels> out;
+        std::map<uint32, std::vector<uint32>> all;
         for (uint32 i = 0; i < sAreaTableStore.GetNumRows(); ++i)
         {
             AreaTableEntry const* area = sAreaTableStore.LookupEntry(i);
             if (!area || area->area_level <= 0 || !IsOpenWorldMap(area->mapid))
                 continue;
 
-            ZoneLevels& zone = out[area->zone ? area->zone : area->ID];
-            uint32 const level = static_cast<uint32>(area->area_level);
-            zone.Min = zone.Min ? std::min(zone.Min, level) : level;
-            zone.Max = std::max(zone.Max, level);
+            all[area->zone ? area->zone : area->ID].push_back(static_cast<uint32>(area->area_level));
         }
+
+        // The top is where most of the zone ends, not its one highest corner: an island, a raid's
+        // grounds or a daily area (Alcaz Island 61 in Dustwallow Marsh, the level 70 corners of every
+        // Outland zone) made Dustwallow "35 to 61" and Hellfire Peninsula a zone for level 70. The
+        // level that 85 in 100 of its areas stay at or under.
+        for (auto& [zoneId, levels] : all)
+        {
+            std::sort(levels.begin(), levels.end());
+            out[zoneId] = { levels.front(), levels[(levels.size() - 1) * 85 / 100] };
+        }
+
+        // The range players know a zone by, where the table has it (see AICompanionZoneLevels.h).
+        for (auto& [zoneId, range] : out)
+            if (AreaTableEntry const* zone = sAreaTableStore.LookupEntry(zoneId); zone && zone->area_name[LOCALE_enUS])
+                for (KnownZoneLevels const& known : ZoneLevelTable)
+                    if (known.Zone == zone->area_name[LOCALE_enUS])
+                        range = { known.Low, known.High };
 
         return out;
     }();
