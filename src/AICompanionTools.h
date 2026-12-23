@@ -64,6 +64,10 @@ std::string ExamplesFor(std::string const& directory, std::string const& questio
 void MapToZone(float& x, float& y, std::uint32_t zoneId);
 void ZoneToMap(float& x, float& y, std::uint32_t zoneId);
 
+// What a player calls the land a point is on: the blood elf and draenei lands are stored on Outland's
+// map, but nobody calls Silvermoon "Outland".
+std::string LandOf(std::uint32_t map, float x, float y);
+
 // The tool definitions sent to the model: ToolDefinitionsJson(), with the compact tools switched on
 // in the configuration standing in for the lookups they replace. Safe from any thread.
 std::string ToolDefinitionsFor();

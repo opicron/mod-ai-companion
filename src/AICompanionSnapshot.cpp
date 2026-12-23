@@ -332,7 +332,11 @@ std::string BuildSnapshot(Player* player)
     if (MapEntry const* map = sMapStore.LookupEntry(player->GetMapId()))
     {
         char const* mapName = map->name[locale] && *map->name[locale] ? map->name[locale] : map->name[LOCALE_enUS];
-        out += Acore::StringFormat("Map: {}{}\n", mapName ? mapName : "unknown",
+        // The blood elf and draenei lands are stored on Outland's map: "Map: Outland" for a character
+        // in Silvermoon made the model ask for quests "in Outland".
+        std::string const land = LandOf(map->MapID, player->GetPositionX(), player->GetPositionY());
+        bool const ownName = map->MapID == 530 && land != map->name[LOCALE_enUS];
+        out += Acore::StringFormat("Map: {}{}\n", ownName ? land : mapName ? mapName : "unknown",
             map->IsRaid() ? " (inside a raid instance)" : map->IsDungeon() ? " (inside a dungeon instance)"
             : map->IsBattlegroundOrArena() ? " (battleground or arena)" : " (open world)");
     }
