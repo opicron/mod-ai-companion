@@ -4268,6 +4268,22 @@ std::string LookupDungeon(Player* player, nlohmann::json const& arguments)
         matches[{ order, dungeonName + DungeonTypeName(*dungeon) }] = dungeon;
     }
 
+    // An entrance on the other side's home ground (the Stockade in Stormwind for an orc).
+    auto const enemyGround = [player](uint32 mapId) -> std::string
+    {
+        uint32 doorMap = 0;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        if (InstanceEntrance(mapId, &doorMap, &x, &y, &z).empty())
+            return {};
+
+        AreaTableEntry const* zone = sAreaTableStore.LookupEntry(sMapMgr->GetZoneId(PHASEMASK_NORMAL, doorMap, x, y, z));
+        // Only a capital city of the other side: its guards make the door hard to reach. A dungeon in
+        // a zone that merely leans to the other side (Razorfen Kraul, the Deadmines) is run by both.
+        bool const hostile = zone && (zone->flags & (AREA_FLAG_CAPITAL | AREA_FLAG_SLAVE_CAPITAL))
+            && zone->team == (player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY);
+        return hostile && zone->area_name[LOCALE_enUS] ? std::string(zone->area_name[LOCALE_enUS]) : std::string();
+    };
+
     if (matches.empty() && level && name.empty())
     {
         // Below (or above) every dungeon: the first one that comes, with its level.
@@ -4278,7 +4294,11 @@ std::string LookupDungeon(Player* player, nlohmann::json const& arguments)
         for (uint32 i = 0; i < sLFGDungeonStore.GetNumRows(); ++i)
         {
             LFGDungeonEntry const* dungeon = sLFGDungeonStore.LookupEntry(i);
-            if (!dungeon || !dungeon->Name[LOCALE_enUS] || dungeon->TypeID != 1 || dungeon->MinLevel <= level)
+            // One inside a city of the other side is not "the first" for this character (Ragefire
+            // Chasm in Orgrimmar for a night elf); a holiday boss out of season is none either.
+            if (!dungeon || !dungeon->Name[LOCALE_enUS] || dungeon->TypeID != 1 || dungeon->MinLevel <= level
+                || !enemyGround(dungeon->MapID).empty()
+                || ((dungeon->Flags & lfg::LFG_FLAG_SEASONAL) && !sLFGMgr->IsSeasonActive(dungeon->ID)))
                 continue;
 
             uint32 doorMap = 0;
@@ -4315,21 +4335,6 @@ std::string LookupDungeon(Player* player, nlohmann::json const& arguments)
         detailed ? "" : " Ask again with a name for bosses and entry requirements.");
     // Asked by level: the 5-player dungeon whose enemies are at that level, the nearest to the middle
     // of their range. The server says which, since "fits your level" was guessed from the wrong range.
-    // An entrance on the other side's home ground (the Stockade in Stormwind for an orc).
-    auto const enemyGround = [player](uint32 mapId) -> std::string
-    {
-        uint32 doorMap = 0;
-        float x = 0.0f, y = 0.0f, z = 0.0f;
-        if (InstanceEntrance(mapId, &doorMap, &x, &y, &z).empty())
-            return {};
-
-        AreaTableEntry const* zone = sAreaTableStore.LookupEntry(sMapMgr->GetZoneId(PHASEMASK_NORMAL, doorMap, x, y, z));
-        // Only a capital city of the other side: its guards make the door hard to reach. A dungeon in
-        // a zone that merely leans to the other side (Razorfen Kraul, the Deadmines) is run by both.
-        bool const hostile = zone && (zone->flags & (AREA_FLAG_CAPITAL | AREA_FLAG_SLAVE_CAPITAL))
-            && zone->team == (player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY);
-        return hostile && zone->area_name[LOCALE_enUS] ? std::string(zone->area_name[LOCALE_enUS]) : std::string();
-    };
 
     // Wings of one instance (Scarlet Monastery, Maraudon) share a map, so the enemies spawned inside
     // are those of all its wings: for a wing the Dungeon Finder's own range tells what it is for.
@@ -5233,8 +5238,26 @@ std::string GearUpgrades(Player* player)
     }
 
     if (upgrades.empty())
+    {
+        // Armor slots left empty are said here too, as an entry: with no upgrade at all the answer was
+        // "the gear is fine" for a character with no helm and no shoulders.
+        std::string nothingWorn;
+        for (auto const& [slot, slotName] : { std::pair{ EQUIPMENT_SLOT_HEAD, "head" },
+                 std::pair{ EQUIPMENT_SLOT_SHOULDERS, "shoulder" }, std::pair{ EQUIPMENT_SLOT_CHEST, "chest" },
+                 std::pair{ EQUIPMENT_SLOT_WAIST, "waist" }, std::pair{ EQUIPMENT_SLOT_LEGS, "legs" },
+                 std::pair{ EQUIPMENT_SLOT_FEET, "feet" }, std::pair{ EQUIPMENT_SLOT_WRISTS, "wrist" },
+                 std::pair{ EQUIPMENT_SLOT_HANDS, "hands" }, std::pair{ EQUIPMENT_SLOT_BACK, "back" } })
+            if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                nothingWorn += (nothingWorn.empty() ? "" : ", ") + std::string(slotName);
+
         return Acore::StringFormat("Nothing within the character's level ({}) that can be obtained beats what it "
-            "wears in any slot.", level);
+            "wears in any slot.", level)
+            + (nothingWorn.empty() ? std::string()
+                : Acore::StringFormat("\nVerdict (worked out by the server): the worn pieces are fine, but nothing is "
+                      "worn in {} and nothing was found to fill it at this level: do not call the gear complete.\n- "
+                      "the empty slots: an entry to show with the answer{}\n", nothingWorn,
+                      DisplayRow(Parts({ Warn("empty: " + nothingWorn), Dim("nothing found to fill it at this level") }))));
+    }
 
     std::sort(upgrades.begin(), upgrades.end(), [](Upgrade const& a, Upgrade const& b) { return a.Gain > b.Gain; });
     std::string out = Acore::StringFormat("The best obtainable upgrade for each gear slot that has one, the biggest "
@@ -6759,7 +6782,10 @@ std::pair<std::string, std::string> UpgradeCaveat(Player* player, ItemTemplate c
         }
     }
 
-    if (droppers && droppers <= WorldDropCreatures && spawned && best >= 1.0f)
+    // A drop of one kill in twenty or better is something to go for. Below that it is a poor bet and
+    // gets the "rare drop" remark: a 3% helm from enemies four levels up made the head slot "clearly
+    // behind something easy to get".
+    if (droppers && droppers <= WorldDropCreatures && spawned && best >= 5.0f)
         return {};
 
     if (!tooLow.empty())
@@ -14727,7 +14753,9 @@ std::string Talents(Player* player)
     }
 
     if (picks.empty())
-        out += build ? "- nothing: every talent of the build that is open now is taken in full\n" : "- nothing\n";
+        out += build ? "- nothing: every talent of the build that is open now is taken in full. Which talent the build "
+                       "takes at a later level is not in this result: name none, say only that nothing is open now\n"
+                     : "- nothing\n";
 
     if (!unspent)
         out += "The character has no unspent talent point now; these are for its next points.\n";

@@ -99,6 +99,18 @@ public:
     void NotePinned(std::string_view result);
     std::vector<std::vector<std::size_t>> const& Pinned() const { return _pinned; }
 
+    // A ranked list that was cut to its top entries: the handles that stayed, and how many entries
+    // lost theirs. When an answer shows every one that stayed, it is a list of the whole set, and the
+    // server then says how many more exist (the model showed six of twenty masks as "the masks").
+    struct Cut
+    {
+        std::vector<std::size_t> Kept;
+        std::size_t              Hidden = 0;
+    };
+    void NoteCut(std::vector<std::size_t> kept, std::size_t hidden) { _cuts.push_back({ std::move(kept), hidden }); }
+    // How many entries the cut lists hide whose kept entries are all among `listed`.
+    std::size_t HiddenBehind(std::vector<std::size_t> const& listed) const;
+
     // Every row in handle order, a withdrawn one as an empty string: for saving a question and
     // loading it again.
     std::vector<std::string> const& All() const { return _rows; }
@@ -112,6 +124,7 @@ private:
     std::vector<std::string> _rows; // a withdrawn row is empty
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
     std::vector<std::vector<std::size_t>> _pinned;
+    std::vector<Cut> _cuts;
 };
 
 // The most entries of a pinned group that are shown; the rest is counted as "more not shown".
@@ -218,7 +231,8 @@ public:
     std::string Apply(std::string_view text);
 
     // Call once after the last piece: a line saying how many entries the backstop left out, or empty.
-    std::string Finish();
+    // `more`: entries the lookups held back from a list the answer shows whole.
+    std::string Finish(std::size_t more = 0);
 
     // Lets more entries through than the usual backstop (a list the server said to show whole).
     void Allow(std::size_t entries) { _max = std::max(_max, entries); }

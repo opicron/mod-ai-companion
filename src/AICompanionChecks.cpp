@@ -770,6 +770,17 @@ void RowBook::ReleaseIn(std::string_view result)
     }
 }
 
+std::size_t RowBook::HiddenBehind(std::vector<std::size_t> const& listed) const
+{
+    std::size_t hidden = 0;
+    for (Cut const& cut : _cuts)
+        if (!cut.Kept.empty() && std::all_of(cut.Kept.begin(), cut.Kept.end(), [&listed](std::size_t number)
+                { return std::find(listed.begin(), listed.end(), number) != listed.end(); }))
+            hidden += cut.Hidden;
+
+    return hidden;
+}
+
 void RowBook::NotePinned(std::string_view result)
 {
     if (result.find("show all of them, in this order") == std::string_view::npos
@@ -973,6 +984,7 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     std::string out;
     std::size_t shown = 0;
     std::size_t hidden = 0;
+    std::vector<std::size_t> kept;
     for (std::size_t start = 0; start < result.size();)
     {
         std::size_t const end = std::min(result.find('\n', start), result.size());
@@ -1003,9 +1015,20 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
             continue;
         }
 
+        if (tag != std::string_view::npos)
+        {
+            std::size_t number = 0;
+            std::size_t length = 0;
+            if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
+                kept.push_back(number);
+        }
+
         out.append(line);
         out += '\n';
     }
+
+    if (hidden)
+        rows.NoteCut(std::move(kept), hidden);
 
     if (hidden)
         out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + " of the entries above have no code"
@@ -1723,9 +1746,9 @@ std::string LineTidier::Apply(std::string_view text)
     return out;
 }
 
-std::string LineTidier::Finish()
+std::string LineTidier::Finish(std::size_t more)
 {
-    std::size_t const dropped = _dropped;
+    std::size_t const dropped = _dropped + more;
     _dropped = 0;
     return dropped ? "(" + std::to_string(dropped) + " more not shown)\n" : std::string();
 }
@@ -1968,6 +1991,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         && kept.find("(2 of the entries above have no code") != std::string::npos,
         "only the top entries keep their code; the rest stay as text");
     expect(ranked.Find(3) && !ranked.Find(4) && !ranked.Find(5), "rows that were not shown cannot be used");
+    expect(ranked.HiddenBehind({ 1, 2, 3 }) == 2 && ranked.HiddenBehind({ 1, 3 }) == 0,
+        "a cut list shown whole says how many more exist; a pick from it does not");
     expect(ExpandRows("R4", ranked).empty(), "a withdrawn handle shows nothing");
 
     // A result in sections keeps the first entries of each, not only those of the first section.

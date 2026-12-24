@@ -1332,7 +1332,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (done && !job.Finished)
     {
         job.Finished = true;
-        std::string const tail = job.Tidy.Finish();
+        std::string const tail = job.Tidy.Finish(job.Style.Rows ? job.Rows.HiddenBehind(job.Listed) : 0);
         session.Shown += tail;
         session.Outbox += tail;
         while (!session.Outbox.empty() && session.Outbox.back() == '\n')
