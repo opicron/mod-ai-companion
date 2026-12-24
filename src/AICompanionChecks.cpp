@@ -34,6 +34,13 @@ std::string_view Trimmed(std::string_view text)
     return text;
 }
 
+// A line of a lookup result that states a verdict the server worked out.
+bool IsVerdictLine(std::string_view line)
+{
+    constexpr std::string_view verdict = "Verdict (worked out by the server)";
+    return Trimmed(line).substr(0, verdict.size()) == verdict;
+}
+
 bool StartsWith(std::string_view text, std::string_view prefix)
 {
     return text.compare(0, prefix.size(), prefix) == 0;
@@ -787,7 +794,6 @@ std::size_t RowBook::HiddenBehind(std::vector<std::size_t> const& listed) const
 
 void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
 {
-    constexpr std::string_view verdict = "Verdict (worked out by the server)";
     // The rows of each section (opened by a line without a handle that ends in a colon), and the verdict
     // rows found in it.
     struct Section
@@ -815,7 +821,7 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
         if (!ReadHandle(line.substr(tag + RowTag.size()), number, length) || !Find(number))
             continue;
 
-        (line.substr(0, verdict.size()) == verdict ? sections.back().Leads : sections.back().Others).push_back(number);
+        (IsVerdictLine(line) ? sections.back().Leads : sections.back().Others).push_back(number);
     }
 
     // A verdict stands over the rows of its own section when it has any ("Mining not learned" over the
@@ -1105,7 +1111,7 @@ void NoteWholeLists(std::string_view result, RowBook& rows)
 
         std::size_t number = 0;
         std::size_t length = 0;
-        if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
+        if (!IsVerdictLine(line) && ReadHandle(line.substr(tag + RowTag.size()), number, length))
             kept.push_back(number);
     }
 
@@ -1132,7 +1138,7 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         start = end + 1;
         if (opensSection(line))
             counted = false;
-        else if (!counted && line.find(RowTag) != std::string_view::npos)
+        else if (!counted && line.find(RowTag) != std::string_view::npos && !IsVerdictLine(line))
         {
             counted = true;
             ++sections;
@@ -1175,6 +1181,15 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         }
 
         std::size_t const tag = line.rfind(RowTag);
+        // A verdict's row is no entry of the list: it is never cut and takes no place among the top ones
+        // (the verdicts of a rare list stand after forty rares).
+        if (tag != std::string_view::npos && IsVerdictLine(line))
+        {
+            out.append(line);
+            out += '\n';
+            continue;
+        }
+
         if (tag != std::string_view::npos && ++shown > max)
         {
             // The row goes too: a handle the model was not shown must not work.

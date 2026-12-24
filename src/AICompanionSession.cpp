@@ -505,6 +505,44 @@ void Note(Job& job, Config const& config, std::string text)
     job.Checks.push_back(std::move(text));
 }
 
+// Puts the server's "(N more not shown)" line where it belongs: directly under the last entry, before
+// a sentence that follows the entries. After the sentence it read as "more of what the sentence says".
+// With no entry in the text (they were sent on already), it goes at the end as before.
+void AddUnderEntries(std::string& text, std::string const& line)
+{
+    if (line.empty())
+        return;
+
+    std::size_t lastEntryEnd = std::string::npos;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        std::string_view const row = std::string_view(text).substr(start, end - start);
+        // An entry has parts two spaces apart, or is one link alone; a sentence that starts with a link
+        // ("[[npc:1]] is nearest") is no entry.
+        if (row.find("  [[") != std::string_view::npos || row.find("]]  ") != std::string_view::npos
+            || (row.substr(0, 2) == "[[" && row.size() > 4 && row.substr(row.size() - 2) == "]]"
+                && row.find("]] ") == std::string_view::npos))
+            lastEntryEnd = end;
+
+        start = end + 1;
+    }
+
+    bool const sentenceAfter = lastEntryEnd != std::string::npos
+        && text.find_first_not_of("\n ", lastEntryEnd) != std::string::npos;
+    if (!sentenceAfter)
+    {
+        text += line;
+        return;
+    }
+
+    std::string under = line;
+    while (!under.empty() && under.back() == '\n')
+        under.pop_back();
+
+    text.insert(lastEntryEnd, "\n" + under);
+}
+
 // The kind of lookup a call is: its name and, for the lookups that take one, the kind asked for
 // ("find gathering"). Two calls of one kind in a question are two halves of one answer (ore and herbs).
 std::string LookupKind(std::string const& name, std::string const& argumentsJson)
@@ -1347,8 +1385,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     {
         job.Finished = true;
         std::string const tail = job.Tidy.Finish(job.Style.Rows ? job.Rows.HiddenBehind(job.Listed) : 0);
-        session.Shown += tail;
-        session.Outbox += tail;
+        AddUnderEntries(session.Shown, tail);
+        AddUnderEntries(session.Outbox, tail);
         while (!session.Outbox.empty() && session.Outbox.back() == '\n')
             session.Outbox.pop_back();
 
