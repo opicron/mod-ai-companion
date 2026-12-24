@@ -440,6 +440,11 @@ bool NpcNamed(CreatureTemplate const& creature, std::string_view words, std::str
         return false;
 
     Trainer::Trainer const* trainer = sObjectMgr->GetTrainer(creature.Entry);
+    // Riding and flying are taught by a mount trainer whatever the title says (Hira Snowdawn <Cold Weather
+    // Flying Trainer> in Dalaran).
+    if (trainer && trainer->GetTrainerType() == Trainer::Type::Mount && words == "riding")
+        return true;
+
     if (!trainer || trainer->GetTrainerType() != Trainer::Type::Tradeskill)
         return false;
 
@@ -3202,6 +3207,7 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
         });
         std::string out = Acore::StringFormat("No matching NPC stands on the continent the character is on. These "
             "exist elsewhere ({} found, those that serve the character first; no distance from here):\n", far.size());
+        ListMixed = true; // the first listed is the answer: no count of the others
         for (std::size_t i = 0; i < std::min(far.size(), MaxElsewhereListed); ++i)
         {
             CreatureData const& data = *far[i].Data;
@@ -5364,19 +5370,31 @@ std::string GearUpgrades(Player* player)
     std::string const hardNote = hardOnly.empty() ? std::string()
         : Acore::StringFormat(" A clearly better item also exists for: {}, but only one that is hard to get (see its "
               "BUT).", hardOnly);
+    // The verdict as a row. A row part is short, so a long list of slots is said as a count; and a slot with
+    // nothing in it is part of the verdict: "gear ok" over an empty head slot told the player all was well.
+    auto const slots = [](std::string const& list, char const* lead)
+    {
+        std::size_t const count = static_cast<std::size_t>(std::count(list.begin(), list.end(), ',')) + 1;
+        return count <= 3 ? lead + list : Acore::StringFormat("{}{} slots", lead, count);
+    };
+    std::string const nothingWorn = !empty.empty() ? empty : bare;
+    std::string const wornPart = nothingWorn.empty() ? std::string() : Warn(slots(nothingWorn, "nothing worn in: "));
     out += behindCount
         ? Acore::StringFormat("Verdict (worked out by the server) on whether the gear is ok for level {}: it is clearly "
               "behind in {} slot{} ({}), where an item it can get scores clearly better (by 6 or more and over a "
               "quarter); the other slots are fine.{}{}{}\n", level, behindCount, behindCount == 1 ? "" : "s", behind,
-              hardNote, emptyNote, DisplayRow(Parts({ Warn("gear behind in: " + behind), Dim("the other slots are fine") })))
+              hardNote, emptyNote, DisplayRow(Parts({ Warn(slots(behind, "gear behind in: ")), wornPart })))
         : !hardOnly.empty() || !empty.empty()
         ? Acore::StringFormat("Verdict (worked out by the server) on whether the gear is ok for level {}: no slot is "
               "behind something easy to get.{}{} Do not call the gains small.{}\n", level, hardNote, emptyNote,
-              DisplayRow(Parts({ Good(Acore::StringFormat("gear ok for level {}", level)),
-                  Dim("no slot is behind something easy to get") })))
+              DisplayRow(Parts({ nothingWorn.empty() ? Good(Acore::StringFormat("gear ok for level {}", level))
+                                                     : Dim(Acore::StringFormat("gear for level {}", level)),
+                  wornPart, Dim("no slot is behind something easy to get") })))
         : Acore::StringFormat("Verdict (worked out by the server) on whether the gear is ok for level {}: yes, no slot is "
               "clearly behind; the gains listed are small.{}{}\n", level, accessoryNote,
-              DisplayRow(Parts({ Good(Acore::StringFormat("gear ok for level {}", level)), Dim("only small gains left") })));
+              DisplayRow(Parts({ nothingWorn.empty() ? Good(Acore::StringFormat("gear ok for level {}", level))
+                                                     : Dim(Acore::StringFormat("gear for level {}", level)),
+                  wornPart, Dim("only small gains left") })));
     // The empty slots nothing was found for get an entry of their own: as a sentence in the verdict
     // ("say that") they were left out of every answer of a round.
     if (!bare.empty())
@@ -10982,6 +11000,15 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     std::sort(matches.begin(), matches.end());
     TaxiNodesEntry const* target = sTaxiNodesStore.LookupEntry(matches.front().Id);
 
+    // Asked for the city or zone the character stands in: it is there. ("Darnassus is reached on foot, 118
+    // yards south-east" was said to a character inside Darnassus.)
+    if (!other)
+        if (AreaTableEntry const* place = FindZone(to); place && place->mapid == origin.Map
+            && (place->flags & AREA_FLAG_CAPITAL) && (player->GetZoneId() == place->ID || player->GetAreaId() == place->ID))
+            return Acore::StringFormat("Verdict (worked out by the server): the character is already in {}. Say that; "
+                "no route is needed.{}\n", place->area_name[LOCALE_enUS],
+                DisplayRow(Parts({ Good(std::string("already in ") + place->area_name[LOCALE_enUS]) })));
+
     // A city asked for by name whose flight point lies outside it (Darnassus, whose flight point is
     // Rut'theran Village): from the same land and nearer than that flight point, the way is a walk to
     // the city itself. From Dolanaar Darnassus is a walk west, Rut'theran lies 1740 yards south.
@@ -11275,6 +11302,16 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             if (!spell || (!other && object->name.find("Acherus") != std::string::npos
                               && player->getClass() != CLASS_DEATH_KNIGHT))
                 continue;
+
+            // A condition the server puts on the portal's spell (the capitals' Portal to Blasted Lands needs
+            // level 58): a character that does not meet it cannot use the portal, so it is no way for it.
+            if (!other)
+            {
+                ConditionList const conditions = sConditionMgr->GetConditionsForNotGroupedEntry(
+                    CONDITION_SOURCE_TYPE_SPELL, spellId);
+                if (!conditions.empty() && !sConditionMgr->IsObjectMeetToConditions(player, conditions))
+                    continue;
+            }
 
             // A spell that casts the teleport (the Orbs of Translocation: a script effect whose spell_scripts
             // row casts it): followed one step.
@@ -15920,7 +15957,7 @@ std::string ExecuteClassic(Player* player, std::string const& name, std::string 
           "gathering_spots" };
     // A vendor's stock is one kind of thing and is handed over whole: six of twelve wares shown read as
     // all of them.
-    if (rows && name == "npc_offers")
+    if (rows && (name == "npc_offers" || name == "class_spells"))
         NoteWholeLists(result, *rows);
 
     return rows && std::find(ranked.begin(), ranked.end(), name) != ranked.end()

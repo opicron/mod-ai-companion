@@ -3,6 +3,7 @@
 #ifndef MOD_AI_COMPANION_CHECKS_H
 #define MOD_AI_COMPANION_CHECKS_H
 
+#include <map>
 #include <nlohmann/json.hpp>
 #include <functional>
 #include <string>
@@ -108,7 +109,10 @@ public:
         std::size_t              Row = 0;
         std::vector<std::size_t> Members;
     };
-    void NoteLeads(std::string_view result);
+    // `lookup` names the kind of lookup the result came from: a result that holds nothing but a verdict
+    // ("nothing for Mining in this zone") stands over the rows of the other results of that same kind in
+    // the question (the herbs of the same zone), which it would otherwise never be shown with.
+    void NoteLeads(std::string_view result, std::string const& lookup = {});
     std::vector<Lead> const& Leads() const { return _leads; }
 
     // A ranked list that was cut to its top entries: the handles that stayed, and how many entries
@@ -139,6 +143,8 @@ private:
     std::vector<std::vector<std::size_t>> _pinned;
     std::vector<Cut> _cuts;
     std::vector<Lead> _leads;
+    std::map<std::string, std::vector<std::size_t>> _lookupRows;  // the plain rows each kind of lookup gave
+    std::map<std::string, std::vector<std::size_t>> _aloneLeads;  // positions in _leads of verdicts alone in their result
 };
 
 // The most entries of a pinned group that are shown; the rest is counted as "more not shown".

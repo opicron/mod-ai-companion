@@ -785,30 +785,71 @@ std::size_t RowBook::HiddenBehind(std::vector<std::size_t> const& listed) const
     return hidden;
 }
 
-void RowBook::NoteLeads(std::string_view result)
+void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
 {
     constexpr std::string_view verdict = "Verdict (worked out by the server)";
-    std::vector<std::size_t> leads;
-    std::vector<std::size_t> others;
+    // The rows of each section (opened by a line without a handle that ends in a colon), and the verdict
+    // rows found in it.
+    struct Section
+    {
+        std::vector<std::size_t> Leads;
+        std::vector<std::size_t> Others;
+    };
+    std::vector<Section> sections(1);
     for (std::size_t start = 0; start < result.size();)
     {
         std::size_t const end = std::min(result.find('\n', start), result.size());
-        std::string_view const line = result.substr(start, end - start);
+        std::string_view const line = Trimmed(result.substr(start, end - start));
         start = end + 1;
         std::size_t const tag = line.rfind(RowTag);
+        if (tag == std::string_view::npos)
+        {
+            if (!line.empty() && line.back() == ':' && (!sections.back().Leads.empty() || !sections.back().Others.empty()))
+                sections.emplace_back();
+
+            continue;
+        }
+
         std::size_t number = 0;
         std::size_t length = 0;
-        if (tag == std::string_view::npos || !ReadHandle(line.substr(tag + RowTag.size()), number, length)
-            || !Find(number))
+        if (!ReadHandle(line.substr(tag + RowTag.size()), number, length) || !Find(number))
             continue;
 
-        (Trimmed(line).substr(0, verdict.size()) == verdict ? leads : others).push_back(number);
+        (line.substr(0, verdict.size()) == verdict ? sections.back().Leads : sections.back().Others).push_back(number);
     }
 
-    // A verdict that is the only row of its result needs no bringing in: it is the answer already.
-    if (!others.empty())
-        for (std::size_t const lead : leads)
-            _leads.push_back({ lead, others });
+    // A verdict stands over the rows of its own section when it has any ("Mining not learned" over the
+    // ore, not over the herbs); a verdict alone in its section, or a result without sections, over them all.
+    std::vector<std::size_t> all;
+    for (Section const& section : sections)
+        all.insert(all.end(), section.Others.begin(), section.Others.end());
+
+    // A result that is nothing but a verdict: over the rows the same kind of lookup gave before, and
+    // those it gives later in this question. Without a lookup named it is the answer already.
+    if (all.empty())
+    {
+        if (!lookup.empty())
+            for (Section const& section : sections)
+                for (std::size_t const lead : section.Leads)
+                {
+                    _aloneLeads[lookup].push_back(_leads.size());
+                    _leads.push_back({ lead, _lookupRows[lookup] });
+                }
+
+        return;
+    }
+
+    for (Section const& section : sections)
+        for (std::size_t const lead : section.Leads)
+            _leads.push_back({ lead, section.Others.empty() ? all : section.Others });
+
+    if (!lookup.empty())
+    {
+        for (std::size_t const at : _aloneLeads[lookup])
+            _leads[at].Members.insert(_leads[at].Members.end(), all.begin(), all.end());
+
+        _lookupRows[lookup].insert(_lookupRows[lookup].end(), all.begin(), all.end());
+    }
 }
 
 void RowBook::NotePinned(std::string_view result)
@@ -2177,6 +2218,23 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(FillPinned("R3\nR2\n", led, shownLeads) == "R1\nR3\nR2\n", "a verdict row goes in front of its lookup's rows");
         std::vector<bool> ownLead;
         expect(FillPinned("R1\nR2\n", led, ownLead) == "R1\nR2\n", "a verdict row the model showed is not added again");
+
+        RowBook skills;
+        std::string const gather = "Mining (does not have it):\nVerdict (worked out by the server): not learned."
+            + skills.Add("[[warn:Mining not learned]]") + "\n- ore" + skills.Add("[[object:1]]")
+            + "\nHerbalism (has skill 50):\n- herb" + skills.Add("[[object:2]]") + "\n";
+        skills.NoteLeads(gather);
+        std::vector<bool> skillLeads;
+        expect(FillPinned("R3\nR2\n", skills, skillLeads) == "R3\nR1\nR2\n",
+            "a verdict row stands over the rows of its own section only");
+
+        RowBook zone;
+        zone.NoteLeads("Mining:\nVerdict (worked out by the server): nothing for Mining here."
+            + zone.Add("[[warn:nothing for Mining in this zone]]") + "\n", "find gathering");
+        zone.NoteLeads("Herbalism:\n- herb" + zone.Add("[[object:2]]") + "\n", "find gathering");
+        std::vector<bool> zoneLeads;
+        expect(FillPinned("R2\n", zone, zoneLeads) == "R1\nR2\n",
+            "a result that is only a verdict goes with the rows of the same kind of lookup");
 
         RowBook mixed;
         list.clear();

@@ -505,6 +505,16 @@ void Note(Job& job, Config const& config, std::string text)
     job.Checks.push_back(std::move(text));
 }
 
+// The kind of lookup a call is: its name and, for the lookups that take one, the kind asked for
+// ("find gathering"). Two calls of one kind in a question are two halves of one answer (ore and herbs).
+std::string LookupKind(std::string const& name, std::string const& argumentsJson)
+{
+    nlohmann::json const arguments = nlohmann::json::parse(argumentsJson, nullptr, false);
+    std::string const kind = arguments.is_object() && arguments.contains("kind") && arguments["kind"].is_string()
+        ? arguments["kind"].get<std::string>() : std::string();
+    return kind.empty() ? name : name + " " + kind;
+}
+
 // The name a failed lookup was looking for, from its arguments ("query", "name", "item", "npc"...);
 // empty when the lookups were not about a named thing.
 std::string NamedTarget(std::vector<ToolCall> const& calls)
@@ -955,7 +965,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
     std::string const result = job.Recorded[found].value("result", std::string());
     job.Rows.ReleaseIn(result);
     job.Rows.NotePinned(result);
-    job.Rows.NoteLeads(result);
+    job.Rows.NoteLeads(result, LookupKind(call.Name, call.Arguments));
     return result;
 }
 
@@ -1009,8 +1019,10 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
                 job.Style.Rows ? &job.Rows : nullptr);
             if (job.Style.Rows)
+            {
                 job.Rows.NotePinned(call.Result);
-                job.Rows.NoteLeads(call.Result);
+                job.Rows.NoteLeads(call.Result, LookupKind(call.Name, call.Arguments));
+            }
 
             lookupMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
             if (lookupMs > SlowLookupMs)
