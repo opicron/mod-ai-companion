@@ -164,6 +164,10 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
 // `total` is how many entries of the kind asked about the lookup says exist (0: not stated, the
 // entries in the result are counted); `countable` false marks a list of mixed kinds, whose cut is
 // not turned into a number.
+// A list that is handed over whole (a vendor's stock): each of its sections of four or more entries is
+// remembered, so an answer that shows a good part of one and not all of it says how many it left out.
+void NoteWholeLists(std::string_view result, RowBook& rows);
+
 std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked = true,
     std::size_t total = 0, bool countable = true);
 

@@ -2582,6 +2582,7 @@ std::string SellersNearby(Player* player, std::string const& words, uint32 level
 
     // The order said as it is: for someone else the cities come first (see above), so "nearest first"
     // was false and the model took a vendor 16000 yards off over one 85 yards away as "nearest".
+    ListMixed = !OtherLevelStated; // nearest first: the closest few are the answer
     std::string const header = Acore::StringFormat("Vendors{} that sell \"{}\", {} ({} found; "
         "each line names the matching item that suits level {} best{}):\n",
         OtherLevelStated ? "" : " on this continent", words,
@@ -3250,6 +3251,9 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
     std::string out = Acore::StringFormat("Nearest to the player's current position ({} found, closest first; one in "
         "a zone made for far higher levels than the character's comes last, though it may be nearer in a straight "
         "line):\n", sorted.size());
+    // A "nearest" list answers with the closest few: how many more of the kind exist further away is no
+    // part of it ("12 more not shown" under where to repair, counted from the lines printed).
+    ListMixed = true;
     // The other faction's cities and home zones hold NPCs that are friendly on paper (a generic
     // "Priest Trainer" in Undercity) but cannot be reached; leave those places out.
     uint32 const hostileTeam = player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_HORDE : AREATEAM_ALLY;
@@ -9072,8 +9076,21 @@ std::string QuestLogNearest(Player* player, AreaTableEntry const* zone = nullptr
         steps.size(), zone ? Acore::StringFormat(" (of {}) with a target or a hand-in in {}", inLog,
                                  zone->area_name[LOCALE_enUS])
                            : std::string(", wherever they are"));
+    // Two lists when both kinds are there: an answer that shows every quest ready to hand in is whole,
+    // and the quests still in progress are not "more" of it ("18 more not shown" under the hand-ins).
+    bool const twoLists = ready && ready < steps.size();
+    bool progressSaid = false;
+    if (twoLists)
+        out += "Ready to hand in:\n";
+
     for (Step const& step : steps)
     {
+        if (twoLists && !step.Ready && !progressSaid)
+        {
+            progressSaid = true;
+            out += "Still in progress:\n";
+        }
+
         Quest const* quest = sObjectMgr->GetQuestTemplate(step.Quest);
         bool const near = step.Place.Distance < 1.0e8f;
         out += Acore::StringFormat("- quest:{} {}: {}, {}{}\n", step.Quest, quest->GetTitle(),
@@ -9710,7 +9727,7 @@ void CollectLoot(SourceIndex const& index, LootKind kind, uint32 lootId, bool sh
 }
 
 std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop> const& drops, uint32 minQuality,
-    bool usableOnly, std::size_t limit, bool* anyUpgrade = nullptr, bool byValue = false)
+    bool usableOnly, std::size_t limit, bool* anyUpgrade = nullptr, bool byValue = false, bool* anyLater = nullptr)
 {
     std::vector<std::pair<ItemTemplate const*, Drop>> items;
     for (auto const& [itemId, drop] : drops)
@@ -9818,6 +9835,9 @@ std::string LootLines(Player* player, ItemScorer& scorer, std::map<uint32, Drop>
         bool const gain = judged == ItemVerdict::Upgrade || judged == ItemVerdict::EmptySlot;
         if (gain && anyUpgrade)
             *anyUpgrade = true;
+
+        if (judged == ItemVerdict::LevelLow && anyLater)
+            *anyLater = true;
 
         // The first upgrade listed is the biggest gain; a quest item being collected is said as such.
         bool const needed = drop.Quest && player->HasQuestForItem(items[i].first->ItemId);
@@ -9944,8 +9964,9 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
     CollectLoot(index, LOOT_KIND_CREATURE, creature->lootid, false, 0.0f, 0, drops);
     std::string const chest = AddChestLoot(index, { creature->Entry }, drops);
     bool anyUpgrade = false;
+    bool anyLater = false; // something that would be an upgrade once the character's level allows it
     std::string const lines = LootLines(player, scorer, drops, minQuality, usableOnly, MaxLootListed, &anyUpgrade,
-        creature->minlevel > player->GetLevel() + 5);
+        creature->minlevel > player->GetLevel() + 5, &anyLater);
     if (lines.empty() && usableOnly)
     {
         // Nothing the character can use: show what there is, and say so.
@@ -9963,6 +9984,9 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
                      "its loot is for later; say that first.\n", creature->Name, creature->minlevel,
                      creature->minlevel - player->GetLevel())
            : lines.empty() || anyUpgrade || !ItemScorer::Available() ? std::string()
+           : anyLater ? std::string("Verdict (worked out by the server): nothing listed here is an upgrade the character "
+                                    "can wear now; an entry marked \"level too low\" would be one at that level. Say "
+                                    "both.\n")
                : std::string("Verdict (worked out by the server): nothing listed here is an upgrade for the "
                              "character. Say that.\n"));
 }
@@ -12597,7 +12621,8 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
             // missing skill is a side note. Asked about here, it decides.
             out += Trim(StringArgument(arguments, "zone")).empty()
                 ? Acore::StringFormat("Verdict (worked out by the server): the character has not learned {}, so it "
-                      "cannot gather any of these yet. Say that.\n", name)
+                      "cannot gather any of these yet. Say that.{}\n", name,
+                      DisplayRow(Parts({ Warn(std::string(name) + " not learned"), Dim("cannot gather these yet") })))
                 : Acore::StringFormat("(The asker has not learned {}; the list below is what the zone has, which is "
                       "what was asked.)\n", name);
 
@@ -15893,6 +15918,11 @@ std::string ExecuteClassic(Player* player, std::string const& name, std::string 
     static constexpr std::array<std::string_view, 7> ranked =
         { "find_items", "find_nearby", "find_quests", "loot_table", "zone_creatures", "flight_paths",
           "gathering_spots" };
+    // A vendor's stock is one kind of thing and is handed over whole: six of twelve wares shown read as
+    // all of them.
+    if (rows && name == "npc_offers")
+        NoteWholeLists(result, *rows);
+
     return rows && std::find(ranked.begin(), ranked.end(), name) != ranked.end()
         ? KeepTopRows(result, MaxRowsPerLookup, *rows, true, ListTotal, !ListMixed) : result;
 }

@@ -1036,6 +1036,41 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
     return out;
 }
 
+void NoteWholeLists(std::string_view result, RowBook& rows)
+{
+    std::vector<std::size_t> kept;
+    auto const close = [&]
+    {
+        if (kept.size() >= 4)
+            rows.NoteCut(kept, 0);
+
+        kept.clear();
+    };
+
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string_view const line = Trimmed(result.substr(start, end - start));
+        start = end + 1;
+        std::size_t const tag = line.rfind(RowTag);
+        if (tag == std::string_view::npos)
+        {
+            // A line without an entry that ends in a colon opens the next section.
+            if (!line.empty() && line.back() == ':')
+                close();
+
+            continue;
+        }
+
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
+            kept.push_back(number);
+    }
+
+    close();
+}
+
 std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked, std::size_t total,
     bool countable)
 {
@@ -2125,6 +2160,14 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         KeepTopRows(list, 6, part);
         expect(part.HiddenBehind({ 1, 2, 3 }) == 6 && part.HiddenBehind({ 1, 2 }) == 0,
             "three of a cut list's entries shown: the rest is counted, kept or not");
+
+        RowBook stock;
+        list.clear();
+        for (int i = 1; i <= 8; ++i)
+            list += "- ware " + std::to_string(i) + stock.Add("row " + std::to_string(i)) + "\n";
+        NoteWholeLists(list, stock);
+        expect(stock.HiddenBehind({ 1, 2, 3, 4 }) == 4 && stock.HiddenBehind({ 1, 2, 3, 4, 5, 6, 7, 8 }) == 0
+            && stock.HiddenBehind({ 2 }) == 0, "a whole list shown in part says how many it left out");
 
         RowBook led;
         std::string const judged = "Verdict (worked out by the server): fine." + led.Add("[[good:fine]]") + "\n- a"
