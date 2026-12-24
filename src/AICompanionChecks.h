@@ -99,6 +99,18 @@ public:
     void NotePinned(std::string_view result);
     std::vector<std::vector<std::size_t>> const& Pinned() const { return _pinned; }
 
+    // A verdict the server worked out and gave a row of its own ("gear ok for level 30", "nothing to mine
+    // here"): the row, and the other rows of the same lookup result. When an answer shows one of those
+    // and not the verdict, the server puts the verdict row in front (see FillPinned): as a sentence the
+    // model was asked to say, the verdict was left out of answers round after round.
+    struct Lead
+    {
+        std::size_t              Row = 0;
+        std::vector<std::size_t> Members;
+    };
+    void NoteLeads(std::string_view result);
+    std::vector<Lead> const& Leads() const { return _leads; }
+
     // A ranked list that was cut to its top entries: the handles that stayed, and how many entries
     // lost theirs. When an answer shows every one that stayed, it is a list of the whole set, and the
     // server then says how many more exist (the model showed six of twenty masks as "the masks").
@@ -108,7 +120,8 @@ public:
         std::size_t              Hidden = 0;
     };
     void NoteCut(std::vector<std::size_t> kept, std::size_t hidden) { _cuts.push_back({ std::move(kept), hidden }); }
-    // How many entries the cut lists hide whose kept entries are all among `listed`.
+    // How many more entries exist than the answer shows, over the cut lists the answer lists from: a list
+    // shown whole (every kept entry) or in part (three or more of them; one or two entries are a pick, not a list).
     std::size_t HiddenBehind(std::vector<std::size_t> const& listed) const;
 
     // Every row in handle order, a withdrawn one as an empty string: for saving a question and
@@ -125,6 +138,7 @@ private:
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
     std::vector<std::vector<std::size_t>> _pinned;
     std::vector<Cut> _cuts;
+    std::vector<Lead> _leads;
 };
 
 // The most entries of a pinned group that are shown; the rest is counted as "more not shown".

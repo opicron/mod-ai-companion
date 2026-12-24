@@ -955,6 +955,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
     std::string const result = job.Recorded[found].value("result", std::string());
     job.Rows.ReleaseIn(result);
     job.Rows.NotePinned(result);
+    job.Rows.NoteLeads(result);
     return result;
 }
 
@@ -1009,6 +1010,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                 job.Style.Rows ? &job.Rows : nullptr);
             if (job.Style.Rows)
                 job.Rows.NotePinned(call.Result);
+                job.Rows.NoteLeads(call.Result);
 
             lookupMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
             if (lookupMs > SlowLookupMs)

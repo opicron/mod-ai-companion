@@ -428,6 +428,29 @@ bool ContainsAllWords(std::string_view text, std::string_view words)
     return any;
 }
 
+// Whether an NPC answers to the words asked for: by its name and title, and a profession trainer also
+// by the profession it teaches, read from its trainer data. Mumman <Cook> in the Exodar teaches Cooking
+// and has no "cooking" in his title, so the nearest cooking trainer was one 1172 yards away.
+bool NpcNamed(CreatureTemplate const& creature, std::string_view words, std::string_view role)
+{
+    if (ContainsAllWords(ToLower(creature.Name + " " + creature.SubName), words))
+        return true;
+
+    if (role != "profession trainer")
+        return false;
+
+    Trainer::Trainer const* trainer = sObjectMgr->GetTrainer(creature.Entry);
+    if (!trainer || trainer->GetTrainerType() != Trainer::Type::Tradeskill)
+        return false;
+
+    for (Trainer::Spell const& spell : trainer->GetSpells())
+        if (SkillLineEntry const* skill = spell.ReqSkillLine ? sSkillLineStore.LookupEntry(spell.ReqSkillLine) : nullptr;
+            skill && skill->name[LOCALE_enUS] && ToLower(skill->name[LOCALE_enUS]) == words)
+            return true;
+
+    return false;
+}
+
 struct Guide
 {
     std::string Summary;
@@ -2681,7 +2704,7 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
                 continue;
         }
 
-        if (!name.empty() && !ContainsAllWords(ToLower(creature->Name + " " + creature->SubName), name))
+        if (!name.empty() && !NpcNamed(*creature, name, role))
             continue;
 
         if (sMapMgr->GetZoneId(PHASEMASK_NORMAL, data.mapid, data.posX, data.posY, data.posZ) != zone.ID)
@@ -3004,7 +3027,7 @@ std::string FindNearby(Player* player, nlohmann::json const& arguments)
                     return trainer->GetTrainerRequirement() == cls ? creature : nullptr;
         }
 
-        if (!name.empty() && !ContainsAllWords(ToLower(creature->Name + " " + creature->SubName), name))
+        if (!name.empty() && !NpcNamed(*creature, name, role))
             return nullptr;
 
         return creature;
@@ -5340,13 +5363,16 @@ std::string GearUpgrades(Player* player)
     out += behindCount
         ? Acore::StringFormat("Verdict (worked out by the server) on whether the gear is ok for level {}: it is clearly "
               "behind in {} slot{} ({}), where an item it can get scores clearly better (by 6 or more and over a "
-              "quarter); the other slots are fine.{}{}\n", level, behindCount, behindCount == 1 ? "" : "s", behind,
-              hardNote, emptyNote)
+              "quarter); the other slots are fine.{}{}{}\n", level, behindCount, behindCount == 1 ? "" : "s", behind,
+              hardNote, emptyNote, DisplayRow(Parts({ Warn("gear behind in: " + behind), Dim("the other slots are fine") })))
         : !hardOnly.empty() || !empty.empty()
         ? Acore::StringFormat("Verdict (worked out by the server) on whether the gear is ok for level {}: no slot is "
-              "behind something easy to get.{}{} Do not call the gains small.\n", level, hardNote, emptyNote)
+              "behind something easy to get.{}{} Do not call the gains small.{}\n", level, hardNote, emptyNote,
+              DisplayRow(Parts({ Good(Acore::StringFormat("gear ok for level {}", level)),
+                  Dim("no slot is behind something easy to get") })))
         : Acore::StringFormat("Verdict (worked out by the server) on whether the gear is ok for level {}: yes, no slot is "
-              "clearly behind; the gains listed are small.{}\n", level, accessoryNote);
+              "clearly behind; the gains listed are small.{}{}\n", level, accessoryNote,
+              DisplayRow(Parts({ Good(Acore::StringFormat("gear ok for level {}", level)), Dim("only small gains left") })));
     // The empty slots nothing was found for get an entry of their own: as a sentence in the verdict
     // ("say that") they were left out of every answer of a round.
     if (!bare.empty())
@@ -8056,6 +8082,8 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z, bool
     bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
     bool otherSide = false;
     bool hostileCamp = false;
+    bool ownSide = false; // someone of the character's side serves within OwnRadius
+    bool ownNear = false; // and within TownRadius
     int32 const reach = static_cast<int32>(std::ceil(OwnRadius / TownCell));
     for (int32 dx = -reach; dx <= reach; ++dx)
         for (int32 dy = -reach; dy <= reach; ++dy)
@@ -8078,8 +8106,13 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z, bool
                 bool const hostileToOther = HostileToSide(creature->faction, !alliance);
                 // Someone of the character's own side serving within reach: a town both sides use (Booty
                 // Bay has a gryphon master and a wind rider master; in Gadgetzan they stand far apart).
+                // It is weighed at the end: a quest giver of the character's side 138 yards outside
+                // Bael'dun Keep made the fort's anvil, among hostile dwarves, a place to send a Horde character.
                 if (creature->npcflag && !hostileToMine && hostileToOther)
-                    return false;
+                {
+                    ownSide = true;
+                    ownNear = ownNear || away < TownRadius;
+                }
 
                 FactionTemplateEntry const* faction = sFactionTemplateStore.LookupEntry(creature->faction);
                 FactionEntry const* group = faction ? sFactionStore.LookupEntry(faction->faction) : nullptr;
@@ -8097,7 +8130,11 @@ bool InOtherSideTown(Player* player, uint32 map, float x, float y, float z, bool
             }
         }
 
-    return otherSide || hostileCamp;
+    // Hostile people right at the spot outweigh a friend who stands further off.
+    if (hostileCamp)
+        return !ownNear;
+
+    return otherSide && !ownSide;
 }
 
 bool NpcFarAboveLevel(uint32 entry, uint32 level)
@@ -12553,8 +12590,8 @@ std::string GatheringSpots(Player* player, nlohmann::json const& arguments)
         bool const anyHere = std::any_of(found.begin(), found.end(),
             [skill](Found const& item) { return item.Node.Skill == skill; });
         if (!anyHere)
-            out += Acore::StringFormat("Verdict (worked out by the server): nothing for {} is in this zone. Say that.\n",
-                name);
+            out += Acore::StringFormat("Verdict (worked out by the server): nothing for {} is in this zone. Say that.{}\n",
+                name, DisplayRow(Parts({ Warn(std::string("nothing for ") + name + " in this zone") })));
         else if (!player->HasSkill(skill))
             // Asked about a zone by name ("what herbs grow in Elwynn"), the list is the answer; the
             // missing skill is a side note. Asked about here, it decides.

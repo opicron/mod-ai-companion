@@ -774,11 +774,41 @@ std::size_t RowBook::HiddenBehind(std::vector<std::size_t> const& listed) const
 {
     std::size_t hidden = 0;
     for (Cut const& cut : _cuts)
-        if (!cut.Kept.empty() && std::all_of(cut.Kept.begin(), cut.Kept.end(), [&listed](std::size_t number)
-                { return std::find(listed.begin(), listed.end(), number) != listed.end(); }))
-            hidden += cut.Hidden;
+    {
+        std::size_t const shown = static_cast<std::size_t>(std::count_if(cut.Kept.begin(), cut.Kept.end(),
+            [&listed](std::size_t number) { return std::find(listed.begin(), listed.end(), number) != listed.end(); }));
+        // Three of nine trainer places shown with no word that six more exist read as the whole list.
+        if (!cut.Kept.empty() && (shown == cut.Kept.size() || shown >= 3))
+            hidden += cut.Hidden + (cut.Kept.size() - shown);
+    }
 
     return hidden;
+}
+
+void RowBook::NoteLeads(std::string_view result)
+{
+    constexpr std::string_view verdict = "Verdict (worked out by the server)";
+    std::vector<std::size_t> leads;
+    std::vector<std::size_t> others;
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string_view const line = result.substr(start, end - start);
+        start = end + 1;
+        std::size_t const tag = line.rfind(RowTag);
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (tag == std::string_view::npos || !ReadHandle(line.substr(tag + RowTag.size()), number, length)
+            || !Find(number))
+            continue;
+
+        (Trimmed(line).substr(0, verdict.size()) == verdict ? leads : others).push_back(number);
+    }
+
+    // A verdict that is the only row of its result needs no bringing in: it is the answer already.
+    if (!others.empty())
+        for (std::size_t const lead : leads)
+            _leads.push_back({ lead, others });
 }
 
 void RowBook::NotePinned(std::string_view result)
@@ -839,10 +869,12 @@ void RowBook::NotePinned(std::string_view result)
 std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<bool>& done, std::size_t* filled)
 {
     std::vector<std::vector<std::size_t>> const& groups = rows.Pinned();
-    if (groups.empty())
+    std::vector<RowBook::Lead> const& leads = rows.Leads();
+    if (groups.empty() && leads.empty())
         return std::string(text);
 
-    done.resize(groups.size(), false);
+    // The verdict rows are tracked after the pinned groups.
+    done.resize(groups.size() + leads.size(), false);
     auto const groupOf = [&groups](std::size_t number) -> std::size_t
     {
         for (std::size_t g = 0; g < groups.size(); ++g)
@@ -912,6 +944,25 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
             std::size_t nextLength = 0;
             entry = after.empty() || after.front() == ':' || ReadHandle(after, next, nextLength);
         }
+
+        // A row of a lookup whose verdict has a row of its own: the verdict goes in front, once.
+        if (entry)
+            for (std::size_t l = 0; l < leads.size(); ++l)
+            {
+                if (done[groups.size() + l])
+                    continue;
+
+                if (number == leads[l].Row)
+                    done[groups.size() + l] = true;
+                else if (std::find(leads[l].Members.begin(), leads[l].Members.end(), number) != leads[l].Members.end()
+                         && rows.Find(leads[l].Row))
+                {
+                    done[groups.size() + l] = true;
+                    out += "R" + std::to_string(leads[l].Row) + "\n";
+                    if (filled)
+                        ++*filled;
+                }
+            }
 
         std::size_t const group = entry ? groupOf(number) : groups.size();
         if (group == groups.size())
@@ -2065,6 +2116,24 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             list += "- entry " + std::to_string(i) + stated.Add("row " + std::to_string(i)) + "\n";
         KeepTopRows(list, 3, stated, true, 40);
         expect(stated.HiddenBehind({ 1, 2, 3 }) == 37, "the lookup's own total decides how many more exist");
+
+        expect(stated.HiddenBehind({ 1 }) == 0, "one entry of a cut list is a pick: no count");
+        RowBook part;
+        list.clear();
+        for (int i = 1; i <= 9; ++i)
+            list += "- entry " + std::to_string(i) + part.Add("row " + std::to_string(i)) + "\n";
+        KeepTopRows(list, 6, part);
+        expect(part.HiddenBehind({ 1, 2, 3 }) == 6 && part.HiddenBehind({ 1, 2 }) == 0,
+            "three of a cut list's entries shown: the rest is counted, kept or not");
+
+        RowBook led;
+        std::string const judged = "Verdict (worked out by the server): fine." + led.Add("[[good:fine]]") + "\n- a"
+            + led.Add("[[item:1]]") + "\n- b" + led.Add("[[item:2]]") + "\n";
+        led.NoteLeads(judged);
+        std::vector<bool> shownLeads;
+        expect(FillPinned("R3\nR2\n", led, shownLeads) == "R1\nR3\nR2\n", "a verdict row goes in front of its lookup's rows");
+        std::vector<bool> ownLead;
+        expect(FillPinned("R1\nR2\n", led, ownLead) == "R1\nR2\n", "a verdict row the model showed is not added again");
 
         RowBook mixed;
         list.clear();
