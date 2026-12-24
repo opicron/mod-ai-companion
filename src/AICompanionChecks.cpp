@@ -788,8 +788,42 @@ void RowBook::NotePinned(std::string_view result)
         && result.find("show them all") == std::string_view::npos)
         return;
 
+    // Said in the heading of a list ("Items that need Revered ... show every one:"), it covers that
+    // list only: what follows under another heading (the kills that give standing) is not part of it.
+    std::size_t from = 0;
+    std::size_t to = result.size();
+    for (std::string_view const phrase : { std::string_view("show all of them, in this order"),
+                                           std::string_view("show every one"), std::string_view("show them all") })
+    {
+        std::size_t const at = result.find(phrase);
+        if (at == std::string_view::npos)
+            continue;
+
+        std::size_t const lineEnd = std::min(result.find('\n', at), result.size());
+        std::string_view const line = Trimmed(result.substr(at, lineEnd - at));
+        if (line.empty() || line.back() != ':')
+            break;
+
+        from = lineEnd;
+        for (std::size_t start = lineEnd + 1; start < result.size();)
+        {
+            std::size_t const end = std::min(result.find('\n', start), result.size());
+            std::string_view const next = Trimmed(result.substr(start, end - start));
+            if (!next.empty() && next.back() == ':' && next.find(RowTag) == std::string_view::npos)
+            {
+                to = start;
+                break;
+            }
+
+            start = end + 1;
+        }
+
+        break;
+    }
+
     std::vector<std::size_t> group;
-    for (std::size_t tag = result.find(RowTag); tag != std::string_view::npos; tag = result.find(RowTag, tag + 1))
+    for (std::size_t tag = result.find(RowTag, from); tag != std::string_view::npos && tag < to;
+         tag = result.find(RowTag, tag + 1))
     {
         std::size_t number = 0;
         std::size_t length = 0;
@@ -951,7 +985,8 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
     return out;
 }
 
-std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked)
+std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked, std::size_t total,
+    bool countable)
 {
     // A section is opened by a line without a handle that ends in a colon; only sections that
     // hold entries count.
@@ -984,14 +1019,33 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     std::string out;
     std::size_t shown = 0;
     std::size_t hidden = 0;
+    std::size_t hiddenHere = 0; // in the section being read
     std::vector<std::size_t> kept;
+
+    // Each section is a list of its own: an answer that shows all of one says how many more that
+    // one has, not what the other sections hold.
+    auto const closeSection = [&]()
+    {
+        // The lookup's own total counts what it did not list at all and leaves out entries of
+        // another kind at the end of the list (the known flight points after the missing ones).
+        std::size_t const more = total && sections <= 1 ? (total > kept.size() ? total - kept.size() : 0) : hiddenHere;
+        if (countable && more && hiddenHere)
+            rows.NoteCut(kept, more);
+
+        kept.clear();
+        hiddenHere = 0;
+    };
+
     for (std::size_t start = 0; start < result.size();)
     {
         std::size_t const end = std::min(result.find('\n', start), result.size());
         std::string_view const line = std::string_view(result).substr(start, end - start);
         start = end + 1;
         if (opensSection(line))
+        {
+            closeSection();
             shown = 0;
+        }
 
         std::size_t const tag = line.rfind(RowTag);
         if (tag != std::string_view::npos && ++shown > max)
@@ -1012,6 +1066,7 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
             }
 
             ++hidden;
+            ++hiddenHere;
             continue;
         }
 
@@ -1027,8 +1082,7 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         out += '\n';
     }
 
-    if (hidden)
-        rows.NoteCut(std::move(kept), hidden);
+    closeSection();
 
     if (hidden)
         out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + " of the entries above have no code"
@@ -1889,6 +1943,16 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             "two things at one place are two entries, the same row twice is one");
     }
     {
+        RowBook headed;
+        std::string list = "Rewards (2). These are all of them: show every one:\n";
+        list += "- a" + headed.Add("[[item:1]]") + "\n- b" + headed.Add("[[item:2]]") + "\n";
+        list += "Kills that give standing:\n- c" + headed.Add("[[npc:3]]") + "\n";
+        headed.NotePinned(list);
+        expect(headed.Pinned().size() == 1 && headed.Pinned().front().size() == 2,
+            "a list pinned in its heading does not take in the list under the next heading");
+    }
+
+    {
         RowBook pinned;
         std::string const list = "These are all of them: show every one:\n- a" + pinned.Add("[[item:1]]") + "\n- b"
             + pinned.Add("[[item:2]]") + "\n- c" + pinned.Add("[[item:3]]") + "\n";
@@ -1994,6 +2058,21 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(ranked.HiddenBehind({ 1, 2, 3 }) == 2 && ranked.HiddenBehind({ 1, 3 }) == 0,
         "a cut list shown whole says how many more exist; a pick from it does not");
     expect(ExpandRows("R4", ranked).empty(), "a withdrawn handle shows nothing");
+    {
+        RowBook stated;
+        std::string list;
+        for (int i = 1; i <= 5; ++i)
+            list += "- entry " + std::to_string(i) + stated.Add("row " + std::to_string(i)) + "\n";
+        KeepTopRows(list, 3, stated, true, 40);
+        expect(stated.HiddenBehind({ 1, 2, 3 }) == 37, "the lookup's own total decides how many more exist");
+
+        RowBook mixed;
+        list.clear();
+        for (int i = 1; i <= 5; ++i)
+            list += "- entry " + std::to_string(i) + mixed.Add("row " + std::to_string(i)) + "\n";
+        KeepTopRows(list, 3, mixed, true, 0, false);
+        expect(mixed.HiddenBehind({ 1, 2, 3 }) == 0, "a cut list of mixed kinds gets no count");
+    }
 
     // A result in sections keeps the first entries of each, not only those of the first section.
     RowBook sectioned;
@@ -2015,6 +2094,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(perBoss.find("(3 of the entries above have no code") != std::string::npos,
         "the note counts what every section lost");
     expect(sectioned.Find(14) && !sectioned.Find(15), "rows cut from a later section cannot be used");
+    expect(sectioned.HiddenBehind({ 1, 2, 3, 4 }) == 1 && sectioned.HiddenBehind({ 1, 2, 3, 4, 6, 7, 8, 9 }) == 2,
+        "each section is counted on its own");
 
     // A replay holds its recorded rows back until a result that carries them is handed out.
     RowBook recorded;

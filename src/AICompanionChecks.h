@@ -147,7 +147,11 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
 // A result in sections (a line without a handle that ends in a colon starts one: each boss of a
 // dungeon, herbs and ore) keeps the first entries of every section, fewer of each the more
 // sections there are. `ranked` says the list is best first, for the wording of the note.
-std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked = true);
+// `total` is how many entries of the kind asked about the lookup says exist (0: not stated, the
+// entries in the result are counted); `countable` false marks a list of mixed kinds, whose cut is
+// not turned into a number.
+std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked = true,
+    std::size_t total = 0, bool countable = true);
 
 // Puts the rows in place of the handles in a piece of the model's answer (complete lines).
 // "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
