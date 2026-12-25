@@ -650,10 +650,36 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
         // A row that starts with plain words ("minimum level 35") lends those words instead: the
         // handle itself must never reach the player.
         std::string_view link = row ? RowLink(*row) : std::string_view();
+        // A row that starts with what to do ("Walk to", "Fly from", "to"): the place or the thing it names
+        // stands for it in a sentence. Its first words gave "Walk to is nearest" and "to is one flight".
+        if (row && link.empty())
+            for (std::size_t at = row->find("[["); at != std::string::npos; at = row->find("[[", at + 2))
+            {
+                std::size_t const close = row->find("]]", at);
+                if (close == std::string::npos)
+                    break;
+
+                std::string_view const marker = std::string_view(*row).substr(at, close + 2 - at);
+                bool const style = StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:")
+                    || StartsWith(marker, "[[warn:") || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:");
+                if (!style)
+                {
+                    link = marker;
+                    break;
+                }
+            }
+
         if (row && link.empty())
             if (std::string_view const words = Trimmed(std::string_view(*row).substr(0, row->find("  ")));
                 words.find("[[") == std::string_view::npos)
                 link = words;
+
+        // A verdict row begins with a tag ("[[dim:for the Alliance]]"): in a sentence its words stand for
+        // it, not the tag itself.
+        for (std::string_view const style : { std::string_view("[[dim:"), std::string_view("[[good:"),
+                                              std::string_view("[[warn:"), std::string_view("[[bad:") })
+            if (StartsWith(link, style) && link.size() > style.size() + 2)
+                link = link.substr(style.size(), link.size() - style.size() - 2);
 
         if (link.empty())
         {
@@ -839,7 +865,7 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
                 for (std::size_t const lead : section.Leads)
                 {
                     _aloneLeads[lookup].push_back(_leads.size());
-                    _leads.push_back({ lead, _lookupRows[lookup] });
+                    _leads.push_back({ lead, _lookupRows[lookup], true });
                 }
 
         return;
@@ -847,7 +873,7 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
 
     for (Section const& section : sections)
         for (std::size_t const lead : section.Leads)
-            _leads.push_back({ lead, section.Others.empty() ? all : section.Others });
+            _leads.push_back({ lead, section.Others.empty() ? all : section.Others, false });
 
     if (!lookup.empty())
     {
@@ -922,6 +948,18 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
 
     // The verdict rows are tracked after the pinned groups.
     done.resize(groups.size() + leads.size(), false);
+    // A verdict that is all its lookup found goes first, before anything the model wrote: as a row the
+    // model had to choose, "nothing in this city is worth fighting" was left out and only zones were shown.
+    std::string front;
+    for (std::size_t l = 0; l < leads.size(); ++l)
+        if (leads[l].Alone && !done[groups.size() + l] && rows.Find(leads[l].Row))
+        {
+            done[groups.size() + l] = true;
+            front += "R" + std::to_string(leads[l].Row) + "\n";
+            if (filled)
+                ++*filled;
+        }
+
     auto const groupOf = [&groups](std::size_t number) -> std::size_t
     {
         for (std::size_t g = 0; g < groups.size(); ++g)
@@ -931,7 +969,7 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
         return groups.size();
     };
 
-    std::string out;
+    std::string out = front;
     for (std::size_t start = 0; start < text.size();)
     {
         std::size_t const end = std::min(text.find('\n', start), text.size());
@@ -993,9 +1031,16 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
         }
 
         // A row of a lookup whose verdict has a row of its own: the verdict goes in front, once.
+        bool verdictAgain = false;
         if (entry)
             for (std::size_t l = 0; l < leads.size(); ++l)
             {
+                // The verdict row written a second time, with a note ("R1: these serve the Horde; R2 is in
+                // Undercity"): it is shown already, so the note stands as the sentence it is. As an entry
+                // with a note it was shown twice and its note cut short.
+                if (done[groups.size() + l] && number == leads[l].Row)
+                    verdictAgain = true;
+
                 if (done[groups.size() + l])
                     continue;
 
@@ -1010,6 +1055,41 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
                         ++*filled;
                 }
             }
+
+        if (verdictAgain)
+        {
+            // What follows the verdict's handle, past any further verdict handles ("R1 and R7: you have learned
+            // neither"): those rows are shown already, and as words in the note they read "and Herbalism not
+            // learned: you have not learned Herbalism".
+            std::string_view note = rest.substr(length);
+            for (;;)
+            {
+                while (!note.empty() && (note.front() == ':' || note.front() == ' ' || note.front() == ',' || note.front() == ';'
+                                         || note.front() == '-' || note.front() == '*' || note.front() == ']' || note.front() == '.'))
+                    note.remove_prefix(1);
+
+                std::string_view next = note;
+                if (StartsWith(next, "and "))
+                    next.remove_prefix(4);
+
+                std::size_t other = 0;
+                std::size_t otherLength = 0;
+                if (!ReadHandle(next, other, otherLength)
+                    || std::none_of(leads.begin(), leads.end(), [other](RowBook::Lead const& lead) { return lead.Row == other; }))
+                    break;
+
+                note = next.substr(otherLength);
+            }
+
+            if (!note.empty())
+            {
+                out.append(note);
+                if (hadBreak)
+                    out += '\n';
+            }
+
+            continue;
+        }
 
         std::size_t const group = entry ? groupOf(number) : groups.size();
         if (group == groups.size())
@@ -1164,6 +1244,10 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         std::size_t const more = total && sections <= 1 ? (total > kept.size() ? total - kept.size() : 0) : hiddenHere;
         if (countable && more && hiddenHere)
             rows.NoteCut(kept, more);
+        // A list short enough to keep whole: an answer that shows a good part of it and not all still says
+        // how many it left out (five of eight quests in the log, with no word about the other three).
+        else if (countable && !hiddenHere && kept.size() >= 4)
+            rows.NoteCut(kept, more);
 
         kept.clear();
         hiddenHere = 0;
@@ -1227,9 +1311,9 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     closeSection();
 
     if (hidden)
-        out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + " of the entries above have no code"
+        out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + " of the entries above have no handle"
             + (ranked && sections <= 1 ? ": they rank lower" : "")
-            + ". Only entries with a code can be shown as entries; the others may be counted or named in the sentence."
+            + ". Only entries with a handle can be shown as entries; the others may be counted or named in the sentence."
             + (hidden > MaxHiddenLinesKept ? " " + std::to_string(hidden - MaxHiddenLinesKept) + " more are not listed."
                                            : std::string())
             + ")\n";
@@ -2194,7 +2278,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     std::string const kept = KeepTopRows(listing, 3, ranked);
     expect(kept.find("entry 3" + std::string(RowTag)) != std::string::npos
         && kept.find("entry 4\n") != std::string::npos && kept.find("entry 4" + std::string(RowTag)) == std::string::npos
-        && kept.find("(2 of the entries above have no code") != std::string::npos,
+        && kept.find("(2 of the entries above have no handle") != std::string::npos,
         "only the top entries keep their code; the rest stay as text");
     expect(ranked.Find(3) && !ranked.Find(4) && !ranked.Find(5), "rows that were not shown cannot be used");
     expect(ranked.HiddenBehind({ 1, 2, 3 }) == 2 && ranked.HiddenBehind({ 1, 3 }) == 0,
@@ -2233,6 +2317,12 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(FillPinned("R3\nR2\n", led, shownLeads) == "R1\nR3\nR2\n", "a verdict row goes in front of its lookup's rows");
         std::vector<bool> ownLead;
         expect(FillPinned("R1\nR2\n", led, ownLead) == "R1\nR2\n", "a verdict row the model showed is not added again");
+        std::vector<bool> twice;
+        expect(FillPinned("R1\nR2\nR1: fine, R2 is the pick.\n", led, twice) == "R1\nR2\nfine, R2 is the pick.\n",
+            "a verdict row written again with a note leaves the note as a sentence");
+        std::vector<bool> both;
+        expect(FillPinned("R1\nR2\nR1 and R1: neither is learned.\n", led, both) == "R1\nR2\nneither is learned.\n",
+            "further verdict handles in front of that note are dropped with it");
 
         RowBook skills;
         std::string const gather = "Mining (does not have it):\nVerdict (worked out by the server): not learned."
@@ -2250,6 +2340,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         std::vector<bool> zoneLeads;
         expect(FillPinned("R2\n", zone, zoneLeads) == "R1\nR2\n",
             "a result that is only a verdict goes with the rows of the same kind of lookup");
+
+        RowBook way;
+        way.Add("Walk to  [[loc:1:2:3:Stormwind City]]  [[warn:flight master not discovered]]");
+        way.Add("minimum level 35  [[dim:or higher]]");
+        expect(ExpandRows("R1 is nearest.", way) == "[[loc:1:2:3:Stormwind City]] is nearest."
+            && ExpandRows("It needs R2.", way) == "It needs minimum level 35.",
+            "a row that starts with an action is named in a sentence by the place it leads to");
 
         RowBook mixed;
         list.clear();
@@ -2276,7 +2373,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         && perBoss.find("drop 3.4" + std::string(RowTag)) != std::string::npos
         && perBoss.find("drop 3.5" + std::string(RowTag)) == std::string::npos,
         "three sections share twice the limit: four entries with a code each, the fifth as text");
-    expect(perBoss.find("(3 of the entries above have no code") != std::string::npos,
+    expect(perBoss.find("(3 of the entries above have no handle") != std::string::npos,
         "the note counts what every section lost");
     expect(sectioned.Find(14) && !sectioned.Find(15), "rows cut from a later section cannot be used");
     expect(sectioned.HiddenBehind({ 1, 2, 3, 4 }) == 1 && sectioned.HiddenBehind({ 1, 2, 3, 4, 6, 7, 8, 9 }) == 2,

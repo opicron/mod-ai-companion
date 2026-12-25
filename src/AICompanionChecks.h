@@ -108,6 +108,9 @@ public:
     {
         std::size_t              Row = 0;
         std::vector<std::size_t> Members;
+        // The verdict is all its lookup result holds ("nothing here is near your level"): it is the
+        // answer of that lookup, and the server shows it at the top of the answer whatever else is shown.
+        bool                     Alone = false;
     };
     // `lookup` names the kind of lookup the result came from: a result that holds nothing but a verdict
     // ("nothing for Mining in this zone") stands over the rows of the other results of that same kind in

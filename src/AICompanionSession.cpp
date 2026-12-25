@@ -532,6 +532,11 @@ void AddUnderEntries(std::string& text, std::string const& line)
         && text.find_first_not_of("\n ", lastEntryEnd) != std::string::npos;
     if (!sentenceAfter)
     {
+        // Directly under the last entry: a blank line between them detached the count from its list.
+        if (lastEntryEnd != std::string::npos)
+            while (text.size() > 1 && text.back() == '\n' && text[text.size() - 2] == '\n')
+                text.pop_back();
+
         text += line;
         return;
     }
@@ -595,7 +600,7 @@ void RunJob(Job& job)
         "description":"Give the final answer to the player. Call it once, when you have what you need; the player sees nothing else you write.",
         "parameters":{"type":"object","properties":{
             "show":{"type":"array","items":{"type":"string"},"description":"The codes of the entries to show, in order, for example [\"R1\",\"R2\"]. Empty when the answer is not a list."},
-            "sentence":{"type":"string","description":"For a list: one closing sentence of at most 14 words with the verdict, or empty when one entry says it all. Without a list: the answer in one or two short sentences. A code may be used inside it: R4 is the best pick."}},
+            "sentence":{"type":"string","description":"For a list: one closing sentence of at most 14 words with the verdict, or empty when one entry says it all. Without a list: the answer in one or two short sentences. A code may be used inside it: R4 is the best pick. Never write nearest, closest, only, cheapest or fastest unless a lookup result says exactly that about that entry; distances and prices are already on the entries."}},
             "required":["show","sentence"]}}})", nullptr, false);
     nlohmann::json formTools = tools;
     if (formTools.is_array())
