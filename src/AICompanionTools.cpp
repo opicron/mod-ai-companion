@@ -11649,6 +11649,27 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             std::string From;
             std::string Verb;
             std::string Note;
+            float Walk = 0.0f;              // yards on foot at the end of this part; shown in the place's tooltip
+            char const* WalkWay = "";
+        };
+        // The place a part ends at when its last stretch is walked: the walk's length rides in the link, for
+        // its tooltip. (No distance is written into a row.)
+        auto const walkPlace = [&](SpawnPoint const& point, std::string const& name, Hop const& part)
+        {
+            if (part.Walk <= 0.0f)
+                return stepPlace(point, name);
+
+            uint32 zoneId = 0;
+            uint32 areaId = 0;
+            sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, point.Map, point.X, point.Y, point.Z);
+            SurroundingZone(point.Map, point.X, point.Y, zoneId);
+            // "Stormwind City (Stormwind Harbor)" -> "Stormwind Harbor": the distance takes part of the room.
+            std::string part1 = name;
+            if (std::size_t const open = part1.find(" ("); open != std::string::npos && part1.back() == ')')
+                part1 = part1.substr(open + 2, part1.size() - open - 3);
+
+            std::string const way = NearbyPlace(zoneId, areaId, point.X, point.Y, part.Walk, part.WalkWay, part1);
+            return way.empty() ? stepPlace(point, name) : way;
         };
         auto const hop = [&](SpawnPoint const& from, SpawnPoint const& to) -> Hop
         {
@@ -11794,8 +11815,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                              undiscoveredThere ? "its own flight point is not discovered"
                                                : "no flight point stands nearer to it: nothing is left to discover there"),
                          from1, "fly to " + town + ", then on foot to",
-                         undiscoveredThere ? Warn("its flight point is not discovered")
-                                           : Dim(Acore::StringFormat("{:.0f} yd on foot", bestAway)) };
+                         undiscoveredThere ? Warn("its flight point is not discovered") : std::string(),
+                         bestAway, CompassDirection(to.X - best->x, to.Y - best->y) };
             }
 
             return walk;
@@ -11818,7 +11839,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 Hop const there = hop(at, leg->From);
                 std::string const startsAt = there.From.empty() ? hereName : there.From;
                 out += Acore::StringFormat("- from {} to {}: {}{}\n", startsAt, leg->FromLabel, there.Text,
-                    DisplayRow(Parts({ "From " + startsAt, there.Verb, stepPlace(leg->From, fromTown), there.Note })));
+                    DisplayRow(Parts({ "From " + startsAt, there.Verb, walkPlace(leg->From, fromTown, there), there.Note })));
             }
 
             // A place the game only lets in from a certain level (set on this server or not at all).
@@ -11851,7 +11872,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             std::string const startsAt = !last.From.empty() ? last.From
                 : ToLower(hereName) == ToLower(goalName) ? std::string("the landing") : hereName;
             out += Acore::StringFormat("- from {} on to {}: {}{}\n", startsAt, target->name[LOCALE_enUS], last.Text,
-                DisplayRow(Parts({ "From " + startsAt, last.Verb, stepPlace(goal, goalName), last.Note })));
+                DisplayRow(Parts({ "From " + startsAt, last.Verb, walkPlace(goal, goalName, last), last.Note })));
         }
 
         out += OnwardPortal(goal, to);

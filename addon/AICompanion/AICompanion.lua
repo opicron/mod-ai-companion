@@ -101,6 +101,8 @@ local dungeonInfo = {}
 -- Group member links, by character name, and zone names of location links, by zone id.
 local memberInfo = {}
 local placeNames = {}
+-- How far a place link is from where the row says the walk starts, by "zone:x:y": shown in its tooltip.
+local placeDistance = {}
 -- Where the thing behind a link stands, when the server sent that with the row: link key
 -- ("aicnpc:5411", "quest:2605") -> { zone, x, y, distance, area }. A click sets the waypoint from it.
 local wayInfo = {}
@@ -281,6 +283,9 @@ local function LooseWaypoint()
     pendingWay, trimNext = nil, nil
     if not way or (tonumber(way.x) == 0 and tonumber(way.y) == 0) then
         return ""
+    end
+    if way.distance and way.distance ~= "" then
+        placeDistance[way.zone .. ":" .. way.x .. ":" .. way.y] = way.distance
     end
     return "  " .. COLOR_PLACE .. "|Haicloc:" .. way.zone .. ":" .. way.x .. ":" .. way.y .. ":|h["
         .. (way.area ~= "" and Sanitize(way.area) or "map") .. "]|h|r"
@@ -669,6 +674,11 @@ local function OnLinkEnter(self, link)
     elseif placeX then
         GameTooltip:AddLine(placeNames[placeZoneId] or "Map location", 1, 1, 1)
         GameTooltip:AddLine(placeX .. ", " .. placeY, 0.4, 0.8, 1)
+        local away = placeDistance[placeZoneId .. ":" .. placeX .. ":" .. placeY]
+        if away then
+            local yards, direction = away:match("^(%d+) yd ?(.*)$")
+            GameTooltip:AddLine(yards and (yards .. " yards " .. direction) or away, 1, 1, 1)
+        end
         if WaypointAddon() then
             GameTooltip:AddLine("Click for a waypoint", 0.5, 1, 0.5)
         end
