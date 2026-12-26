@@ -1636,10 +1636,7 @@ local function CreateUI()
     grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
     grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
     grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
-    grip:SetScript("OnMouseDown", function()
-        frame:StartSizing("BOTTOMRIGHT")
-    end)
-    grip:SetScript("OnMouseUp", function()
+    local function SizingDone()
         frame:StopMovingOrSizing()
         frame:SetUserPlaced(false)
         db.width = math.floor(frame:GetWidth() / 10 + 0.5) * 10
@@ -1647,7 +1644,47 @@ local function CreateUI()
         local point, _, relPoint, x, y = frame:GetPoint(1)
         db.pos = { point, relPoint, x, y }
         ApplySettings()
+    end
+    grip:SetScript("OnMouseDown", function()
+        frame:StartSizing("BOTTOMRIGHT")
     end)
+    grip:SetScript("OnMouseUp", SizingDone)
+
+    -- Every border and corner resizes too: an unseen strip along each edge and a square in each
+    -- corner, above the panel's other parts so the edge is theirs. The grip keeps its place on top
+    -- of the bottom right square.
+    local EDGE, CORNER = 6, 10
+    local function SizeHandle(side, width, height, point, relPoint, point2, relPoint2)
+        local handle = CreateFrame("Frame", nil, frame)
+        handle:SetFrameLevel(frame:GetFrameLevel() + 20)
+        if width then
+            handle:SetWidth(width)
+        end
+        if height then
+            handle:SetHeight(height)
+        end
+        handle:SetPoint(point, frame, relPoint, 0, 0)
+        if point2 then
+            handle:SetPoint(point2, frame, relPoint2, 0, 0)
+        end
+        handle:EnableMouse(true)
+        handle:SetScript("OnMouseDown", function()
+            frame:StartSizing(side)
+        end)
+        handle:SetScript("OnMouseUp", SizingDone)
+        return handle
+    end
+    -- Edges: between the corners.
+    local top = SizeHandle("TOP", nil, EDGE, "TOPLEFT", "TOPLEFT", "TOPRIGHT", "TOPRIGHT")
+    local bottom = SizeHandle("BOTTOM", nil, EDGE, "BOTTOMLEFT", "BOTTOMLEFT", "BOTTOMRIGHT", "BOTTOMRIGHT")
+    local left = SizeHandle("LEFT", EDGE, nil, "TOPLEFT", "TOPLEFT", "BOTTOMLEFT", "BOTTOMLEFT")
+    local right = SizeHandle("RIGHT", EDGE, nil, "TOPRIGHT", "TOPRIGHT", "BOTTOMRIGHT", "BOTTOMRIGHT")
+    -- Corners: made after the edges and one level higher, so a corner wins where they overlap.
+    for _, corner in ipairs({ "TOPLEFT", "TOPRIGHT", "BOTTOMLEFT", "BOTTOMRIGHT" }) do
+        local handle = SizeHandle(corner, CORNER, CORNER, corner, corner)
+        handle:SetFrameLevel(top:GetFrameLevel() + 1)
+    end
+    grip:SetFrameLevel(top:GetFrameLevel() + 2)
 
     button = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     button:SetWidth(56)

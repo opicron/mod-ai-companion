@@ -83,8 +83,15 @@ public:
     // Withdraws a row the model is not shown after all.
     void Hide(std::size_t number);
 
+    // Takes one part out of every row after the first `from`: a tag that a verdict row of the same lookup
+    // already says for all of them ("not an upgrade" on every row under "none of these is an upgrade").
+    void DropPart(std::size_t from, std::string_view part);
+
     // The line of a handle that was given out and not withdrawn, or nullptr.
     std::string const* Find(std::size_t number) const;
+    // Whether a line of the answer is one of the rows, word for word: a row written as a sentence has
+    // no double space to tell it from a sentence of the model's.
+    bool Has(std::string_view line) const;
 
     // A replay loads the rows of recorded lookups before any of them is asked for. They are held
     // back, and a handle starts to work when a lookup result that carries it is handed to the model.
@@ -130,6 +137,12 @@ public:
     // How many more entries exist than the answer shows, over the cut lists the answer lists from: a list
     // shown whole (every kept entry) or in part (three or more of them; one or two entries are a pick, not a list).
     std::size_t HiddenBehind(std::vector<std::size_t> const& listed) const;
+    // How many cut lists that count comes from: with two or more (quests and gear in one answer) the line
+    // says so, since one bare count under the last row read as belonging to that row's list alone.
+    std::size_t ListsBehind(std::vector<std::size_t> const& listed) const;
+    // The same list by list: how many entries each cut list hides, with the rows of it the answer shows. The
+    // count then goes directly under those rows ("66 more not shown" for the quests stood under the gear rows).
+    std::vector<std::pair<std::size_t, std::vector<std::size_t>>> CountsBehind(std::vector<std::size_t> const& listed) const;
 
     // Every row in handle order, a withdrawn one as an empty string: for saving a question and
     // loading it again.

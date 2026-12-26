@@ -508,10 +508,23 @@ void Note(Job& job, Config const& config, std::string text)
 // Puts the server's "(N more not shown)" line where it belongs: directly under the last entry, before
 // a sentence that follows the entries. After the sentence it read as "more of what the sentence says".
 // With no entry in the text (they were sent on already), it goes at the end as before.
-void AddUnderEntries(std::string& text, std::string const& line)
+void AddUnderEntries(std::string& text, std::string const& line, bool atEnd = false)
 {
     if (line.empty())
         return;
+
+    // With rows the sentence stands above the entries, so the last line is an entry.
+    if (atEnd)
+    {
+        while (text.size() > 1 && text.back() == '\n' && text[text.size() - 2] == '\n')
+            text.pop_back();
+
+        if (!text.empty() && text.back() != '\n')
+            text += '\n';
+
+        text += line;
+        return;
+    }
 
     std::size_t lastEntryEnd = std::string::npos;
     for (std::size_t start = 0; start < text.size();)
@@ -600,7 +613,7 @@ void RunJob(Job& job)
         "description":"Give the final answer to the player. Call it once, when you have what you need; the player sees nothing else you write.",
         "parameters":{"type":"object","properties":{
             "show":{"type":"array","items":{"type":"string"},"description":"The codes of the entries to show, in order, for example [\"R1\",\"R2\"]. Empty when the answer is not a list."},
-            "sentence":{"type":"string","description":"For a list: one closing sentence of at most 14 words with the verdict, or empty when one entry says it all. Without a list: the answer in one or two short sentences. A code may be used inside it: R4 is the best pick. Never write nearest, closest, only, cheapest or fastest unless a lookup result says exactly that about that entry; distances and prices are already on the entries."}},
+            "sentence":{"type":"string","description":"For a list: one sentence of at most 20 words that answers the question; it is shown above the entries. Empty when one entry says it all or when an entry already states the verdict. Without a list: the answer in one or two short sentences. A code may be used inside it: R4 is the best pick. Never write nearest, closest, only, cheapest or fastest unless a lookup result says exactly that about that entry; distances and prices are already on the entries."}},
             "required":["show","sentence"]}}})", nullptr, false);
     nlohmann::json formTools = tools;
     if (formTools.is_array())
@@ -617,6 +630,36 @@ void RunJob(Job& job)
     // A model that reasons first spends reply tokens on it, so it gets more of them.
     uint32 maxTokens = config.maxTokens + (config.thinking ? config.thinkingTokens : 0);
     Clock::time_point const deadline = Clock::now() + std::chrono::seconds(config.deadlineSeconds);
+
+    // Some model servers reuse an earlier prompt only when the new one matches it almost to its end (measured
+    // on a vLLM build whose cache keeps the tail of each request: every question's first call was computed
+    // from nothing, 5.3 s for 8,200 tokens, though its first 7,170 tokens never change). A request that holds
+    // only that unchanging start (the tool definitions and the instructions) and asks for one token makes the
+    // start the end of a recent request; the first real call then reuses it (1.3 s). It costs a tenth of a
+    // second when the server still has it and no more than the first call would have cost when it does not.
+    if (config.primeCache && job.Messages.is_array() && !job.Messages.empty())
+    {
+        nlohmann::json primer = {
+            { "model", config.model },
+            { "messages", nlohmann::json::array({ job.Messages[0], { { "role", "user" }, { "content", "." } } }) },
+            { "stream", true },
+            { "max_tokens", 1 },
+            { "temperature", config.temperature }
+        };
+        if (job.Style.Form && formTools.is_array())
+            primer["tools"] = formTools;
+        else if (tools.is_array())
+            primer["tools"] = tools;
+
+        StreamSink unseen;
+        unseen.Hold = true;
+        Clock::time_point const began = Clock::now();
+        StreamResult const primed = StreamChat(config, primer, unseen, std::min<uint32>(config.timeoutSeconds, 15), 15);
+        if (config.debug)
+            LOG_INFO("module", "mod-ai-companion: primed the model server's cache for {} in {:.2f} s{}", job.Character,
+                std::chrono::duration<double>(Clock::now() - began).count(),
+                primed.Error.empty() ? "" : " (failed: " + primed.Error + ")");
+    }
 
     for (uint32 round = 0; round < MaxRounds; ++round)
     {
@@ -1091,7 +1134,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             // Whether any lookup of this answer came with the server's own conclusion.
             // (A plain "Facts" line of distances does not count: sentences kept on it still claimed
             // "fits your level" and the like.)
-            job.ServerVerdict = job.ServerVerdict || call.View.find("Verdict (worked out by the server)") != std::string::npos;
+            // The details of the one quest asked about count too: the sentence after them is the explanation.
+            job.ServerVerdict = job.ServerVerdict || call.View.find("Verdict (worked out by the server)") != std::string::npos
+                || call.View.find("Explain (the server's data on this one ") != std::string::npos;
         }
 
         if (job.Eval)
@@ -1259,7 +1304,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     // Links and the line rules (duplicate entries, repeated names) work on whole lines, so the answer
     // goes out line by line: everything up to the last line break, and the rest once it is complete.
     std::size_t const lineEnd = session.Raw.rfind('\n');
-    std::size_t const ready = done ? session.Raw.size() : lineEnd == std::string::npos ? 0 : lineEnd + 1;
+    // With rows the answer goes out whole, when it is over: the model's sentence is written last and shown
+    // first, above the entries, so nothing can be sent before it is there.
+    std::size_t const ready = done ? session.Raw.size() : job.Style.Rows || lineEnd == std::string::npos ? 0 : lineEnd + 1;
 
     // With rows, what the model says before its answer (its plan, a draft) is held back and dropped:
     // nothing goes out until the first entry arrives or the answer is over.
@@ -1304,7 +1351,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             std::size_t filled = 0;
             text = FillPinned(text, job.Rows, job.PinnedDone, &filled);
             if (filled)
-                job.Tidy.Allow(std::min(filled, MaxPinnedEntries));
+                // Two more than the group: a verdict row the server puts in front of it is an entry too (a
+                // vendor's twelve wares under its "sells 12 items" row came out as eleven).
+                job.Tidy.Allow(std::min(filled, MaxPinnedEntries) + 2);
         }
 
         std::string const piece = job.Style.Rows
@@ -1314,9 +1363,28 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         std::size_t linked = 0;
         std::string tidy = CollapseEcho(Linkify(piece, session.Links, true, linked, &job.Tidy));
 
+        // Whether the answer ends with a sentence of the model's under its entries. A row written as a
+        // sentence ("[Nergal] sells [Roasted Quail], 40s for 5.") is told from it by the row book, not by
+        // its spacing.
+        bool modelSentence = false;
+        bool sentenceDropped = false;
+        if (job.Style.Rows)
+        {
+            std::string_view all = piece;
+            while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
+                all.remove_suffix(1);
+
+            if (std::size_t const lastBreak = all.rfind('\n'); lastBreak != std::string_view::npos)
+            {
+                std::string_view const last = all.substr(lastBreak + 1);
+                modelSentence = !last.empty() && !job.Rows.Has(last) && last.find("  [[") == std::string_view::npos
+                    && !(last.front() == '(' && last.back() == ')');
+            }
+        }
+
         // One entry was shown and the answer ends with a sentence that only says the entry again:
         // the entry is the answer. (With several entries the sentence says which one to pick.)
-        if (done && job.Style.Rows && job.Listed.size() == 1)
+        if (done && modelSentence && job.Listed.size() == 1)
         {
             std::string const all = session.Shown + tidy;
             std::size_t const rowEnd = all.find('\n');
@@ -1328,6 +1396,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                     && OnlyRepeats(PlainAnswer(rest), PlainAnswer(row) + " " + row, job.UserText))
                 {
                     Note(job, config, "closing sentence only repeated the one entry: left out");
+                    sentenceDropped = true;
                     tidy = session.Shown.empty() ? row : std::string();
                 }
             }
@@ -1335,7 +1404,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         // Several entries were shown and the last line says nothing they do not say ("the first is
         // nearest", the entries named again): the entries are the answer.
-        if (done && job.Style.Rows && job.Listed.size() >= 2)
+        if (done && modelSentence && job.Listed.size() >= 2)
         {
             std::string all = session.Shown + tidy;
             while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
@@ -1350,7 +1419,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                     above.pop_back();
 
                 std::size_t const rowStart = above.rfind('\n') == std::string::npos ? 0 : above.rfind('\n') + 1;
-                bool const underRows = above.compare(rowStart, 2, "[[") == 0 && above.find("  [[", rowStart) != std::string::npos;
+                bool const underRows = job.Rows.Has(std::string_view(above).substr(rowStart))
+                    || (above.compare(rowStart, 2, "[[") == 0 && above.find("  [[", rowStart) != std::string::npos);
                 std::size_t const cut = tidy.rfind(rest);
                 // With no conclusion from the server, a sentence after the entries is the model's own
                 // ranking ("is nearest", "fits your level", a district from memory): the judged answers
@@ -1372,11 +1442,108 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 {
                     Note(job, config, unbacked ? "closing sentence had no server verdict behind it: left out"
                                                : "closing sentence only repeated the entries: left out");
+                    sentenceDropped = true;
                     tidy.erase(cut);
                     if (session.Shown.empty())
                         while (!tidy.empty() && tidy.back() == '\n')
                             tidy.pop_back();
                 }
+            }
+        }
+
+        // The last line is a sentence that quotes a verdict row of the server's ("worn gear ok for level 23 says
+        // your gear is fine for level 23", "for an Alliance character is for an Alliance character"): the row is
+        // shown already, and the sentence around its words came out garbled round after round.
+        if (done && modelSentence && !sentenceDropped)
+        {
+            std::string all = session.Shown + tidy;
+            while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
+                all.pop_back();
+
+            std::size_t const lastBreak = all.rfind('\n');
+            std::string const last = lastBreak == std::string::npos ? std::string() : all.substr(lastBreak + 1);
+            std::size_t const cut = last.empty() ? std::string::npos : tidy.rfind(last);
+            if (cut != std::string::npos && last.find("  [[") == std::string::npos && last.compare(0, 2, "[[") != 0)
+            {
+                auto const lowered = [](std::string text)
+                {
+                    std::transform(text.begin(), text.end(), text.begin(),
+                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    return text;
+                };
+                std::string const sentence = lowered(PlainAnswer(last));
+                for (RowBook::Lead const& lead : job.Rows.Leads())
+                {
+                    std::string const* row = job.Rows.Find(lead.Row);
+                    if (!row)
+                        continue;
+
+                    // The words of the row's first part, as a handle written inside a sentence gives them.
+                    std::string const words = lowered(PlainAnswer(row->substr(0, row->find("  "))));
+                    if (words.size() >= 12 && sentence.find(words) != std::string::npos)
+                    {
+                        Note(job, config, "closing sentence quoted a verdict row: left out");
+                        sentenceDropped = true;
+                        tidy.erase(cut);
+                        while (!tidy.empty() && tidy.back() == '\n')
+                            tidy.pop_back();
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        // A sentence that still holds a row code ("R1-R3 are your known recipes"): the codes stand for nothing
+        // the player can see, so the sentence goes.
+        if (done && modelSentence && !sentenceDropped)
+        {
+            std::string all = tidy;
+            while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
+                all.pop_back();
+
+            std::size_t const lastBreak = all.rfind('\n');
+            std::string const last = lastBreak == std::string::npos ? all : all.substr(lastBreak + 1);
+            bool coded = false;
+            for (std::size_t i = 0; i + 1 < last.size() && !coded; ++i)
+                coded = last[i] == 'R' && std::isdigit(static_cast<unsigned char>(last[i + 1]))
+                    && (i == 0 || !std::isalnum(static_cast<unsigned char>(last[i - 1])));
+
+            if (coded)
+                if (std::size_t const cut = tidy.rfind(last); cut != std::string::npos)
+                {
+                    Note(job, config, "the sentence still held row codes: left out");
+                    sentenceDropped = true;
+                    tidy.erase(cut);
+                    while (!tidy.empty() && tidy.back() == '\n')
+                        tidy.pop_back();
+                }
+        }
+
+        // The sentence opens the answer: it says what the entries under it are the detail of. Where the server
+        // wrote the opening itself (a verdict row), the model's is left out.
+        if (done && modelSentence && !sentenceDropped && session.Shown.empty())
+        {
+            while (!tidy.empty() && (tidy.back() == '\n' || tidy.back() == ' '))
+                tidy.pop_back();
+
+            if (std::size_t const lastBreak = tidy.rfind('\n'); lastBreak != std::string::npos)
+            {
+                std::string const sentence = tidy.substr(lastBreak + 1);
+                tidy.erase(lastBreak);
+                while (!tidy.empty() && tidy.back() == '\n')
+                    tidy.pop_back();
+
+                bool opened = false;
+                for (RowBook::Lead const& lead : job.Rows.Leads())
+                    if (std::string const* row = job.Rows.Find(lead.Row);
+                        row && !row->empty() && tidy.find(*row) != std::string::npos)
+                        opened = true;
+
+                if (opened)
+                    Note(job, config, "the server's opening sentence stands: the model's sentence left out");
+                else if (!sentence.empty())
+                    tidy = sentence + "\n" + tidy;
             }
         }
 
@@ -1389,9 +1556,80 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (done && !job.Finished)
     {
         job.Finished = true;
-        std::string const tail = job.Tidy.Finish(job.Style.Rows ? job.Rows.HiddenBehind(job.Listed) : 0);
-        AddUnderEntries(session.Shown, tail);
-        AddUnderEntries(session.Outbox, tail);
+        // Each cut list gets its count directly under its own last row. Where a row of a list cannot be found
+        // in the text, the one count at the end stays.
+        bool placed = false;
+        if (job.Style.Rows)
+        {
+            auto const counts = job.Rows.CountsBehind(job.Listed);
+            std::vector<std::string> lines;
+            {
+                std::string const& text = session.Shown;
+                for (std::size_t start = 0; start <= text.size();)
+                {
+                    std::size_t const end = std::min(text.find('\n', start), text.size());
+                    lines.push_back(text.substr(start, end - start));
+                    start = end + 1;
+                }
+            }
+
+            // For each list the last line of the answer that is one of its rows, counted from the end.
+            std::vector<std::pair<std::size_t, std::size_t>> spots; // lines after it, hidden count
+            std::size_t found = 0;
+            for (auto const& [hidden, rows] : counts)
+            {
+                std::size_t last = lines.size();
+                for (std::size_t i = 0; i < lines.size(); ++i)
+                    for (std::size_t const number : rows)
+                        if (std::string const* row = job.Rows.Find(number); row && *row == lines[i])
+                            last = i;
+
+                if (last >= lines.size())
+                    continue;
+
+                // Two cuts of one list (the same last row) are one count.
+                auto const same = std::find_if(spots.begin(), spots.end(),
+                    [&](std::pair<std::size_t, std::size_t> const& spot) { return spot.first == lines.size() - 1 - last; });
+                if (same != spots.end())
+                    same->second += hidden;
+                else
+                    spots.emplace_back(lines.size() - 1 - last, hidden);
+                ++found;
+            }
+
+            if (!counts.empty() && found == counts.size())
+            {
+                placed = true;
+                // The one farthest from the end first: an insert adds a line only below its own spot, so the
+                // spots nearer the end keep their distance from it.
+                std::sort(spots.rbegin(), spots.rend());
+                auto const insert = [](std::string& text, std::size_t linesAfter, std::string const& line)
+                {
+                    std::size_t at = text.size();
+                    for (std::size_t skipped = 0; skipped < linesAfter && at != std::string::npos && at > 0; ++skipped)
+                        at = text.rfind('\n', at - 1);
+
+                    if (at == std::string::npos)
+                        at = text.size();
+
+                    text.insert(at, "\n" + line);
+                };
+
+                for (auto const& [linesAfter, hidden] : spots)
+                {
+                    std::string const line = Acore::StringFormat("({} more not shown)", hidden);
+                    insert(session.Shown, linesAfter, line);
+                    insert(session.Outbox, linesAfter, line);
+                }
+            }
+        }
+
+        std::string tail = job.Tidy.Finish(job.Style.Rows && !placed ? job.Rows.HiddenBehind(job.Listed) : 0);
+        if (std::size_t const lists = job.Style.Rows && !placed ? job.Rows.ListsBehind(job.Listed) : 0;
+            lists > 1 && tail.size() > 1 && tail.front() == '(')
+            tail = Acore::StringFormat("(over the {} lists above: {}", lists, tail.substr(1));
+        AddUnderEntries(session.Shown, tail, job.Style.Rows);
+        AddUnderEntries(session.Outbox, tail, job.Style.Rows);
         while (!session.Outbox.empty() && session.Outbox.back() == '\n')
             session.Outbox.pop_back();
 

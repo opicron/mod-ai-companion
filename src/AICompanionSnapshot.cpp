@@ -299,6 +299,11 @@ std::string BuildSnapshot(Player* player)
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
     uint8 const cls = player->getClass();
     std::string out;
+    // What changes while a character plays (where it stands, the time, money, quest progress) goes at the
+    // end of the state. The model server reuses a prompt only up to its first changed word, and only when
+    // that is near the prompt's end: with the position in the fifth line, a step to the side made it read
+    // the whole prompt again (a third of the questions of a round).
+    std::string tail;
 
     out += Acore::StringFormat("Name: {}\nRace: {}\nClass: {}\nLevel: {}\n",
         player->GetName(), RaceName(player->getRace()), ClassName(cls), player->GetLevel());
@@ -309,48 +314,7 @@ std::string BuildSnapshot(Player* player)
         TalentTreeName(cls, 0), points[0], TalentTreeName(cls, 1), points[1],
         TalentTreeName(cls, 2), points[2], player->GetFreeTalentPoints());
 
-    std::string const zone = AreaName(player->GetZoneId(), locale);
-    std::string const area = AreaName(player->GetAreaId(), locale);
-    if (!zone.empty())
-    {
-        out += "Location: " + zone;
-        if (!area.empty() && area != zone)
-            out += " (" + area + ")";
-
-        // Map coordinates as the zone map shows them, when the zone has a map.
-        float x = player->GetPositionX();
-        float y = player->GetPositionY();
-        MapToZone(x, y, player->GetZoneId());
-        if (x != player->GetPositionX() && x >= 0.0f && x <= 100.0f && y >= 0.0f && y <= 100.0f)
-            out += Acore::StringFormat(" at {:.1f}, {:.1f}", x, y);
-
-        out += " (this is where the player is right now)\n";
-    }
-
     out += WorldEventsLine();
-
-    if (MapEntry const* map = sMapStore.LookupEntry(player->GetMapId()))
-    {
-        char const* mapName = map->name[locale] && *map->name[locale] ? map->name[locale] : map->name[LOCALE_enUS];
-        // The blood elf and draenei lands are stored on Outland's map: "Map: Outland" for a character
-        // in Silvermoon made the model ask for quests "in Outland".
-        std::string const land = LandOf(map->MapID, player->GetPositionX(), player->GetPositionY());
-        bool const ownName = map->MapID == 530 && land != map->name[LOCALE_enUS];
-        out += Acore::StringFormat("Map: {}{}\n", ownName ? land : mapName ? mapName : "unknown",
-            map->IsRaid() ? " (inside a raid instance)" : map->IsDungeon() ? " (inside a dungeon instance)"
-            : map->IsBattlegroundOrArena() ? " (battleground or arena)" : " (open world)");
-    }
-
-    uint32 const money = player->GetMoney();
-    out += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);
-    out += DurabilityLine(player);
-
-    if (uint32 const nextLevelXp = player->GetUInt32Value(PLAYER_NEXT_LEVEL_XP))
-    {
-        uint32 const xp = player->GetUInt32Value(PLAYER_XP);
-        out += Acore::StringFormat("Experience: {} of {} ({} to go to level {})\n", xp, nextLevelXp,
-            nextLevelXp > xp ? nextLevelXp - xp : 0, player->GetLevel() + 1);
-    }
 
     // Not Player::GetGuildName(): it dereferences a null guild for a character that has none.
     if (Guild const* guild = sGuildMgr->GetGuildById(player->GetGuildId()))
@@ -371,15 +335,6 @@ std::string BuildSnapshot(Player* player)
         player->GetStat(STAT_INTELLECT), player->GetStat(STAT_SPIRIT),
         player->GetTotalAttackPowerValue(BASE_ATTACK), player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_MAGIC),
         player->SpellBaseHealingBonusDone(SPELL_SCHOOL_MASK_MAGIC));
-
-    {
-        time_t const now = GameTime::GetGameTime().count();
-        tm local{};
-        localtime_r(&now, &local);
-        char text[40];
-        if (std::strftime(text, sizeof(text), "%H:%M, %A", &local))
-            out += std::string("Server time: ") + text + "\n";
-    }
 
     out += DescribeGroup(player);
     out += "Equipped gear:\n";
@@ -431,7 +386,7 @@ std::string BuildSnapshot(Player* player)
             player->GetQuestLevel(quest), state);
     }
 
-    out += quests.empty() ? "Quest log: empty\n"
+    tail += quests.empty() ? "Quest log: empty\n"
         : Acore::StringFormat("Quest log ({} quests, {} ready to turn in):\n", questCount,
               readyCount ? std::to_string(readyCount) : std::string("none")) + quests;
 
@@ -459,16 +414,71 @@ std::string BuildSnapshot(Player* player)
     }
 
     out += professions.empty() ? "Professions: none\n" : "Professions:\n" + professions;
-    out += Acore::StringFormat("Free bag slots: {}\n", player->GetFreeInventorySpace());
+    tail += Acore::StringFormat("Free bag slots: {}\n", player->GetFreeInventorySpace());
 
-    // Cut at a line, and say so: half a line reads as a fact.
-    if (out.size() > MaxSnapshotBytes)
+    uint32 const money = player->GetMoney();
+    tail += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);
+    tail += DurabilityLine(player);
+
+    if (uint32 const nextLevelXp = player->GetUInt32Value(PLAYER_NEXT_LEVEL_XP))
     {
-        out.resize(MaxSnapshotBytes);
+        uint32 const xp = player->GetUInt32Value(PLAYER_XP);
+        tail += Acore::StringFormat("Experience: {} of {} ({} to go to level {})\n", xp, nextLevelXp,
+            nextLevelXp > xp ? nextLevelXp - xp : 0, player->GetLevel() + 1);
+    }
+
+    // Where the character is and what time it is change most often: they come last of all.
+    std::string where;
+    if (MapEntry const* map = sMapStore.LookupEntry(player->GetMapId()))
+    {
+        char const* mapName = map->name[locale] && *map->name[locale] ? map->name[locale] : map->name[LOCALE_enUS];
+        // The blood elf and draenei lands are stored on Outland's map: "Map: Outland" for a character
+        // in Silvermoon made the model ask for quests "in Outland".
+        std::string const land = LandOf(map->MapID, player->GetPositionX(), player->GetPositionY());
+        bool const ownName = map->MapID == 530 && land != map->name[LOCALE_enUS];
+        where += Acore::StringFormat("Map: {}{}\n", ownName ? land : mapName ? mapName : "unknown",
+            map->IsRaid() ? " (inside a raid instance)" : map->IsDungeon() ? " (inside a dungeon instance)"
+            : map->IsBattlegroundOrArena() ? " (battleground or arena)" : " (open world)");
+    }
+
+    std::string const zone = AreaName(player->GetZoneId(), locale);
+    std::string const area = AreaName(player->GetAreaId(), locale);
+    if (!zone.empty())
+    {
+        where += "Location: " + zone;
+        if (!area.empty() && area != zone)
+            where += " (" + area + ")";
+
+        // Map coordinates as the zone map shows them, when the zone has a map.
+        float x = player->GetPositionX();
+        float y = player->GetPositionY();
+        MapToZone(x, y, player->GetZoneId());
+        if (x != player->GetPositionX() && x >= 0.0f && x <= 100.0f && y >= 0.0f && y <= 100.0f)
+            where += Acore::StringFormat(" at {:.1f}, {:.1f}", x, y);
+
+        where += " (this is where the player is right now)\n";
+    }
+
+    {
+        time_t const now = GameTime::GetGameTime().count();
+        tm local{};
+        localtime_r(&now, &local);
+        char text[40];
+        if (std::strftime(text, sizeof(text), "%H:%M, %A", &local))
+            where += std::string("Server time: ") + text + "\n";
+    }
+
+    tail += where;
+
+    // Cut at a line, and say so: half a line reads as a fact. The part that changes is kept whole: it
+    // holds where the character is.
+    if (out.size() + tail.size() > MaxSnapshotBytes)
+    {
+        out.resize(MaxSnapshotBytes > tail.size() ? MaxSnapshotBytes - tail.size() : 0);
         out.resize(out.rfind('\n') == std::string::npos ? 0 : out.rfind('\n') + 1);
         out += "(the rest of the character state was left out for length)\n";
     }
 
-    return out;
+    return out + tail;
 }
 }

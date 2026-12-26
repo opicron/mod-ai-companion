@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <set>
 #include "AICompanionChecks.h"
 #include <algorithm>
 #include <array>
@@ -650,6 +651,27 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
         // A row that starts with plain words ("minimum level 35") lends those words instead: the
         // handle itself must never reach the player.
         std::string_view link = row ? RowLink(*row) : std::string_view();
+        // A row that is a whole sentence about several things ("Made with Inscription (skill 235): 1 [Ink],
+        // 1 [Parchment].", "The recipe is taught by the profession's trainers at skill 235."): none of its
+        // links is what the row is about, and its words are a sentence, not a name. In the model's sentence
+        // its code reads as "this" (the whole row there gave "[Ink] is the crafted glyph; The recipe is taught
+        // by... is where its recipe is learned").
+        if (row && link.empty() && !StartsWith(*row, "[[") && !row->empty() && row->back() == '.')
+        {
+            std::size_t links = 0;
+            for (std::size_t at = row->find("[["); at != std::string::npos; at = row->find("[[", at + 2))
+                if (std::string_view const marker = std::string_view(*row).substr(at);
+                    !(StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
+                        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:")))
+                    ++links;
+
+            // "Off hand: [Claw of Celebras] (+318) drops from [Celebras]." is about its first link.
+            std::size_t const first = row->find("[[");
+            bool const labelled = first != std::string::npos && first >= 2 && first < 24 && row->compare(first - 2, 2, ": ") == 0;
+            if (links != 1 && !labelled)
+                link = "this";
+        }
+
         // A row that starts with what to do ("Walk to", "Fly from", "to"): the place or the thing it names
         // stands for it in a sentence. Its first words gave "Walk to is nearest" and "to is one flight".
         if (row && link.empty())
@@ -708,6 +730,39 @@ std::string RowBook::Add(std::string line)
 {
     _rows.push_back(std::move(line));
     return std::string(RowTag) + "R" + std::to_string(_rows.size());
+}
+
+void RowBook::DropPart(std::size_t from, std::string_view part)
+{
+    std::string const piece = "  " + std::string(part);
+    // In a row written as a sentence the part stands behind a comma: ", [part]." or ", [part], more".
+    std::string const clause = ", " + std::string(part);
+    for (std::size_t i = from; i < _rows.size(); ++i)
+    {
+        for (std::size_t at = _rows[i].find(piece); at != std::string::npos; at = _rows[i].find(piece, at))
+            if (at + piece.size() == _rows[i].size() || _rows[i].compare(at + piece.size(), 2, "  ") == 0)
+                _rows[i].erase(at, piece.size());
+            else
+                ++at;
+
+        for (std::size_t at = _rows[i].find(clause); at != std::string::npos; at = _rows[i].find(clause, at))
+            if (at + clause.size() == _rows[i].size() || _rows[i][at + clause.size()] == '.'
+                || _rows[i][at + clause.size()] == ',' || _rows[i][at + clause.size()] == ' ')
+                _rows[i].erase(at, clause.size());
+            else
+                ++at;
+    }
+}
+
+bool RowBook::Has(std::string_view line) const
+{
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\n'))
+        line.remove_suffix(1);
+
+    if (line.empty())
+        return false;
+
+    return std::any_of(_rows.begin(), _rows.end(), [line](std::string const& row) { return row == line; });
 }
 
 void RowBook::Hide(std::size_t number)
@@ -816,6 +871,39 @@ std::size_t RowBook::HiddenBehind(std::vector<std::size_t> const& listed) const
     }
 
     return hidden;
+}
+
+std::size_t RowBook::ListsBehind(std::vector<std::size_t> const& listed) const
+{
+    std::size_t lists = 0;
+    for (Cut const& cut : _cuts)
+    {
+        std::size_t const shown = static_cast<std::size_t>(std::count_if(cut.Kept.begin(), cut.Kept.end(),
+            [&listed](std::size_t number) { return std::find(listed.begin(), listed.end(), number) != listed.end(); }));
+        if (!cut.Kept.empty() && (shown == cut.Kept.size() || shown >= 3) && cut.Hidden + (cut.Kept.size() - shown) > 0)
+            ++lists;
+    }
+
+    return lists;
+}
+
+std::vector<std::pair<std::size_t, std::vector<std::size_t>>> RowBook::CountsBehind(
+    std::vector<std::size_t> const& listed) const
+{
+    std::vector<std::pair<std::size_t, std::vector<std::size_t>>> out;
+    for (Cut const& cut : _cuts)
+    {
+        std::vector<std::size_t> shown;
+        for (std::size_t const number : cut.Kept)
+            if (std::find(listed.begin(), listed.end(), number) != listed.end())
+                shown.push_back(number);
+
+        std::size_t const hidden = cut.Hidden + (cut.Kept.size() - shown.size());
+        if (!cut.Kept.empty() && (shown.size() == cut.Kept.size() || shown.size() >= 3) && hidden > 0)
+            out.emplace_back(hidden, std::move(shown));
+    }
+
+    return out;
 }
 
 void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
@@ -1229,6 +1317,13 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     if (sections > 1)
         max = std::max<std::size_t>(2, std::min(max, 2 * max / sections));
 
+    // A result that says its entries are shown whole keeps a code on every one of them, as far as a group
+    // shown whole may reach: "show every one of the entries below" over seven entries of which six had a
+    // code sent the model into writing codes in a loop until its tokens ran out.
+    for (char const* whole : { "show all of them, in this order", "show every one", "show them all" })
+        if (result.find(whole) != std::string::npos)
+            max = std::max(max, MaxPinnedEntries);
+
     std::string out;
     std::size_t shown = 0;
     std::size_t hidden = 0;
@@ -1499,6 +1594,12 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         bool const entry = ReadEntry(line, rest, number, length);
         if (!entry)
         {
+            // What is left of a code when the model's tokens ran out in the middle of one ("R"), or a code
+            // written with a doubled letter ("RR1"): nothing for the player to read.
+            if (std::string_view const bare = Trimmed(line); !bare.empty() && bare.front() == 'R'
+                && bare.find_first_not_of("R0123456789") == std::string_view::npos)
+                continue;
+
             out += InlineHandles(line, rows, &shown);
             if (hasBreak)
                 out += '\n';
@@ -1676,7 +1777,61 @@ std::string LeadTrimmer::Finish()
         rest = rest.substr(rest.find_first_not_of('\n', gap));
     }
 
-    std::string out(rest);
+    // The same answer written twice, a draft and then the answer ("The defense cap is 540... / The defense cap
+    // for tanking is 540..."): of two paragraphs in a row that share most of their words, the later one stays.
+    auto const wordsOf = [](std::string_view text)
+    {
+        std::set<std::string> words;
+        std::string word;
+        for (std::size_t i = 0; i <= text.size(); ++i)
+        {
+            char const c = i < text.size() ? text[i] : ' ';
+            if (std::isalnum(static_cast<unsigned char>(c)))
+                word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            else
+            {
+                if (word.size() >= 4)
+                    words.insert(word);
+
+                word.clear();
+            }
+        }
+
+        return words;
+    };
+
+    std::string out;
+    for (;;)
+    {
+        std::size_t const gap = rest.find("\n\n");
+        if (gap == std::string_view::npos)
+            break;
+
+        std::size_t const nextStart = rest.find_first_not_of('\n', gap);
+        if (nextStart == std::string_view::npos)
+            break;
+
+        std::string_view const first = rest.substr(0, gap);
+        std::size_t const nextEnd = std::min(rest.find("\n\n", nextStart), rest.size());
+        std::string_view const second = rest.substr(nextStart, nextEnd - nextStart);
+        std::set<std::string> const a = wordsOf(first);
+        std::set<std::string> const b = wordsOf(second);
+        std::size_t const shared = static_cast<std::size_t>(std::count_if(a.begin(), a.end(),
+            [&b](std::string const& word) { return b.count(word) != 0; }));
+        // Rows are not prose: a paragraph with an entry in it is never taken for a draft.
+        bool const prose = first.find("[[") == std::string_view::npos && second.find("[[") == std::string_view::npos;
+        if (prose && a.size() >= 6 && b.size() >= 6 && shared * 10 >= std::min(a.size(), b.size()) * 6)
+        {
+            Drop(first);
+            rest = rest.substr(nextStart);
+            continue;
+        }
+
+        out += std::string(rest.substr(0, nextStart));
+        rest = rest.substr(nextStart);
+    }
+
+    out += std::string(rest);
     _kept.clear();
     return out;
 }
