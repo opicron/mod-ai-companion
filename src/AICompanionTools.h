@@ -85,6 +85,10 @@ std::string ClassicToolName(std::string const& name, std::string const& argument
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
     bool* usable = nullptr, RowBook* rows = nullptr);
 
+// The question the lookups that follow are run for. A lookup reads a level stated in it ("is Loch Modan ok
+// for a 20") when the model did not pass that level on. World thread only.
+void SetQuestionText(std::string_view text);
+
 // Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...";
 // empty when the data does not say. World thread only.
 std::string QuestTurnIn(uint32_t questId);

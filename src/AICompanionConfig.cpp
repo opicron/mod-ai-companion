@@ -54,6 +54,7 @@ void LoadConfig()
     c.deadlineSeconds = sConfigMgr->GetOption<uint32>("AICompanion.RequestDeadlineSeconds", 120);
     c.retries         = sConfigMgr->GetOption<uint32>("AICompanion.Retries", 2);
     c.thinking        = sConfigMgr->GetOption<bool>("AICompanion.Thinking", false);
+    c.thinkingFirstCallOnly = sConfigMgr->GetOption<bool>("AICompanion.ThinkingFirstCallOnly", false);
     c.thinkingTokens  = sConfigMgr->GetOption<uint32>("AICompanion.ThinkingTokens", 1500);
     c.primeCache      = sConfigMgr->GetOption<bool>("AICompanion.PrimeCache", false);
     c.workers         = sConfigMgr->GetOption<uint32>("AICompanion.Workers", 2);

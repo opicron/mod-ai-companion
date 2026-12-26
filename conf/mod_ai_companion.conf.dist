@@ -97,6 +97,14 @@ AICompanion.Thinking = 0
 #     Default:     1500
 AICompanion.ThinkingTokens = 1500
 
+# AICompanion.ThinkingFirstCallOnly
+#     Description: With Thinking on, reason only before the first model call of
+#                  a question (the one that chooses what to look up, or answers
+#                  a question no lookup covers), not before the call that
+#                  writes the answer from the lookup results. Costs less time.
+#     Default:     0
+AICompanion.ThinkingFirstCallOnly = 0
+
 # AICompanion.PrimeCache
 #     Description: Before the first model call of a question, send the part of
 #                  the request that never changes (tool definitions and

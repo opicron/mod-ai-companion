@@ -20,6 +20,7 @@ struct Config
     uint32_t    deadlineSeconds = 120;
     uint32_t    retries = 2;
     bool        thinking = false;
+    bool        thinkingFirstCallOnly = false; // reason only before the first model call of a question
     uint32_t    thinkingTokens = 1500;
     bool        primeCache = false; // send the unchanging start of the request on its own before a question
     uint32_t    workers = 2;

@@ -323,8 +323,33 @@ std::string BuildSnapshot(Player* player)
         out += "Guild: none\n";
 
     out += HomeCityLine(player);
+    // Where the hearthstone takes the character: asked "where is my hearthstone set", the model looked for the
+    // item in the bags, since nothing here said it.
+    if (AreaTableEntry const* home = sAreaTableStore.LookupEntry(player->m_homebindAreaId))
+    {
+        std::string const area = AreaName(home->ID, locale);
+        std::string const zone = home->zone ? AreaName(home->zone, locale) : std::string();
+        if (!area.empty())
+            out += "Hearthstone is set to (home inn): " + area + (zone.empty() || zone == area ? std::string() : ", " + zone) + "\n";
+    }
 
     out += ProficiencyLine(player);
+    // The weapon skills with their values: "what are my weapon skills" had only the kinds the class can use.
+    {
+        std::string skills;
+        for (auto const& [skillId, status] : player->GetSkillStatusMap())
+        {
+            SkillLineEntry const* skill = status.uState == SKILL_DELETED ? nullptr : sSkillLineStore.LookupEntry(skillId);
+            if (!skill || skill->categoryId != SKILL_CATEGORY_WEAPON || !skill->name[LOCALE_enUS] || !*skill->name[LOCALE_enUS])
+                continue;
+
+            skills += Acore::StringFormat("{}{} {}/{}", skills.empty() ? "" : ", ", skill->name[LOCALE_enUS],
+                player->GetPureSkillValue(skillId), player->GetMaxSkillValue(skillId));
+        }
+
+        if (!skills.empty())
+            out += "Weapon skills: " + skills + "\n";
+    }
     out += Acore::StringFormat("Stats: health {}, ", player->GetMaxHealth());
     if (uint32 const mana = player->GetMaxPower(POWER_MANA))
         out += Acore::StringFormat("mana {}, ", mana);

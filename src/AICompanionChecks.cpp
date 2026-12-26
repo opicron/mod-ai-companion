@@ -1614,7 +1614,10 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         {
             std::string const* row = rows.Find(number);
             unknown = unknown || !row;
-            if (row)
+            // An entry is shown once: listed a second time (with a remark of the model's behind it), the row
+            // stood twice in the answer, the second with a cut-off tail ("For you: cannot use  it is mail, which
+            // a mage").
+            if (row && std::find(shown.begin(), shown.end(), number) == shown.end())
             {
                 found.push_back(row);
                 shown.push_back(number);
@@ -1652,7 +1655,9 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
 
             // The model's own words go at the end, dimmed, and only when they say something the
             // row does not: "R3: upgrade, drops in Zul'Farrak" on a row that says so adds nothing.
-            if (i + 1 == found.size() && !note.empty()
+            // Not behind a row that is a whole sentence: the note stood there cut off after a few words ("For
+            // you: cannot use.  it is mail, which a mage"), and the row then also stood twice.
+            if (i + 1 == found.size() && !note.empty() && (found[i]->empty() || found[i]->back() != '.')
                 && NoteAddsSomething(note, plain ? plain(*found[i]) : *found[i]))
             {
                 // An id in the note ("quest:1446") is a reference too, and a link cannot sit inside a
@@ -2290,9 +2295,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "handles become rows, and a note that adds nothing is dropped");
     expect(ExpandRows("R2: needs a group of five players or more people", book)
         == "[[item:2]] - upgrade  [[dim:needs a group of five players]]", "a note that adds something is kept, short");
-    expect(ExpandRows("- R1\n1. R2\n**R3**\n[[R1]]\nR2.", book)
-        == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\n[[quest:3]] - [[npc:9]] - 12 yd S\n[[npc:1]] - 80 yd N\n"
-           "[[item:2]] - upgrade", "decorated handles become rows");
+    expect(ExpandRows("- R1\n1. R2\n**R3**\n[[R4]]\nR1.", book)
+        == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\n[[quest:3]] - [[npc:9]] - 12 yd S\nplain text row\n",
+        "decorated handles become rows, and a row listed a second time is not shown again");
     expect(ExpandRows("R1, R2", book) == "[[npc:1]] - 80 yd N\n[[item:2]] - upgrade",
         "two handles on a line become two rows");
     expect(ExpandRows("R1 and R2: both fine", book)
