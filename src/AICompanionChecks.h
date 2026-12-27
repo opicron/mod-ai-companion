@@ -20,7 +20,6 @@ namespace AICompanion
 std::vector<std::string> UnbackedMarkers(std::string_view answer, std::string_view shown);
 
 // Whether the text promises a lookup ("Let me check...") instead of giving an answer.
-bool AnnouncesLookup(std::string_view answer);
 
 // Why an answer given without any lookup should not be shown, or empty when it is fine.
 std::string UnbackedAnswerProblem(std::string_view answer, std::string_view shown);
@@ -220,17 +219,14 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
     std::vector<std::size_t>* listed = nullptr);
 
 // Whether a note says anything that `rowText` does not already say.
-bool NoteAddsSomething(std::string_view note, std::string_view rowText);
 
 // True when a sentence says nothing beyond the one entry shown above it and the question it
 // answers: every word of it is in the entry, in the question, or is filler ("is", "located",
 // "yards", "north"). With a single entry there is nothing to choose between, so such a sentence
 // is the entry said twice.
-bool OnlyRepeats(std::string_view sentence, std::string_view rowText, std::string_view question);
 
 // Whether a paragraph is the model talking to itself ("Let me check...", "The player is in...")
 // instead of to the player.
-bool IsNarration(std::string_view paragraph);
 
 // Keeps back the start of an answer until it is clear where the answer begins, and drops what
 // the model wrote before it. With rows the answer begins at the first entry (a line that is a

@@ -14,7 +14,6 @@ namespace
 {
 constexpr std::size_t MaxMarkerBytes = 200;
 constexpr std::size_t MaxHiddenLinesKept = 30;    // entries past the cut that stay in a lookup result as text without a code
-constexpr std::size_t MaxAnnouncementBytes = 80;  // a longer line says more than "let me check"
 constexpr std::size_t MaxNoteWords = 6;           // of the model's own words after a row
 constexpr std::size_t MaxRangeHandles = 12;        // "R2-R40" is not a list anyone meant to show
 constexpr std::size_t MaxOwnEntryWords = 12;      // a longer line before the list is a sentence, not an entry
@@ -132,25 +131,6 @@ std::vector<std::string> UnbackedMarkers(std::string_view rawAnswer, std::string
     return out;
 }
 
-bool AnnouncesLookup(std::string_view answer)
-{
-    static constexpr std::array<std::string_view, 16> phrases =
-    {
-        "let me check", "let me look", "let me search", "let me find", "let me try", "let me see",
-        "let me verify", "let me pull", "i'll check", "i'll look", "i'll search", "i will check",
-        "i will look", "i will search", "looking that up", "one moment"
-    };
-
-    std::string lowered = Lowered(answer);
-
-    // The typographic apostrophe some models write.
-    for (std::size_t at = lowered.find("\xE2\x80\x99"); at != std::string::npos; at = lowered.find("\xE2\x80\x99"))
-        lowered.replace(at, 3, "'");
-
-    return std::any_of(phrases.begin(), phrases.end(),
-        [&lowered](std::string_view phrase) { return lowered.find(phrase) != std::string::npos; });
-}
-
 std::string UnbackedAnswerProblem(std::string_view answer, std::string_view shown)
 {
     std::vector<std::string> const invented = UnbackedMarkers(answer, shown);
@@ -162,9 +142,6 @@ std::string UnbackedAnswerProblem(std::string_view answer, std::string_view show
 
         return out + ")";
     }
-
-    if (AnnouncesLookup(answer))
-        return "it announced a lookup without making one";
 
     return {};
 }
@@ -1416,93 +1393,6 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     return out;
 }
 
-bool OnlyRepeats(std::string_view sentence, std::string_view rowText, std::string_view question)
-{
-    static constexpr std::array<std::string_view, 68> filler =
-    {
-        "the", "and", "for", "from", "with", "you", "your", "you're", "this", "that", "its", "it's", "has", "have",
-        "can", "are", "was", "will", "here", "there", "also", "just", "already", "right", "only", "about",
-        "now", "next", "center", "centre", "middle", "currently", "exactly", "very", "close", "far",
-        "located", "found", "find", "stands", "standing", "nearest", "closest", "nearby", "near", "away",
-        "yard", "yards", "north", "south", "east", "west", "north-east", "north-west", "south-east", "south-west",
-        "northeast", "northwest", "southeast", "southwest", "inside", "part", "town", "zone", "area", "which",
-        "where", "what"
-    };
-
-    std::string const known = Lowered(rowText) + " " + Lowered(question);
-    std::string const lowered = Lowered(sentence);
-    bool anyWord = false;
-    std::size_t fresh = 0; // words the entry and the question do not have
-    for (std::size_t i = 0; i < lowered.size();)
-    {
-        if (!IsWord(lowered[i]))
-        {
-            ++i;
-            continue;
-        }
-
-        std::size_t end = i;
-        while (end < lowered.size() && (IsWord(lowered[end]) || lowered[end] == '\'' || lowered[end] == '-'))
-            ++end;
-
-        std::string_view const word = std::string_view(lowered).substr(i, end - i);
-        i = end;
-        anyWord = true;
-        // A number the entry does not show ("requires level 35", "costs 12 gold") is an answer.
-        if (std::isdigit(static_cast<unsigned char>(word.front())) && known.find(word) == std::string::npos)
-            return false;
-
-        // A yes or a no is an answer however short it is.
-        static constexpr std::array<std::string_view, 9> verdict =
-            { "yes", "no", "not", "none", "never", "cannot", "can't", "don't", "doesn't" };
-        if (std::find(verdict.begin(), verdict.end(), word) != verdict.end())
-            return false;
-
-        if (word.size() < 3 || std::find(filler.begin(), filler.end(), word) != filler.end())
-            continue;
-
-        // One stray word ("next to it") is still the entry said again; two or more say something.
-        if (known.find(word) == std::string::npos && ++fresh > 1)
-            return false;
-    }
-
-    return anyWord;
-}
-
-bool NoteAddsSomething(std::string_view note, std::string_view rowText)
-{
-    static constexpr std::array<std::string_view, 22> filler =
-    {
-        "the", "and", "for", "from", "with", "you", "your", "this", "that", "its", "has", "have", "can", "are",
-        "drop", "drops", "dropped", "best", "good", "also", "here", "there"
-    };
-
-    std::string const row = Lowered(rowText);
-    std::string const lowered = Lowered(note);
-    for (std::size_t i = 0; i < lowered.size();)
-    {
-        if (!IsWord(lowered[i]))
-        {
-            ++i;
-            continue;
-        }
-
-        std::size_t end = i;
-        while (end < lowered.size() && (IsWord(lowered[end]) || lowered[end] == '\''))
-            ++end;
-
-        std::string_view const word = std::string_view(lowered).substr(i, end - i);
-        i = end;
-        if (word.size() < 3 || std::find(filler.begin(), filler.end(), word) != filler.end())
-            continue;
-
-        if (row.find(word) == std::string::npos)
-            return true;
-    }
-
-    return false;
-}
-
 namespace
 {
 // "R2, R3, R4" for a line that is nothing but a range of handles ("R2-R4", "- R2 to R4."); empty
@@ -1600,6 +1490,46 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
                 && bare.find_first_not_of("R0123456789") == std::string_view::npos)
                 continue;
 
+            // A code inside the model's sentence stands for a row that is itself a sentence, or that begins with
+            // no link: it cannot be named in passing ("this goes from Stormwind...", "[Boots] drops it in ...",
+            // "is nearest; is the long walk"). The rows the sentence points at are shown in its place.
+            {
+                std::string pointed;
+                bool unnameable = false;
+                for (std::size_t i = 0; i < line.size();)
+                {
+                    std::size_t handle = 0;
+                    std::size_t handleLength = 0;
+                    if ((i == 0 || !IsWord(line[i - 1])) && ReadHandle(line.substr(i), handle, handleLength))
+                    {
+                        if (std::string const* row = rows.Find(handle))
+                        {
+                            pointed += "R" + std::to_string(handle) + "\n";
+                            // What the code would become in the sentence: a link names the row, words do not.
+                            unnameable = unnameable || (!row->empty() && row->back() == '.')
+                                || InlineHandles("R" + std::to_string(handle), rows).compare(0, 2, "[[") != 0;
+                        }
+
+                        i += std::max<std::size_t>(handleLength, 1);
+                    }
+                    else
+                        ++i;
+                }
+
+                if (unnameable)
+                {
+                    std::string expanded = ExpandRows(pointed, rows, plain, &shown);
+                    while (!expanded.empty() && expanded.back() == '\n')
+                        expanded.pop_back();
+
+                    out += expanded;
+                    if (hasBreak && !expanded.empty())
+                        out += '\n';
+
+                    continue;
+                }
+            }
+
             out += InlineHandles(line, rows, &shown);
             if (hasBreak)
                 out += '\n';
@@ -1657,8 +1587,7 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
             // row does not: "R3: upgrade, drops in Zul'Farrak" on a row that says so adds nothing.
             // Not behind a row that is a whole sentence: the note stood there cut off after a few words ("For
             // you: cannot use.  it is mail, which a mage"), and the row then also stood twice.
-            if (i + 1 == found.size() && !note.empty() && (found[i]->empty() || found[i]->back() != '.')
-                && NoteAddsSomething(note, plain ? plain(*found[i]) : *found[i]))
+            if (i + 1 == found.size() && !note.empty() && (found[i]->empty() || found[i]->back() != '.'))
             {
                 // An id in the note ("quest:1446") is a reference too, and a link cannot sit inside a
                 // dimmed part, so such a note is shown as ordinary text.
@@ -1672,33 +1601,6 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
     }
 
     return out;
-}
-
-bool IsNarration(std::string_view paragraph)
-{
-    static constexpr std::array<std::string_view, 14> openings =
-    {
-        "let me ", "i'll ", "i will ", "i need to ", "i should ", "i have to ", "looking at ", "checking ",
-        "searching ", "now i ", "first, i ", "first i ", "okay, ", "actually, "
-    };
-    static constexpr std::array<std::string_view, 10> anywhere =
-    {
-        "let me ", "the player ", "the player's ", "i need to ", "i should ", "the tool ", "the lookup ",
-        "the user ", "the question ", "tool call"
-    };
-
-    std::string lowered = Lowered(Trimmed(paragraph));
-    for (std::size_t at = lowered.find("\xE2\x80\x99"); at != std::string::npos; at = lowered.find("\xE2\x80\x99"))
-        lowered.replace(at, 3, "'");
-
-    // A closing offer is said to the player.
-    for (std::size_t at = lowered.find("let me know"); at != std::string::npos; at = lowered.find("let me know"))
-        lowered.replace(at, 11, "tell me");
-
-    return std::any_of(openings.begin(), openings.end(),
-               [&lowered](std::string_view phrase) { return StartsWith(lowered, phrase); })
-        || std::any_of(anywhere.begin(), anywhere.end(),
-               [&lowered](std::string_view phrase) { return lowered.find(phrase) != std::string::npos; });
 }
 
 void LeadTrimmer::Drop(std::string_view text)
@@ -1735,7 +1637,7 @@ std::string LeadTrimmer::Feed(std::string_view lines, RowBook const& rows)
                 std::size_t const words = static_cast<std::size_t>(std::count(lead.begin(), lead.end(), ' ')) + 1;
                 bool const reference = lead.find("[[") != std::string_view::npos
                     || WrapBareIds(std::string(lead)) != lead;
-                if (reference && words <= MaxOwnEntryWords && !IsNarration(lead))
+                if (reference && words <= MaxOwnEntryWords)
                     own += std::string(lead) + "\n";
                 else
                     Drop(lead);
@@ -1769,18 +1671,10 @@ std::string LeadTrimmer::Finish()
     if (_started)
         return {};
 
-    // No entry came: the answer is prose. Narration in front of it goes, paragraph by paragraph.
+    // No entry came: the answer is prose. Narration is no longer told by its wording ("let me", "the player"):
+    // that is the model's to leave out.
     _started = true;
     std::string_view rest = _kept;
-    for (;;)
-    {
-        std::size_t const gap = rest.find("\n\n");
-        if (gap == std::string_view::npos || IsBlank(rest.substr(gap)) || !IsNarration(rest.substr(0, gap)))
-            break;
-
-        Drop(rest.substr(0, gap));
-        rest = rest.substr(rest.find_first_not_of('\n', gap));
-    }
 
     // The same answer written twice, a draft and then the answer ("The defense cap is 540... / The defense cap
     // for tanking is 540..."): of two paragraphs in a row that share most of their words, the later one stays.
@@ -1883,7 +1777,7 @@ bool IsTailOfLongerName(std::string_view text, std::size_t at)
     return before && std::string_view(".!?:;\n-*(\"").find(text[before - 1]) == std::string_view::npos;
 }
 
-std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std::size_t end,
+std::string_view ChooseLinkTarget(std::string_view text, std::size_t /*begin*/, std::size_t end,
     std::string_view targets)
 {
     std::vector<std::string_view> candidates;
@@ -1917,63 +1811,8 @@ std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std:
         if (StartsWith(after, candidate) && (after.size() == candidate.size() || !IsDigit(after[candidate.size()])))
             return candidate;
 
-    // 2. The words around the name, within the sentence.
-    constexpr std::size_t window = 40;
-    std::size_t from = begin > window ? begin - window : 0;
-    for (std::size_t i = from; i < begin; ++i)
-        if (std::string_view(".!?\n").find(text[i]) != std::string_view::npos)
-            from = i + 1;
-
-    std::size_t to = std::min(text.size(), end + window);
-    for (std::size_t i = std::min(end, text.size()); i < to; ++i)
-        if (std::string_view(".!?\n").find(text[i]) != std::string_view::npos)
-            to = i;
-
-    std::string const before = " " + Lowered(text.substr(from, begin - from));
-    std::string const behind = Lowered(text.substr(std::min(end, text.size()), to - std::min(end, text.size()))) + " ";
-    static constexpr std::array<std::string_view, 12> questBefore =
-        { " quest ", " quests ", " chain ", " turn in ", " hand in ", " accept ", " complete ", " completed ",
-          " finish ", " finished ", " pick up ", " start " };
-    static constexpr std::array<std::string_view, 5> questBehind =
-        { " quest", " chain", " is ready", " is complete", " is in your log" };
-    static constexpr std::array<std::string_view, 14> thingBefore =
-        { " bring ", " need the ", " needs the ", " have the ", " get the ", " loot ", " use the ", " carry ",
-          " obtain ", " obtained the ", " the item ", " of the ", " retrieve ", " find the " };
-    static constexpr std::array<std::string_view, 6> thingBehind =
-        { " drops", " drop ", " dropped", " item", " from ", " in your bags" };
-    // The sign nearest to the name counts: in "the quest asks you to bring the Rod" it is "bring".
-    constexpr std::size_t none = std::string::npos;
-    auto const nearestBefore = [&before](auto const& cues)
-    {
-        std::size_t best = none;
-        for (std::string_view const cue : cues)
-            if (std::size_t const at = before.rfind(cue); at != std::string::npos)
-                best = std::min(best, before.size() - at - cue.size());
-
-        return best;
-    };
-    auto const nearestBehind = [&behind](auto const& cues)
-    {
-        std::size_t best = none;
-        for (std::string_view const cue : cues)
-            best = std::min(best, behind.find(cue));
-
-        return best;
-    };
-
-    std::size_t const quest = std::min(nearestBefore(questBefore), nearestBehind(questBehind));
-    std::size_t thing = std::min(nearestBefore(thingBefore), nearestBehind(thingBehind));
-
-    // "5 Scarab Shells": a number of them is a number of things.
-    if (begin >= 2 && text[begin - 1] == ' ' && IsDigit(text[begin - 2]))
-        thing = 0;
-
-    if (quest != thing)
-        for (std::string_view const candidate : candidates)
-            if (StartsWith(candidate, "quest:") == (quest < thing))
-                return candidate;
-
-    // 3. Whichever the model was shown first.
+    // 2. Whichever the model was shown first. The words around the name ("turn in", "drops") are no longer
+    // read to tell a quest from an item: the model writes the id when it matters.
     return candidates.front();
 }
 
@@ -2160,9 +1999,6 @@ std::string LineTidier::Apply(std::string_view text)
                 continue;
             }
         }
-        else if (trimmed.size() <= MaxAnnouncementBytes && AnnouncesLookup(trimmed))
-            // "Let me check that." between lookups is not part of an answer.
-            continue;
 
         // The same sentence twice in a row is said once.
         if (std::string_view(_lastLine) == trimmed)
@@ -2216,12 +2052,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "names and members are not ids");
     expect(UnbackedMarkers("Broken [[item:12", shown).empty(), "an unfinished marker is ignored");
     expect(UnbackedMarkers("[[quest:9]]", shown).empty(), "an id at the end of a sentence is backed");
-    expect(AnnouncesLookup("Let me check your bags."), "an announced lookup is noticed");
-    expect(AnnouncesLookup("I\xE2\x80\x99ll look that up."), "a typographic apostrophe is handled");
-    expect(!AnnouncesLookup("You are level 40. Let me know if you need more."), "a closing line is not a lookup");
     expect(UnbackedAnswerProblem("You are level 40.", shown).empty(), "a plain answer passes");
     expect(!UnbackedAnswerProblem("Buy [[item:999]].", shown).empty(), "a made-up link fails");
-    expect(!UnbackedAnswerProblem("One moment.", shown).empty(), "an announcement fails");
     // Reasoning is stripped at the start only, also when the tags arrive in pieces.
     auto const filtered = [](std::initializer_list<std::string_view> pieces)
     {
@@ -2291,8 +2123,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     book.Add("[[quest:3]] - [[npc:9]] - 12 yd S");
     book.Add("plain text row");
     expect(ExpandRows("Two vendors.\nR1\nR2: best\nDone.", book)
-        == "Two vendors.\n[[npc:1]] - 80 yd N\n[[item:2]] - upgrade\nDone.",
-        "handles become rows, and a note that adds nothing is dropped");
+        == "Two vendors.\n[[npc:1]] - 80 yd N\n[[item:2]] - upgrade  [[dim:best]]\nDone.",
+        "handles become rows, and the model's note stays behind its row");
     expect(ExpandRows("R2: needs a group of five players or more people", book)
         == "[[item:2]] - upgrade  [[dim:needs a group of five players]]", "a note that adds something is kept, short");
     expect(ExpandRows("- R1\n1. R2\n**R3**\n[[R4]]\nR1.", book)
@@ -2306,11 +2138,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "a handle inside a note becomes a link");
     expect(ExpandRows("R2: already on quest:1446", book) == "[[item:2]] - upgrade  already on [[quest:1446]]",
         "an id in a note becomes a link");
-    expect(!NoteAddsSomething("upgrade, Zul'Farrak drops", "Spellshock Leggings upgrade Zul'Farrak")
-        && !NoteAddsSomething("the best", "x") && NoteAddsSomething("needs a group", "Kilt level 50"),
-        "a note is judged by whether its words are new");
-    expect(ExpandRows("R2: Upgrade from the dungeon", book, [](std::string const& row) { return row + " dungeon"; })
-        == "[[item:2]] - upgrade", "the note is compared with the row as the player reads it");
     expect(ExpandRows("R2 is the best pick.", book) == "[[item:2]] is the best pick.",
         "a handle that starts a sentence becomes a link");
     expect(ExpandRows("Take [[R2]] or (R3).", book) == "Take [[item:2]] or ([[quest:3]]).",
@@ -2319,7 +2146,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(ExpandRows("R2-D2 is a pet.\nUse R1 rank 4 of R77.", book)
         == "R2-D2 is a pet.\nUse [[npc:1]] rank 4 of R77.",
         "words that look like handles stay");
-    expect(ExpandRows("R4 here", book) == "plain text row here", "a row without a link lends its words");
+    expect(ExpandRows("R4 here", book) == "plain text row", "a row without a link is shown in place of the sentence");
     expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
     {
         LineTidier samePlace;
@@ -2505,8 +2332,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         way.Add("Walk to  [[loc:1:2:3:Stormwind City]]  [[warn:flight master not discovered]]");
         way.Add("minimum level 35  [[dim:or higher]]");
         expect(ExpandRows("R1 is nearest.", way) == "[[loc:1:2:3:Stormwind City]] is nearest."
-            && ExpandRows("It needs R2.", way) == "It needs minimum level 35.",
-            "a row that starts with an action is named in a sentence by the place it leads to");
+            && ExpandRows("It needs R2.", way) == "minimum level 35  [[dim:or higher]]",
+            "a row that starts with an action is named by its place; one with no link is shown whole");
 
         RowBook mixed;
         list.clear();
@@ -2561,7 +2388,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(tidy("[[item:1]] - x\n[[item:1]] is the best of these.\n")
         == "[[item:1]] - x\n[[item:1]] is the best of these.\n",
         "a sentence that starts with a listed link is kept");
-    expect(tidy("Let me check that.\nAnswer.\n") == "Answer.\n", "a short announcement is dropped");
     expect(tidy("One moment please: the vendor is at the gate and sells arrows, bullets and three kinds of food "
                 "for a few copper each.\n").size() > 40, "a long line with facts is kept");
     expect(tidy("\n\nA\n\n\n\nB\n") == "A\n\nB\n", "blank lines are collapsed");
@@ -2584,24 +2410,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(tidy("[[npc:1]]  [[dim:repairs]]\n[[npc:2]]  [[dim:repairs]]\n[[npc:1]] is closest.\n")
             == "[[npc:1]]  [[dim:repairs]]\n[[npc:2]]  [[dim:repairs]]\n\n[[npc:1]] is closest.\n",
             "the closing sentence is set apart from the entries by a blank line");
-
-        // One entry and a sentence that says it again.
-        expect(OnlyRepeats("You're already in Gadgetzan, in Tanaris, just 22 yards south of it.",
-                   "22 yd N  [Gadgetzan]  part of Tanaris", "where is gadzetdan"),
-            "a sentence that restates the one entry only repeats it");
-        expect(OnlyRepeats("The Jintha'Alor Altar is at [The Hinterlands] in Jintha'Alor, The Hinterlands.",
-                   "[Jintha'Alor Altar]  [The Hinterlands (Jintha'Alor)]", "where is jinta altar?"),
-            "naming the entry's place again only repeats it");
-        expect(!OnlyRepeats("The Staff of Jordan requires level 35.", "[Staff of Jordan]  not an upgrade",
-                   "what level do i need for the Staff of Jordan"),
-            "a number the entry does not show is an answer");
-        expect(!OnlyRepeats("Take The Maiden's Fancy from Ratchet; fly from Gadgetzan to Ratchet first.",
-                   "The Maiden's Fancy  Ratchet - Booty Bay  boat or zeppelin, free", "how do I get to Booty Bay?"),
-            "advice the entry does not carry is kept");
-        expect(!OnlyRepeats("No.", "[Dirge Quikcleave]  Gadgetzan, Tanaris  vendor", "does he repair?"),
-            "a bare no after one entry is kept");
-        expect(!OnlyRepeats("Yes, it is in Gadgetzan.", "[Dirge Quikcleave]  Gadgetzan, Tanaris", "is there a vendor?"),
-            "a yes after one entry is kept");
 
         // Rows written one handle a line come out in the order the lookup listed them.
         expect(SortHandleRuns("R5\nR2\nR9\nR2 is closest.") == "R2\nR5\nR9\nR2 is closest.",
@@ -2645,17 +2453,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(chosen("You need the Divino-matic Rod (item:8548), which drops there.") == "item:8548"
             && chosen("Divino-matic Rod [[quest:2768]] is next.") == "quest:2768",
             "an id written after the name decides between a quest and an item");
-        expect(chosen("The Divino-matic Rod drops from Sergeant Bly.") == "item:8548"
-            && chosen("Bring the Divino-matic Rod to Gadgetzan.") == "item:8548"
-            && chosen("You still have 2 Divino-matic Rod to find.") == "item:8548",
-            "words about a thing choose the item");
-        expect(chosen("Turn in Divino-matic Rod in Gadgetzan.") == "quest:2768"
-            && chosen("Your quest Divino-matic Rod is in your log.") == "quest:2768"
-            && chosen("The Divino-matic Rod quest sends you to Zul'Farrak.") == "quest:2768",
-            "words about a quest choose the quest");
-        expect(chosen("The quest asks you to bring the Divino-matic Rod to Gadgetzan.") == "item:8548"
-            && chosen("Bring it, then turn in Divino-matic Rod.") == "quest:2768",
-            "of two signs the one nearest to the name decides");
         expect(chosen("Divino-matic Rod is one of them.") == "quest:2768"
             && ChooseLinkTarget("Divino-matic Rod", 0, 16, "item:8548") == "item:8548",
             "without a sign the first seen is taken; a single target is itself");
@@ -2666,8 +2463,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "a labelled place becomes a name and a plain place link for an older addon");
 
     // What the model says before its answer is dropped, and remembered.
-    expect(IsNarration("Let me check the quests.") && IsNarration("The player is in Booty Bay.")
-        && !IsNarration("Yes, it is an upgrade. Let me know if you want more."), "narration is told from an answer");
     {
         LeadTrimmer lead;
         std::string out = lead.Feed("The tool only showed six.\n\n", book);
@@ -2679,8 +2474,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
 
         LeadTrimmer prose;
         prose.Feed("Let me compare them.\n\nYes. It scores higher.\n", book);
-        expect(prose.Finish() == "Yes. It scores higher.\n" && prose.Dropped().size() == 1,
-            "narration before a prose answer is dropped");
+        expect(prose.Finish() == "Let me compare them.\n\nYes. It scores higher.\n" && prose.Dropped().empty(),
+            "a prose answer is not judged by its wording");
 
         LeadTrimmer only;
         only.Feed("Let me check that.", book);

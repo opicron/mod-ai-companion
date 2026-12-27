@@ -83,6 +83,7 @@ struct Job
     std::string    Id;
     std::string    UserText;
     bool           ServerVerdict = false; // a lookup of this answer carried a Verdict or Facts line
+    std::string    LookupNote;            // the lookups that gave something, for the history
     nlohmann::json Messages; // owned by the worker once queued
     StreamSink     Sink;
 
@@ -244,8 +245,14 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
     std::string const& question, std::string const& styleRules)
 {
     nlohmann::json messages = nlohmann::json::array();
+    // The worked examples, all of them, in the unchanging start of the request: the model sees which fit.
+    std::string const examples = ExamplesFor(config.stylesDir);
     messages.push_back({ { "role", "system" },
                          { "content", config.systemPrompt + "\n\n" + ToolInstructionsFor() + GuideIndex()
+                                          + (examples.empty() ? std::string()
+                                                 : "\n\nQuestions and the lookup that answers each (the pattern only: "
+                                                   "use the names and numbers of the present question and the "
+                                                   "character state):\n" + examples)
                                           + (styleRules.empty() ? std::string()
                                                  : "\n\nHow to write your answer:\n" + styleRules) } });
     for (ChatTurn const& turn : session.History)
@@ -258,17 +265,10 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
     // copy is ever sent: the history keeps the bare questions, so the request does not grow with
     // it. In the system prompt it lost against the model's own earlier answers: asked "what about
     // now?" after a bot joined, it repeated the old group instead of reading the new state.
-    // Worked examples of similar questions, picked for this one. After the character state, so the
-    // long unchanging start of the request stays the same from question to question.
-    std::string const examples = ExamplesFor(config.stylesDir, question);
     messages.push_back({ { "role", "user" },
                          { "content", "Character state right now (fresh with this message; it replaces whatever "
                                       "earlier messages said about the character, group, gear, quests or "
                                       "location):\n" + snapshot
-                                      + (examples.empty() ? std::string()
-                                             : "\nSimilar questions and the lookup that answers each (the pattern "
-                                               "only: use the names and numbers of the present question and the "
-                                               "character state):\n" + examples)
                                       + "\nQuestion: " + question } });
     return messages;
 }
@@ -1104,10 +1104,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         else
         {
             // Lookups run on the thread that runs the game, so what they cost is watched.
-            SetQuestionText(job.UserText);
             Clock::time_point const began = Clock::now();
             call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
                 job.Style.Rows ? &job.Rows : nullptr);
+            if (call.Usable && job.LookupNote.size() < 600)
+                job.LookupNote += (job.LookupNote.empty() ? "" : "; ") + call.Name + " " + call.Arguments;
+
             if (job.Style.Rows)
             {
                 job.Rows.NotePinned(call.Result);
@@ -1386,75 +1388,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             }
         }
 
-        // One entry was shown and the answer ends with a sentence that only says the entry again:
-        // the entry is the answer. (With several entries the sentence says which one to pick.)
-        if (done && modelSentence && job.Listed.size() == 1)
-        {
-            std::string const all = session.Shown + tidy;
-            std::size_t const rowEnd = all.find('\n');
-            if (rowEnd != std::string::npos && all.compare(0, 2, "[[") == 0)  // a row starts with its link
-            {
-                std::string const row = all.substr(0, rowEnd);
-                std::string const rest = all.substr(rowEnd + 1);
-                if (rest.find("  [[") == std::string::npos
-                    && OnlyRepeats(PlainAnswer(rest), PlainAnswer(row) + " " + row, job.UserText))
-                {
-                    Note(job, config, "closing sentence only repeated the one entry: left out");
-                    sentenceDropped = true;
-                    tidy = session.Shown.empty() ? row : std::string();
-                }
-            }
-        }
-
-        // Several entries were shown and the last line says nothing they do not say ("the first is
-        // nearest", the entries named again): the entries are the answer.
-        if (done && modelSentence && job.Listed.size() >= 2)
-        {
-            std::string all = session.Shown + tidy;
-            while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
-                all.pop_back();
-
-            std::size_t const lastBreak = all.rfind('\n');
-            if (lastBreak != std::string::npos)
-            {
-                std::string const rest = all.substr(lastBreak + 1);
-                std::string above = all.substr(0, lastBreak);
-                while (!above.empty() && above.back() == '\n')
-                    above.pop_back();
-
-                std::size_t const rowStart = above.rfind('\n') == std::string::npos ? 0 : above.rfind('\n') + 1;
-                bool const underRows = job.Rows.Has(std::string_view(above).substr(rowStart))
-                    || (above.compare(rowStart, 2, "[[") == 0 && above.find("  [[", rowStart) != std::string::npos);
-                std::size_t const cut = tidy.rfind(rest);
-                // With no conclusion from the server, a sentence after the entries is the model's own
-                // ranking ("is nearest", "fits your level", a district from memory): the judged answers
-                // went wrong there, so only a plain yes or no is kept.
-                bool const unbacked = !job.ServerVerdict && [&rest]
-                {
-                    std::string lowered = " " + PlainAnswer(rest) + " ";
-                    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    for (char const* word : { " yes", " no ", " no,", " not ", " none", " never", " cannot", " can't",
-                                              " don't", " doesn't", " isn't", " aren't" })
-                        if (lowered.find(word) != std::string::npos)
-                            return false;
-
-                    return true;
-                }();
-                if (underRows && rest.find("  [[") == std::string::npos && cut != std::string::npos
-                    && (unbacked || OnlyRepeats(PlainAnswer(rest), PlainAnswer(above) + " " + above, job.UserText)))
-                {
-                    Note(job, config, unbacked ? "closing sentence had no server verdict behind it: left out"
-                                               : "closing sentence only repeated the entries: left out");
-                    sentenceDropped = true;
-                    tidy.erase(cut);
-                    if (session.Shown.empty())
-                        while (!tidy.empty() && tidy.back() == '\n')
-                            tidy.pop_back();
-                }
-            }
-        }
-
+        // Whether a closing sentence adds anything is the model's to judge: the server no longer drops one for
+        // its wording (word lists for "only repeats", yes/no words). Sentences are still dropped on data: a
+        // server verdict row shown, a quoted verdict row, row codes left in it.
         // The last line is a sentence that quotes a verdict row of the server's ("worn gear ok for level 23 says
         // your gear is fine for level 23", "for an Alliance character is for an Alliance character"): the row is
         // shown already, and the sentence around its words came out garbled round after round.
@@ -1687,7 +1623,10 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             // What the player saw, not the handles: those mean nothing in the next question. As
             // plain words with the links kept: styled parts and waypoints carry distances of that
             // moment, and seeing whole rows "it wrote" teaches the model to write rows itself.
-            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown) });
+            // The lookups behind it go along: "show all" or "and for horde?" as the next question had nothing
+            // to repeat, and the model asked the player what was meant.
+            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown)
+                + (job.LookupNote.empty() ? std::string() : "\n(lookups behind this answer: " + job.LookupNote + ")") });
             session.Shown.clear();
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();

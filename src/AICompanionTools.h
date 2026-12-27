@@ -57,7 +57,7 @@ AnswerStyle LoadStyle(std::string const& directory, std::string const& name);
 // most like this one, each "a question => the lookup that answers it". A small model picks the
 // right lookup far more reliably when it is shown the pattern than when it is only told the rule.
 // Empty when there is no such file or nothing in it resembles the question. Reads the file each time.
-std::string ExamplesFor(std::string const& directory, std::string const& question);
+std::string ExamplesFor(std::string const& directory);
 
 // World position to zone map percent and back, like the core's Map2ZoneCoordinates and
 // Zone2MapCoordinates, but also for Dalaran, whose bounds WorldMapArea.dbc leaves empty.
@@ -84,10 +84,6 @@ std::string ClassicToolName(std::string const& name, std::string const& argument
 // handle; of a ranked list only the first few entries are shown, and only those can be used.
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
     bool* usable = nullptr, RowBook* rows = nullptr);
-
-// The question the lookups that follow are run for. A lookup reads a level stated in it ("is Loch Modan ok
-// for a 20") when the model did not pass that level on. World thread only.
-void SetQuestionText(std::string_view text);
 
 // Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...";
 // empty when the data does not say. World thread only.
