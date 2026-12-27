@@ -120,7 +120,8 @@ The companion does not just hold facts, it follows the threads between them: an 
 | Quests to do | What you can pick up around you or in a zone, what is in your log and what is ready to hand in, quests for another level or side | **Givers** with distance, **zones** |
 | **Spell** | Who teaches it at what level and cost, whether it is a talent, what you can train now and what comes next | **Trainers**, the **item** or **quest** that teaches it, **class** |
 | **Talents** | Your trees, unspent points, the next picks of your server's build for your spec | **Spells**, **class** |
-| **Profession** | Your professions, what you can craft now, what still gives skill points, what a profession makes at any skill, who trains it | **Recipes**, **reagents**, **trainers** |
+| **Profession** | Your professions, what you can craft now, what still gives skill points, what a profession makes at any skill, who trains it; how one named thing is made; a kind of thing ("healing potions", "bags") as what you can make and what you can use, also from a misspelled name; which professions are worth having for your class, level and gear | **Recipes**, **reagents**, **trainers**, your **gear** |
+| **Enchants** | What is on each piece you wear, which enchant that fits it scores highest for your class and spec, every enchant for one slot with who makes it or the item that applies it | Your **gear**, **professions**, **reagents**, **items** |
 | **Zone** | Level range, whose territory, what lives there, rares, tameable beasts, ore, herbs and fishing with the skill needed, where to level next | **Creatures**, **objects**, **quests**, **flight points**, neighbouring **zones** |
 | **Dungeon** | Level range, where the entrance is, what you need to get in, its bosses and their loot, whether your group can do it | **Bosses**, **items**, your **party**, **zone** |
 | **Travel** | Flight points you have and lack, the way to a place over flights, boats, zeppelins and portals, for you or for another side or starting town | **Flight masters**, **boats**, **zones** |
@@ -187,7 +188,7 @@ Then type `/ai hello` in game. That is all.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (24 read-only tools)</summary>
+<summary><b>What it can look up</b> (25 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
@@ -207,7 +208,8 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `find_nearby` | The closest vendor, trainer, innkeeper, mailbox and so on, who sells a thing, or the ones in a city you name. |
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |
 | `lookup_dungeon` | Group size, enemy levels, entrance, bosses, entry requirements; on request, whether your group is ready. |
-| `profession_info` | Your recipes, reagents, and what you can craft now; or what any profession makes at a skill level. |
+| `profession_info` | Your recipes, reagents, and what you can craft now; what any profession makes at a skill level; how one named thing is made; a kind of thing as what you can make or use; every profession judged for your character. |
+| `find_enchants` | The enchant on each piece you wear and the best one that fits it for your class and spec; or every enchant for one slot, with who makes it. |
 | `party_status` | Bag space, durability and quest differences of your group. |
 | `flight_paths` | Your faction's flight points, known or not, the flights to take to a town, and the boats and zeppelins that stop there. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
@@ -290,7 +292,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
-| `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 24. Leave one out to offer its lookups separately; empty offers the full list. |
+| `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 25. Leave one out to offer its lookups separately; empty offers the full list. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |

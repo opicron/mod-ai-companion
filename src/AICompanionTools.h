@@ -85,9 +85,9 @@ std::string ClassicToolName(std::string const& name, std::string const& argument
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
     bool* usable = nullptr, RowBook* rows = nullptr);
 
-// Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...";
-// empty when the data does not say. World thread only.
-std::string QuestTurnIn(uint32_t questId);
+// Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...": of several
+// the nearest that deals with `player`; empty when the data does not say. World thread only.
+std::string QuestTurnIn(Player* player, uint32_t questId);
 
 // "Holidays running now: ... Next to start: ..." for the character sheet.
 std::string WorldEventsLine();

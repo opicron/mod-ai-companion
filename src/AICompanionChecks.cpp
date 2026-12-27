@@ -37,8 +37,7 @@ std::string_view Trimmed(std::string_view text)
 // A line of a lookup result that states a verdict the server worked out.
 bool IsVerdictLine(std::string_view line)
 {
-    constexpr std::string_view verdict = "Verdict (worked out by the server)";
-    return Trimmed(line).substr(0, verdict.size()) == verdict;
+    return Trimmed(line).substr(0, VerdictPrefix.size()) == VerdictPrefix;
 }
 
 bool StartsWith(std::string_view text, std::string_view prefix)
@@ -591,6 +590,29 @@ std::string CleanPart(std::string_view text)
     return out;
 }
 
+// The plain label a row without links opens with ("Argent Dawn" of "Argent Dawn: Friendly, 4750 to Honored.",
+// "Cooking" of "Cooking (yours: 165): ..."), which names the row in a sentence: a faction or a profession is no
+// link, and a sentence that named such a row by its code was lost. Empty for a row that holds a link, opens
+// with none, or opens with more than a name.
+std::string_view RowLabel(std::string const& row)
+{
+    for (std::size_t at = row.find("[["); at != std::string::npos; at = row.find("[[", at + 2))
+    {
+        std::string_view const marker = std::string_view(row).substr(at);
+        if (!(StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
+              || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:")))
+            return {};
+    }
+
+    constexpr std::size_t MaxLabelBytes = 32;
+    std::size_t const end = std::min(row.find(": "), row.find(" ("));
+    if (end == std::string::npos || !end || end > MaxLabelBytes)
+        return {};
+
+    std::string_view const label = std::string_view(row).substr(0, end);
+    return label.find("[[") == std::string_view::npos ? label : std::string_view();
+}
+
 // Handles inside ordinary text become the link of their row. A handle nobody gave out stays as it
 // is: it is more likely a word ("R1 rank") than a reference.
 std::string InlineHandles(std::string_view text, RowBook const& rows,
@@ -628,6 +650,9 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
         // A row that starts with plain words ("minimum level 35") lends those words instead: the
         // handle itself must never reach the player.
         std::string_view link = row ? RowLink(*row) : std::string_view();
+        if (row && link.empty())
+            link = RowLabel(*row);
+
         // A row that is a whole sentence about several things ("Made with Inscription (skill 235): 1 [Ink],
         // 1 [Parchment].", "The recipe is taught by the profession's trainers at skill 235."): none of its
         // links is what the row is about, and its words are a sentence, not a name. In the model's sentence
@@ -911,6 +936,13 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
         std::size_t length = 0;
         if (!ReadHandle(line.substr(tag + RowTag.size()), number, length) || !Find(number))
             continue;
+
+        // A verdict that says no to the question goes first whatever else is shown.
+        if (IsVerdictLine(line) && line.find("(this says no; the server shows it first)") != std::string_view::npos)
+        {
+            _leads.push_back({ number, {}, true, true });
+            continue;
+        }
 
         (IsVerdictLine(line) ? sections.back().Leads : sections.back().Others).push_back(number);
     }
@@ -1452,6 +1484,292 @@ bool ReadEntry(std::string_view line, std::string_view& rest, std::size_t& numbe
 }
 }
 
+std::vector<std::string> Facts(std::string_view linked)
+{
+    static constexpr std::array<std::string_view, 7> things =
+        { "item", "quest", "npc", "object", "spell", "dungeon", "member" };
+    std::vector<std::string> facts;
+    auto const add = [&facts](std::string fact)
+    {
+        if (!fact.empty() && std::find(facts.begin(), facts.end(), fact) == facts.end())
+            facts.push_back(std::move(fact));
+    };
+    auto const digits = [&add](std::string_view text)
+    {
+        for (std::size_t i = 0; i < text.size();)
+        {
+            if (!IsDigit(text[i]))
+            {
+                ++i;
+                continue;
+            }
+
+            std::size_t end = i;
+            while (end < text.size() && IsDigit(text[end]))
+                ++end;
+
+            add(std::string(text.substr(i, end - i)));
+            i = end;
+        }
+    };
+
+    for (std::size_t i = 0; i < linked.size();)
+    {
+        std::size_t const open = linked.find("[[", i);
+        digits(linked.substr(i, open == std::string_view::npos ? open : open - i));
+        if (open == std::string_view::npos)
+            break;
+
+        std::size_t const close = linked.find("]]", open);
+        if (close == std::string_view::npos)
+        {
+            digits(linked.substr(open));
+            break;
+        }
+
+        std::string_view const body = linked.substr(open + 2, close - open - 2);
+        std::size_t const colon = body.find(':');
+        std::string_view const kind = body.substr(0, colon);
+        if (colon != std::string_view::npos && std::find(things.begin(), things.end(), kind) != things.end())
+        {
+            // A thing: its kind and id are one fact.
+            std::size_t end = colon + 1;
+            while (end < body.size() && IsDigit(body[end]))
+                ++end;
+
+            add(std::string(body.substr(0, end)));
+        }
+        else if (colon != std::string_view::npos)
+            digits(body.substr(colon + 1));
+
+        i = close + 2;
+    }
+
+    return facts;
+}
+
+bool RepeatsRow(std::string_view sentence, std::string_view row)
+{
+    std::vector<std::string> const said = Facts(sentence);
+    if (said.empty())
+        return false;
+
+    std::vector<std::string> const shown = Facts(row);
+    return std::all_of(said.begin(), said.end(), [&shown](std::string const& fact)
+    {
+        return std::find(shown.begin(), shown.end(), fact) != shown.end();
+    });
+}
+
+std::vector<std::uint32_t> NameSlices(std::string_view name)
+{
+    std::vector<std::uint32_t> slices;
+    std::string word;
+    auto const close = [&slices, &word]
+    {
+        if (word.empty())
+            return;
+
+        std::string const marked = "^" + word + "$";
+        for (std::size_t i = 0; i + 2 < marked.size(); ++i)
+            slices.push_back(static_cast<std::uint32_t>(static_cast<unsigned char>(marked[i])) << 16
+                | static_cast<std::uint32_t>(static_cast<unsigned char>(marked[i + 1])) << 8
+                | static_cast<std::uint32_t>(static_cast<unsigned char>(marked[i + 2])));
+
+        word.clear();
+    };
+
+    for (char const c : name)
+        if (std::isalnum(static_cast<unsigned char>(c)))
+            word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        else if (c != '\'')
+            close();
+
+    close();
+    std::sort(slices.begin(), slices.end());
+    slices.erase(std::unique(slices.begin(), slices.end()), slices.end());
+    return slices;
+}
+
+float SliceScore(std::vector<std::uint32_t> const& name, std::vector<std::uint32_t> const& query)
+{
+    if (name.empty() || query.empty())
+        return 0.0f;
+
+    std::size_t shared = 0;
+    for (std::size_t a = 0, b = 0; a < name.size() && b < query.size();)
+    {
+        if (name[a] == query[b])
+        {
+            ++shared;
+            ++a;
+            ++b;
+        }
+        else if (name[a] < query[b])
+            ++a;
+        else
+            ++b;
+    }
+
+    return 2.0f * static_cast<float>(shared) / static_cast<float>(name.size() + query.size());
+}
+
+// What a link is of, from the inside of its marker: "item:123" for a thing, "loc:zone:x:y" for a place (what
+// follows is a name or a distance); empty for a styled part, which is no link.
+std::string_view LinkTarget(std::string_view body)
+{
+    std::string_view const kind = body.substr(0, body.find(':'));
+    if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money")
+        return {};
+
+    std::size_t colons = kind == "loc" ? 4 : 2;
+    std::size_t end = 0;
+    while (colons && end < body.size())
+    {
+        end = body.find(':', end);
+        if (end == std::string_view::npos)
+            break;
+
+        ++end;
+        --colons;
+    }
+
+    return !colons && end != std::string_view::npos && end > 0 ? body.substr(0, end - 1) : body;
+}
+
+// The targets of the links in a text, in order.
+std::vector<std::string_view> LinkTargets(std::string_view text)
+{
+    std::vector<std::string_view> targets;
+    for (std::size_t at = text.find("[["); at != std::string_view::npos; at = text.find("[[", at + 2))
+    {
+        std::size_t const close = text.find("]]", at);
+        if (close == std::string_view::npos)
+            break;
+
+        if (std::string_view const target = LinkTarget(text.substr(at + 2, close - at - 2)); !target.empty())
+            targets.push_back(target);
+    }
+
+    return targets;
+}
+
+bool NamesTwice(std::string_view sentence)
+{
+    std::vector<std::string_view> const targets = LinkTargets(sentence);
+    for (std::size_t i = 0; i < targets.size(); ++i)
+        if (std::find(targets.begin(), targets.begin() + static_cast<std::ptrdiff_t>(i), targets[i])
+            != targets.begin() + static_cast<std::ptrdiff_t>(i))
+            return true;
+
+    return false;
+}
+
+std::string TrimRepeats(std::string_view sentence, std::string_view verdictRows)
+{
+    std::vector<std::string> const shown = Facts(verdictRows);
+    // The parts, each with the separator that stands in front of it.
+    std::vector<std::pair<std::string_view, std::string_view>> parts;
+    std::string_view separator;
+    std::size_t start = 0;
+    int depth = 0;
+    for (std::size_t i = 0; i < sentence.size(); ++i)
+    {
+        char const c = sentence[i];
+        if (c == '(')
+            ++depth;
+        else if (c == ')' && depth)
+            --depth;
+        else if (c == '[' && i + 1 < sentence.size() && sentence[i + 1] == '[')
+        {
+            // A link is one piece: its name may hold a comma.
+            std::size_t const close = sentence.find("]]", i);
+            if (close == std::string_view::npos)
+                break;
+
+            i = close + 1;
+        }
+        else if (!depth && (c == ';' || c == '.' || c == ',') && i + 1 < sentence.size() && sentence[i + 1] == ' ')
+        {
+            parts.emplace_back(separator, sentence.substr(start, i - start));
+            separator = sentence.substr(i, 2);
+            start = i + 2;
+            ++i;
+        }
+    }
+
+    parts.emplace_back(separator, sentence.substr(start));
+    std::string out;
+    bool dropped = false;
+    for (auto const& [before, part] : parts)
+    {
+        std::vector<std::string> const said = Facts(part);
+        auto const numbers = std::count_if(said.begin(), said.end(), [](std::string const& fact)
+        {
+            return !fact.empty()
+                && std::all_of(fact.begin(), fact.end(), [](unsigned char c) { return std::isdigit(c); });
+        });
+        // One number may be there by chance (the asker's level 40 and "a 40-player raid"): two are a restatement.
+        if (numbers >= 2 && std::all_of(said.begin(), said.end(), [&shown](std::string const& fact)
+            {
+                return std::find(shown.begin(), shown.end(), fact) != shown.end();
+            }))
+        {
+            dropped = true;
+            continue;
+        }
+
+        if (!Trimmed(part).empty())
+            out += (out.empty() ? std::string() : std::string(before)) + std::string(part);
+    }
+
+    if (!dropped)
+        return std::string(sentence);
+
+    while (!out.empty() && (out.back() == ' ' || out.back() == ',' || out.back() == ';' || out.back() == ':'))
+        out.pop_back();
+
+    if (out.empty())
+        return out;
+
+    out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    if (out.back() != '.' && out.back() != '!' && out.back() != '?')
+        out += '.';
+
+    return out;
+}
+
+bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows)
+{
+    std::map<std::size_t, std::size_t> codes; // how often each code stands in what the model wrote
+    for (std::size_t i = 0; i < written.size();)
+    {
+        std::size_t handle = 0;
+        std::size_t length = 0;
+        if ((i == 0 || !IsWord(written[i - 1])) && ReadHandle(written.substr(i), handle, length) && rows.Find(handle))
+        {
+            ++codes[handle];
+            i += std::max<std::size_t>(length, 1);
+        }
+        else
+            ++i;
+    }
+
+    std::vector<std::string_view> const targets = LinkTargets(linked);
+    for (auto const& [handle, count] : codes)
+    {
+        std::string const name = InlineHandles("R" + std::to_string(handle), rows);
+        std::vector<std::string_view> const own = LinkTargets(name);
+        if (name.compare(0, 2, "[[") != 0 || own.empty())
+            continue;
+
+        if (static_cast<std::size_t>(std::count(targets.begin(), targets.end(), own.front())) > count)
+            return true;
+    }
+
+    return false;
+}
+
 std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain,
     std::vector<std::size_t>* listed)
 {
@@ -1490,9 +1808,12 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
                 && bare.find_first_not_of("R0123456789") == std::string_view::npos)
                 continue;
 
-            // A code inside the model's sentence stands for a row that is itself a sentence, or that begins with
-            // no link: it cannot be named in passing ("this goes from Stormwind...", "[Boots] drops it in ...",
-            // "is nearest; is the long walk"). The rows the sentence points at are shown in its place.
+            // A code inside the model's sentence stands for its row's subject, the link the row begins with
+            // ("[Darkshore] fits level 11; [Arathi Highlands] is too high"). A row that no link can stand for (a
+            // sentence about several things, one that begins with plain words) cannot be named in passing ("this
+            // goes from Stormwind...", "is nearest; is the long walk"): the rows the sentence points at are shown
+            // in its place. Every row written as a sentence was treated so, and seven sentences in ten that named
+            // a row were lost, most of them the opening of the answer.
             {
                 std::string pointed;
                 bool unnameable = false;
@@ -1506,8 +1827,9 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
                         {
                             pointed += "R" + std::to_string(handle) + "\n";
                             // What the code would become in the sentence: a link names the row, words do not.
-                            unnameable = unnameable || (!row->empty() && row->back() == '.')
-                                || InlineHandles("R" + std::to_string(handle), rows).compare(0, 2, "[[") != 0;
+                            unnameable = unnameable
+                                || (RowLabel(*row).empty()
+                                    && InlineHandles("R" + std::to_string(handle), rows).compare(0, 2, "[[") != 0);
                         }
 
                         i += std::max<std::size_t>(handleLength, 1);
@@ -2138,6 +2460,45 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "a handle inside a note becomes a link");
     expect(ExpandRows("R2: already on quest:1446", book) == "[[item:2]] - upgrade  already on [[quest:1446]]",
         "an id in a note becomes a link");
+    expect(RepeatsRow("You cannot use [[item:7]].", "You [[bad:cannot use]] [[item:7]].")
+        && !RepeatsRow("It costs 12000 honor at [[npc:9]].", "You [[bad:cannot use]] [[item:7]].")
+        && !RepeatsRow("Your class cannot wear cloth sets of others.", "You [[bad:cannot use]] [[item:7]]."),
+        "a sentence repeats a row only when all its links and numbers are in the row");
+    {
+        std::vector<std::uint32_t> const asked = NameSlices("health potion");
+        float const healing = SliceScore(NameSlices("Healing Potion"), asked);
+        float const minor = SliceScore(NameSlices("Minor Healing Potion"), asked);
+        expect(healing > 0.7f && healing - minor >= 0.1f && minor > SliceScore(NameSlices("Mana Potion"), asked)
+            && SliceScore(NameSlices("Sha'tar"), NameSlices("shatar")) == 1.0f
+            && SliceScore(NameSlices("Copper Bar"), asked) < 0.25f,
+            "a name is close by the three-letter slices it shares with what was asked");
+    }
+    expect(NamesTwice("[[npc:1]] is [[npc:1]], 41 yards west.")
+        && NamesTwice("[[loc:1:2.0:3.0:Stormwind]] or [[loc:1:2.0:3.0:>5 yd N;Stormwind]]")
+        && !NamesTwice("[[item:1]] and [[item:12]] fit; [[good:fine]], [[good:fine]].")
+        && !NamesTwice("[[dungeon:10]] is the normal version, [[dungeon:11]] the heroic."),
+        "a sentence that links one thing twice is told from one that links two things");
+    expect(TrimRepeats("[[dungeon:225]] needs no key, but at level 26 you are far below its level 66 minimum entry.",
+               "Level 26 is 40 below the level 66 that [[dungeon:225]] asks for.") == "[[dungeon:225]] needs no key."
+        && TrimRepeats("It is a 40-player raid.", "Level 40 is below [[dungeon:1]].") == "It is a 40-player raid."
+        && TrimRepeats("You are level 26 and 40 below 66.", "Level 26 is 40 below the level 66.").empty()
+        && TrimRepeats("Not running now. Its items (masks, sweets, level 80 necklaces) come in 42 days, for 14 days.",
+               "Not running: it starts in 42 days and lasts 14 days.")
+            == "Not running now. Its items (masks, sweets, level 80 necklaces) come in 42 days, for 14 days.",
+        "a part of a sentence that restates two numbers of a verdict row goes, the rest stays");
+    {
+        RowBook twice;
+        twice.Add("[[item:5]] (back cloth).");
+        twice.Add("[[item:5]] is dropped by [[npc:9]].");
+        twice.Add("[[npc:7]] takes the quest.");
+        expect(NamedMoreThanWritten("R1 is a cloak; R2 is its source.",
+                   "[[item:5]] is a cloak; [[item:5]] is its source.", twice)
+            && NamedMoreThanWritten("R3 is Clerk Daltry.", "[[npc:7]] is [[npc:7]].", twice)
+            && !NamedMoreThanWritten("R3 is nearest; R3 is an elite.", "[[npc:7]] is nearest; [[npc:7]] is an elite.",
+                   twice)
+            && !NamedMoreThanWritten("R1 comes from R3.", "[[item:5]] comes from [[npc:7]].", twice),
+            "a code that became a link the sentence holds more often than the code was written is found");
+    }
     expect(ExpandRows("R2 is the best pick.", book) == "[[item:2]] is the best pick.",
         "a handle that starts a sentence becomes a link");
     expect(ExpandRows("Take [[R2]] or (R3).", book) == "Take [[item:2]] or ([[quest:3]]).",
@@ -2147,6 +2508,19 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         == "R2-D2 is a pet.\nUse [[npc:1]] rank 4 of R77.",
         "words that look like handles stay");
     expect(ExpandRows("R4 here", book) == "plain text row", "a row without a link is shown in place of the sentence");
+    {
+        RowBook sentences;
+        sentences.Add("[[loc:148:50.0:50.0:Darkshore]] is for levels 11-19.");
+        sentences.Add("The recipe is taught by [[npc:5]] and by [[npc:6]].");
+        expect(ExpandRows("R1 fits level 11.", sentences) == "[[loc:148:50.0:50.0:Darkshore]] fits level 11."
+            && ExpandRows("R2 is where it is learned.", sentences)
+                == "The recipe is taught by [[npc:5]] and by [[npc:6]].",
+            "a sentence row is named by the link it begins with; one about several things is shown instead");
+        sentences.Add("Argent Dawn: Friendly, 4750 to Honored.");
+        sentences.Add("Cooking ([[dim:yours: 165]]): 77 of its 169 recipes make something you can use now.");
+        expect(ExpandRows("R3 is closest; R4 feeds you.", sentences) == "Argent Dawn is closest; Cooking feeds you.",
+            "a row without a link is named by the label it opens with");
+    }
     expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
     {
         LineTidier samePlace;

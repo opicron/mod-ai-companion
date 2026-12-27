@@ -153,6 +153,7 @@ struct ChatTurn
 {
     std::string Question;
     std::string Answer;
+    std::string Lookups; // the lookups that answer came from, as the model called them
 };
 
 struct Session
@@ -269,6 +270,14 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
                          { "content", "Character state right now (fresh with this message; it replaces whatever "
                                       "earlier messages said about the character, group, gear, quests or "
                                       "location):\n" + snapshot
+                                      // Next to the question, where it is read: under the earlier answer the
+                                      // model passed it by and answered "show all" with a list of quests.
+                                      + (session.History.empty() || session.History.back().Lookups.empty() ? std::string()
+                                             : "\nThe lookups behind your previous answer: " + session.History.back().Lookups
+                                               + "\nA question that only continues it (\"show all\", \"more\", \"the "
+                                                 "rest\", \"and for horde?\", \"which is closest\") is about those: "
+                                                 "call the same lookup again, with \"all\": true for the whole list, or "
+                                                 "with the one thing changed.\n")
                                       + "\nQuestion: " + question } });
     return messages;
 }
@@ -1460,6 +1469,36 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 }
         }
 
+        // A sentence that links one thing twice ("[Sanuye Runetotem] is [Sanuye Runetotem], 41 yards west": the
+        // model wrote a row's code and the name beside it) reads garbled, and its rows are shown already. On the
+        // recorded round this was five of the eight garbled sentences among the 120 that name a row.
+        if (done && modelSentence && !sentenceDropped)
+        {
+            std::string all = tidy;
+            while (!all.empty() && (all.back() == '\n' || all.back() == ' '))
+                all.pop_back();
+
+            std::size_t const lastBreak = all.rfind('\n');
+            std::string const last = lastBreak == std::string::npos ? all : all.substr(lastBreak + 1);
+            // The same line as the model wrote it, with its codes: a code written twice may stand twice.
+            std::string_view written = text;
+            while (!written.empty() && (written.back() == '\n' || written.back() == ' '))
+                written.remove_suffix(1);
+
+            if (std::size_t const at = written.rfind('\n'); at != std::string_view::npos)
+                written.remove_prefix(at + 1);
+
+            if (NamedMoreThanWritten(written, last, job.Rows))
+                if (std::size_t const cut = tidy.rfind(last); cut != std::string::npos)
+                {
+                    Note(job, config, "a row code became a link the sentence held already: left out");
+                    sentenceDropped = true;
+                    tidy.erase(cut);
+                    while (!tidy.empty() && tidy.back() == '\n')
+                        tidy.pop_back();
+                }
+        }
+
         // The sentence opens the answer: it says what the entries under it are the detail of. Where the server
         // wrote the opening itself (a verdict row), the model's is left out.
         if (done && modelSentence && !sentenceDropped && session.Shown.empty())
@@ -1474,14 +1513,43 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 while (!tidy.empty() && tidy.back() == '\n')
                     tidy.pop_back();
 
-                bool opened = false;
+                // The verdict rows of the server that the answer shows: one of them opens it.
+                std::vector<std::string const*> verdicts;
                 for (RowBook::Lead const& lead : job.Rows.Leads())
                     if (std::string const* row = job.Rows.Find(lead.Row);
                         row && !row->empty() && tidy.find(*row) != std::string::npos)
-                        opened = true;
+                        verdicts.push_back(row);
 
-                if (opened)
-                    Note(job, config, "the server's opening sentence stands: the model's sentence left out");
+                if (!verdicts.empty())
+                {
+                    // A verdict may not be all that was asked ("how much is it" under "you cannot use it", "no
+                    // key is needed" under a verdict on the level): the model's sentence stays, as the closing
+                    // line, but for what only repeats one of those rows. Left out under every verdict, the
+                    // sentence that held the answer was lost with it.
+                    // Clause by clause: one whose facts are all in a verdict row goes, what the sentence adds
+                    // stays ("Your Alchemy is only 1/75 with 3 recipes known; [X] and [Y] are the next to learn"
+                    // stood under a row that had said the first half).
+                    // The verdict rows are read together: a sentence whose facts were spread over two of them
+                    // ("[Noxxion] is level 46, 20 above you") repeated them all the same.
+                    std::string shownVerdicts;
+                    for (std::string const* row : verdicts)
+                        shownVerdicts += *row + "\n";
+
+                    // Only the parts that restate two or more numbers of those rows go: taken out whole when
+                    // every fact stood in a row, "needs no key" and "a 40-player raid" went with the numbers.
+                    std::string kept = TrimRepeats(sentence, shownVerdicts);
+                    if (kept != sentence)
+                        Note(job, config, kept.empty()
+                            ? "the model's sentence only repeated a verdict row of the server: left out"
+                            : "a part of the model's sentence repeated a verdict row of the server: left out");
+
+                    // A sentence that began as the note behind a row code starts in lower case.
+                    if (!kept.empty())
+                    {
+                        kept[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(kept[0])));
+                        tidy += "\n" + kept;
+                    }
+                }
                 else if (!sentence.empty())
                     tidy = sentence + "\n" + tidy;
             }
@@ -1625,8 +1693,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             // moment, and seeing whole rows "it wrote" teaches the model to write rows itself.
             // The lookups behind it go along: "show all" or "and for horde?" as the next question had nothing
             // to repeat, and the model asked the player what was meant.
-            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown)
-                + (job.LookupNote.empty() ? std::string() : "\n(lookups behind this answer: " + job.LookupNote + ")") });
+            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown), job.LookupNote });
             session.Shown.clear();
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();

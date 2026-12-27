@@ -47,6 +47,10 @@ std::string BuildSnapshot(Player* player);
 
 // English name of a talent tree of a class, by tab page (0 to 2).
 char const* TreeName(unsigned char cls, unsigned char tab);
+
+// The name the character state gives an equipment slot ("Shoulders", "Ring 1", "Main hand"): a lookup that
+// speaks of a worn piece names its slot the same way.
+char const* EquipmentSlotName(unsigned char slot);
 }
 
 #endif

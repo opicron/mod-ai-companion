@@ -200,7 +200,8 @@ AICompanion.Style = ""
 #                  party, professions in one tool), "route" and "nearby" (the
 #                  flight and nearest lookups under a shorter name), "find"
 #                  (every list in one tool: items, quests, creatures,
-#                  gathering, spells, recipes), "explain" (everything about one
+#                  gathering, spells, recipes, enchants), "explain" (everything
+#                  about one
 #                  named thing in one tool: item, sources, npc, offers, loot,
 #                  object, quest, chain, spell, zone, dungeon). The lookups
 #                  underneath are unchanged. Leave one out to offer its

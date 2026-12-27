@@ -294,6 +294,11 @@ char const* TreeName(uint8 cls, uint8 tab)
     return TalentTreeName(cls, tab);
 }
 
+char const* EquipmentSlotName(unsigned char slot)
+{
+    return SlotName(slot);
+}
+
 std::string BuildSnapshot(Player* player)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
@@ -400,7 +405,7 @@ std::string BuildSnapshot(Player* player)
         if (status == QUEST_STATUS_COMPLETE)
         {
             ++readyCount;
-            std::string const taker = QuestTurnIn(questId);
+            std::string const taker = QuestTurnIn(player, questId);
             state = "ready to turn in" + (taker.empty() ? std::string() : " to " + taker);
         }
         else if (status == QUEST_STATUS_FAILED)

@@ -1101,6 +1101,15 @@ local function AppendAnswer(text)
     Relayout()
 end
 
+-- The answer's last line has no line break behind it, so a waypoint still waiting for a link on that
+-- line (a route step ends with its place) is drawn now: without this the last step lost its place link.
+local function FlushLooseWaypoint()
+    local tail = LooseWaypoint()
+    if tail ~= "" then
+        AppendAnswer(tail)
+    end
+end
+
 local function FinishAnswer()
     ClearStatus()
     lineSubject = nil
@@ -1295,8 +1304,10 @@ local function OnServerMessage(message)
     elseif verb == "T" then
         ToolCalled(Decode(body))
     elseif verb == "END" then
+        FlushLooseWaypoint()
         FinishAnswer()
     elseif verb == "ERR" then
+        FlushLooseWaypoint()
         FinishAnswer()
         Note(Decode(body), COLOR_ERROR)
     end
@@ -1802,6 +1813,10 @@ local function CreateUI()
         end
         local timeout = state.ready and RESPONSE_TIMEOUT or HANDSHAKE_TIMEOUT
         if state.activeId and GetTime() - state.lastActivity > timeout then
+            -- The server is told too: it would otherwise keep the question open and refuse the next one.
+            if state.ready then
+                SendRaw("CANCEL~" .. state.activeId)
+            end
             FinishAnswer()
             if state.ready then
                 Note("No response from the server.", COLOR_ERROR)

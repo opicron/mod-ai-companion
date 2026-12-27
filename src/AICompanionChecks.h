@@ -3,6 +3,7 @@
 #ifndef MOD_AI_COMPANION_CHECKS_H
 #define MOD_AI_COMPANION_CHECKS_H
 
+#include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <functional>
@@ -66,6 +67,8 @@ std::vector<std::string> ToolSchemaProblems(nlohmann::json const& definitions);
 
 // What a lookup appends to an entry it has a row for, followed by the handle ("R3").
 inline constexpr std::string_view RowTag = " || handle ";
+// How a line with a conclusion of the server begins in a lookup result.
+inline constexpr std::string_view VerdictPrefix = "Verdict (worked out by the server)";
 
 // Put into the stream of the model's text where a round that went on to lookups ends (a line of
 // its own). Never shown.
@@ -117,6 +120,9 @@ public:
         // The verdict is all its lookup result holds ("nothing here is near your level"): it is the
         // answer of that lookup, and the server shows it at the top of the answer whatever else is shown.
         bool                     Alone = false;
+        // A verdict that says no ("your quest log is empty"). It may not be all the question asked, so the
+        // model's sentence is kept under it.
+        bool                     No = false;
     };
     // `lookup` names the kind of lookup the result came from: a result that holds nothing but a verdict
     // ("nothing for Mining in this zone") stands over the rows of the other results of that same kind in
@@ -215,6 +221,38 @@ std::string CollapseEcho(std::string_view text);
 // Lines that are one handle each and follow each other are put in handle order, which is the order
 // the lookups listed their entries in: the same rows then always come out in the same order.
 std::string SortHandleRuns(std::string_view text);
+// The facts a line of answer text states: its link targets ("item:123") and its runs of digits outside them.
+std::vector<std::string> Facts(std::string_view linked);
+
+// Whether a sentence states nothing that a row does not: it holds facts and every one of them is in the row.
+// No words are compared, so a sentence without facts is never called a repeat.
+bool RepeatsRow(std::string_view sentence, std::string_view row);
+
+// The three-letter slices of a name, each once and sorted: lower case, apostrophes dropped, anything else that
+// is no letter or digit a word break, every word with its two edges marked ("^he", "hea" ... "on$").
+std::vector<std::uint32_t> NameSlices(std::string_view name);
+
+// How close two names are by their slices, from 0 to 1: twice what they share over what both have. "health
+// potion" stands at 0.72 to "Healing Potion" and at 0.55 to "Mana Potion". No word is looked up in a list.
+float SliceScore(std::vector<std::uint32_t> const& name, std::vector<std::uint32_t> const& query);
+
+// Whether a sentence links one thing twice ("[Sanuye Runetotem] is [Sanuye Runetotem], 41 yards west": the model
+// wrote a row's code and the name beside it, and both became the link). A place counts by where it is, a styled
+// part is no link.
+bool NamesTwice(std::string_view sentence);
+
+// What is left of the model's sentence when the parts that only restate a shown verdict row are taken out. A
+// part (between "; ", ". " and ", ", outside round brackets and links) goes when it states two or more numbers
+// and every fact in it stands in those rows: "[The Nexus] needs no key, but at level 26 you are far below its
+// level 66 minimum" keeps its first part. Measured on 111 read sentences: all 53 that held the answer or added
+// something stay. Empty when nothing is left.
+std::string TrimRepeats(std::string_view sentence, std::string_view verdictRows);
+
+// Whether a row code of the model's sentence became a link that stands in the finished sentence more often than
+// that code was written: two codes for one thing ("[Cape] is a rare cloak; [Cape] is its only source"), or the
+// name written beside the code and linked again ("[Krunn] is Krunn"). A code written twice may stand twice.
+bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows);
+
 std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {},
     std::vector<std::size_t>* listed = nullptr);
 
