@@ -1,0 +1,1802 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "AICompanionCompose.h"
+
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <utility>
+
+namespace AICompanion
+{
+namespace
+{
+constexpr std::size_t RowBudget = 8;    // plain rows an answer shows of the lists the model picked from
+constexpr std::size_t LeadBrings = 3;   // entries a header written alone brings; rows that make a list a list
+constexpr std::size_t MaxNoteWords = 6; // of the model's own words behind a row, as ExpandRows cuts them
+constexpr std::size_t MinQuoteBytes = 12; // a verdict row's first part shorter than this is no quote of it
+constexpr std::size_t MaxLeadWords = 25; // a longer line in front of the list is the model thinking aloud
+constexpr std::size_t Top = 0;          // the mention of a row the server shows first, before any line of the model
+constexpr std::string_view ReasoningEnd = "</think>";
+
+std::string_view Trimmed(std::string_view text)
+{
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+        text.remove_prefix(1);
+
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+        text.remove_suffix(1);
+
+    return text;
+}
+
+std::string Lowered(std::string text)
+{
+    std::transform(text.begin(), text.end(), text.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
+std::vector<std::string_view> LinesOf(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        lines.push_back(text.substr(start, end - start));
+        start = end + 1;
+    }
+
+    return lines;
+}
+
+// At most `count` words of `text`.
+std::string FirstWords(std::string_view text, std::size_t count)
+{
+    std::size_t end = 0;
+    for (std::size_t words = 0; words < count && end < text.size(); ++words)
+    {
+        end = text.find_first_not_of(' ', end);
+        if (end == std::string_view::npos)
+            return std::string(text);
+
+        end = std::min(text.find(' ', end), text.size());
+    }
+
+    return std::string(Trimmed(text.substr(0, end)));
+}
+
+std::size_t WordCount(std::string_view text)
+{
+    std::size_t words = 0;
+    bool inWord = false;
+    for (char const c : text)
+    {
+        bool const space = std::isspace(static_cast<unsigned char>(c)) != 0;
+        if (!space && !inWord)
+            ++words;
+
+        inWord = !space;
+    }
+
+    return words;
+}
+
+// Whether no sentence ends inside the line: it is one sentence, or less.
+bool OneSentence(std::string_view line)
+{
+    line = Trimmed(line);
+    for (std::size_t i = 0; i + 1 < line.size(); ++i)
+        if ((line[i] == '.' || line[i] == '!' || line[i] == '?') && line[i + 1] == ' ')
+            return false;
+
+    return true;
+}
+
+// A styled part without what would end its marker early.
+std::string CleanPart(std::string_view text)
+{
+    std::string out;
+    for (char const c : text)
+        if (c != '[' && c != ']')
+            out += c;
+
+    return out;
+}
+
+// A linked text with its styled parts as their words, for when the server gives no better reading of it.
+std::string StyledAsWords(std::string const& linked)
+{
+    std::string out;
+    for (std::size_t i = 0; i < linked.size();)
+    {
+        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? linked.find("]]", i) : std::string::npos;
+        if (close == std::string::npos)
+        {
+            out += linked[i++];
+            continue;
+        }
+
+        std::string_view const body = std::string_view(linked).substr(i + 2, close - i - 2);
+        std::string_view const kind = body.substr(0, body.find(':'));
+        if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad")
+            out.append(body.substr(std::min(kind.size() + 1, body.size())));
+        else
+            out.append(linked, i, close + 2 - i);
+
+        i = close + 2;
+    }
+
+    return out;
+}
+
+// A row code left in a finished line: "R" and a digit with no letter or digit in front.
+bool HoldsCode(std::string_view line)
+{
+    for (std::size_t i = 0; i + 1 < line.size(); ++i)
+        if (line[i] == 'R' && std::isdigit(static_cast<unsigned char>(line[i + 1]))
+            && (i == 0 || !std::isalnum(static_cast<unsigned char>(line[i - 1]))))
+            return true;
+
+    return false;
+}
+
+std::string CountLine(std::size_t hidden)
+{
+    return "(" + std::to_string(hidden) + " more not shown)";
+}
+
+// The count of the lists an answer shows no row of: they have no row of their own to stand under, so one
+// line at the end of the rows says them together, and says that it is not about the list above it.
+std::string OtherListsLine(std::size_t hidden, std::size_t lists)
+{
+    std::string const where = lists == 1 ? "another list" : std::to_string(lists) + " other lists";
+    return "(in " + where + ": " + std::to_string(hidden) + " more not shown)";
+}
+
+bool Leads(RowKind kind)
+{
+    return kind == RowKind::Verdict || kind == RowKind::No;
+}
+
+// A line of the model's own.
+struct OwnText
+{
+    std::string Written;       // as the model wrote it (a note without the codes it stood behind)
+    std::size_t After = 0;     // the row the model listed last before it; 0: none
+    std::size_t Line = 0;
+    std::size_t Listed = 0;    // how many rows the model had brought in when it wrote the line: a range in it
+                               // is read against those
+    // The rows whose codes it stood behind, as the note of a row shown already ("R1: only for Paladin" under
+    // the row R1). Such a line begins in lower case, and it is a gloss of those rows, not the answer's opening.
+    std::vector<std::size_t> About;
+    bool        Blank = false;
+};
+
+// A row the answer shows.
+struct Want
+{
+    std::size_t Mention = Top; // the line of the model's text it is shown for; what the server adds takes the
+                               // mention of what it was added for
+    bool        Entry = false;   // the model listed it by its code on a line of its own
+    bool        Brought = false; // added so a verdict or header stands over something: the budget leaves it
+    bool        Whole = false;   // of a list shown whole: outside the budget
+    std::string Note;            // the model's words behind its code
+    std::size_t Listed = 0;      // as OwnText::Listed, for the note
+};
+
+// The block of rows that stand together: a list, or the rows of one lookup that are in no list.
+using BlockKey = std::pair<std::uint32_t, std::uint32_t>;
+
+struct Block
+{
+    std::size_t              Mention = 0;
+    std::size_t              Low = 0; // its lowest handle
+    std::vector<std::size_t> Rows;
+};
+}
+
+ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
+    ComposeHooks const& hooks)
+{
+    ComposedAnswer answer;
+    // An answer the model did not write is none: no row is shown for a text that never came.
+    if (Trimmed(finalText).empty())
+        return answer;
+
+    auto const link = [&hooks](std::string const& line) { return hooks.Link ? hooks.Link(line) : line; };
+    auto const plain = [&hooks](std::string const& linked)
+    {
+        return hooks.Plain ? hooks.Plain(linked) : StyledAsWords(linked);
+    };
+
+    std::map<std::size_t, std::vector<std::size_t>> underOf;
+    auto const under = [&](std::size_t lead) -> std::vector<std::size_t> const&
+    {
+        auto found = underOf.find(lead);
+        if (found == underOf.end())
+            found = underOf.emplace(lead, rows.Under(lead)).first;
+
+        return found->second;
+    };
+
+    std::vector<std::size_t> const certain = rows.Certain();
+    std::map<std::size_t, Want> wanted;
+    std::map<std::size_t, std::size_t> named; // rows a sentence names by a link, and the line it does so on
+    auto const want = [&wanted](std::size_t row, std::size_t mention) -> Want&
+    {
+        auto const [at, added] = wanted.try_emplace(row);
+        if (added)
+            at->second.Mention = mention;
+        else
+            at->second.Mention = std::min(at->second.Mention, mention);
+
+        return at->second;
+    };
+
+    // Whether a row is in the answer already when a line of the model's text is read: listed before, shown
+    // first by the server, or a verdict over something listed or named before.
+    auto const shownSoFar = [&](std::size_t row)
+    {
+        if (wanted.count(row) || std::find(certain.begin(), certain.end(), row) != certain.end())
+            return true;
+
+        if (!Leads(rows.KindOf(row)))
+            return false;
+
+        std::vector<std::size_t> const& members = under(row);
+        return std::any_of(members.begin(), members.end(),
+            [&](std::size_t member) { return wanted.count(member) || named.count(member); });
+    };
+
+    // ------------------------------------------------------------------------------------------
+    // 1. The model's text, line by line: the rows it lists, and its own words
+    // ------------------------------------------------------------------------------------------
+    std::vector<OwnText> texts;
+    // The rows the model's text brought in, in the order it did. A range ("R10-R6") is read against them, as
+    // ExpandRows reads it: after listing R10, R2 and R6 it is those three, not the rows 6 to 10 by number.
+    std::vector<std::size_t> inOrder;
+    std::vector<std::size_t> noted; // the rows the model wrote a note behind
+    auto const bring = [&](std::size_t row, std::size_t mention) -> Want&
+    {
+        if (!wanted.count(row))
+            inOrder.push_back(row);
+
+        return want(row, mention);
+    };
+    auto const upTo = [&inOrder](std::size_t count)
+    {
+        return std::vector<std::size_t>(inOrder.begin(),
+            inOrder.begin() + static_cast<std::ptrdiff_t>(std::min(count, inOrder.size())));
+    };
+
+    std::size_t lastListed = 0;
+    std::vector<std::string_view> const lines = LinesOf(finalText);
+    for (std::size_t index = 0; index < lines.size(); ++index)
+    {
+        std::size_t const mention = index + 1;
+        std::string words(lines[index]);
+        std::vector<std::size_t> about; // the rows shown already whose codes the words stood behind
+        // A note behind codes is read again as a line of its own ("R1: R2 is the pick"), as often as it begins
+        // with codes: each reading is shorter than the one before.
+        for (std::size_t before = words.size() + 1; words.size() < before;)
+        {
+            before = words.size();
+            CodeLine const code = ReadCodeLine(words, rows, &inOrder);
+            if (code.Kind == CodeLine::Type::Blank)
+            {
+                if (about.empty())
+                {
+                    OwnText blank;
+                    blank.Blank = true;
+                    blank.Line = mention;
+                    texts.push_back(std::move(blank));
+                }
+
+                break;
+            }
+
+            if (code.Kind == CodeLine::Type::Nothing)
+                break;
+
+            if (code.Kind == CodeLine::Type::Entry)
+            {
+                std::vector<std::size_t> fresh;
+                for (std::size_t const row : code.Rows)
+                {
+                    if (!shownSoFar(row))
+                        fresh.push_back(row);
+                    // A row a sentence only pointed at before is listed now, by its code on a line of its own.
+                    else if (auto const pointed = wanted.find(row); pointed != wanted.end())
+                        pointed->second.Entry = true;
+                }
+
+                if (fresh.empty())
+                {
+                    // Every row of the line is in the answer already: what the model wrote behind the codes
+                    // is a sentence about them ("R1: only for Paladin" under the row R1), not a second entry.
+                    if (code.Note.empty())
+                        break;
+
+                    about.insert(about.end(), code.Rows.begin(), code.Rows.end());
+                    words = code.Note;
+                    continue;
+                }
+
+                for (std::size_t const row : fresh)
+                    bring(row, mention).Entry = true;
+
+                lastListed = fresh.back();
+                if (!code.Note.empty())
+                {
+                    Want& how = wanted[fresh.back()];
+                    how.Note = code.Note;
+                    how.Listed = inOrder.size();
+                    noted.push_back(fresh.back());
+                }
+
+                break;
+            }
+
+            std::size_t const listedBefore = inOrder.size();
+            NamedLine const line = NameRows(words, rows, &inOrder);
+            // Rows pointed at beside the words are shown; so are those a code in the words cannot name, in
+            // the place of the line.
+            for (std::size_t const row : line.Unnamed ? line.Rows : line.Beside)
+            {
+                Want& how = bring(row, mention);
+                // A header that is pointed at is listed: it comes with its entries, as when its code stands
+                // alone. Pointed at and then left without them, neither the sentence nor the header remained.
+                if (rows.KindOf(row) == RowKind::Header)
+                    how.Entry = true;
+            }
+
+            if (line.Unnamed)
+            {
+                answer.Notes.emplace_back("the model's sentence named a row no link can stand for: its rows are "
+                                          "shown instead");
+                break;
+            }
+
+            for (std::size_t const row : line.Rows)
+            {
+                if (std::find(line.Beside.begin(), line.Beside.end(), row) != line.Beside.end())
+                    continue;
+
+                // A verdict the sentence names is shown as the row it is; any other row is named by its link.
+                if (Leads(rows.KindOf(row)))
+                    bring(row, mention);
+                else
+                    named.try_emplace(row, mention);
+            }
+
+            OwnText text;
+            text.Written = words;
+            text.After = lastListed;
+            text.Line = mention;
+            text.Listed = listedBefore;
+            text.About = about;
+            texts.push_back(std::move(text));
+            break;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // 2. What the server adds: the rows that open the answer, whole lists, entries under a lone header
+    // ------------------------------------------------------------------------------------------
+    // What the player was sent already stays first, in the order sent and each row once; then the certain rows.
+    std::vector<std::size_t> top;
+    for (std::size_t const row : sent)
+        if (rows.Find(row) && std::find(top.begin(), top.end(), row) == top.end())
+            top.push_back(row);
+
+    std::set<std::size_t> const sentRows(top.begin(), top.end());
+    for (std::size_t const row : certain)
+        if (rows.Find(row) && std::find(top.begin(), top.end(), row) == top.end())
+            top.push_back(row);
+
+    auto const onTop = [&top](std::size_t row) { return std::find(top.begin(), top.end(), row) != top.end(); };
+
+    // The verdicts and headers the model listed by their own code.
+    std::vector<std::size_t> listedLeads;
+    for (auto const& [row, how] : wanted)
+        if (how.Entry && rows.KindOf(row) != RowKind::Plain)
+            listedLeads.push_back(row);
+
+    // Entries the composer itself takes out of a list: past the cap of a whole list, past the budget.
+    std::map<std::uint16_t, std::size_t> cutOf;
+    auto const keyOf = [&rows](std::size_t row)
+    {
+        std::uint16_t const list = rows.ListOf(row);
+        return list ? BlockKey(0, list) : BlockKey(1u + rows.LookupOf(row), 0);
+    };
+
+    for (std::vector<std::size_t> const& group : rows.Wholes())
+    {
+        // One of its codes written anywhere, or the code of a verdict that stands over it, shows it whole.
+        std::size_t mention = 0;
+        auto const seen = [&mention](std::size_t at) { mention = mention ? std::min(mention, at) : at; };
+        for (std::size_t const row : group)
+        {
+            if (auto const found = wanted.find(row); found != wanted.end())
+                seen(std::max<std::size_t>(found->second.Mention, 1));
+
+            if (auto const found = named.find(row); found != named.end())
+                seen(found->second);
+        }
+
+        for (std::size_t const lead : listedLeads)
+            if (std::vector<std::size_t> const& members = under(lead);
+                std::any_of(members.begin(), members.end(),
+                    [&group](std::size_t member) { return std::binary_search(group.begin(), group.end(), member); }))
+                seen(std::max<std::size_t>(wanted[lead].Mention, 1));
+
+        if (!mention)
+            continue;
+
+        // Each list of the group is whole up to MaxPinnedEntries of it ("list every one" over four herbs, three
+        // kinds of ore and nine fish is three lists, none of them long). A row that stands on top is one of
+        // them and stays. The rows of the group that are in no list (a result line with several codes gives
+        // only its last one to the list) are few and all come.
+        std::map<std::uint16_t, std::size_t> shown;
+        for (std::size_t const row : group)
+            if (rows.Find(row) && onTop(row))
+                ++shown[rows.ListOf(row)];
+
+        for (std::size_t const row : group)
+        {
+            if (!rows.Find(row) || onTop(row))
+                continue;
+
+            std::uint16_t const list = rows.ListOf(row);
+            if (!list || ++shown[list] <= MaxPinnedEntries)
+                want(row, mention).Whole = true;
+            else
+            {
+                // Past what a whole list may show: counted, not shown.
+                wanted.erase(row);
+                ++cutOf[list];
+            }
+        }
+    }
+
+    // A header the model wrote by its own code, with too little shown of its list ("sells 12 items" and no
+    // item under it): the first entries come with it. A verdict is whole in itself and brings nothing: "its
+    // loot is for later" under a boss needs no loot rows.
+    for (std::size_t const lead : listedLeads)
+    {
+        if (rows.KindOf(lead) != RowKind::Header)
+            continue;
+
+        std::vector<std::size_t> members;
+        for (std::size_t const member : under(lead))
+            if (rows.Find(member))
+                members.push_back(member);
+
+        std::size_t const needed = std::min(LeadBrings, members.size());
+        std::size_t have = static_cast<std::size_t>(std::count_if(members.begin(), members.end(),
+            [&wanted](std::size_t member) { return wanted.count(member) != 0; }));
+        std::size_t const mention = wanted[lead].Mention;
+        for (std::size_t i = 0; i < members.size() && have < needed; ++i)
+            if (!wanted.count(members[i]))
+            {
+                want(members[i], mention).Brought = true;
+                ++have;
+            }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // 3. Order, a text once, the budget, and where the headers and verdicts go
+    // ------------------------------------------------------------------------------------------
+    std::map<BlockKey, Block> blocks;
+    for (auto const& [row, how] : wanted)
+    {
+        if (onTop(row) || Leads(rows.KindOf(row)) || !rows.Find(row))
+            continue;
+
+        Block& block = blocks[keyOf(row)];
+        block.Mention = block.Rows.empty() ? how.Mention : std::min(block.Mention, how.Mention);
+        block.Low = block.Rows.empty() ? row : std::min(block.Low, row);
+        block.Rows.push_back(row);
+    }
+
+    std::vector<BlockKey> order;
+    for (auto& [key, block] : blocks)
+    {
+        // A header stands in front of its entries whatever its number.
+        std::stable_sort(block.Rows.begin(), block.Rows.end(), [&rows](std::size_t left, std::size_t right)
+        {
+            bool const headLeft = rows.KindOf(left) == RowKind::Header;
+            bool const headRight = rows.KindOf(right) == RowKind::Header;
+            return headLeft != headRight ? headLeft : left < right;
+        });
+        order.push_back(key);
+    }
+
+    // The lists of a lookup that opened them itself stand in the order the model wrote of them. Lists adopted
+    // from the sections of a lookup text stay in the lookup's own order, and it is the lookups that follow the
+    // model: the sections are not always the lists they look like (the second match of a dungeon lookup begins
+    // in the last section of the first), and in handle order such a lookup still reads as it was written.
+    std::map<std::uint16_t, std::size_t> lookupMention;
+    for (auto const& [key, block] : blocks)
+    {
+        std::uint16_t const lookup = rows.LookupOf(block.Low);
+        auto const [at, added] = lookupMention.try_emplace(lookup, block.Mention);
+        if (!added)
+            at->second = std::min(at->second, block.Mention);
+    }
+
+    auto const ownLists = [&rows](std::size_t row)
+    {
+        std::uint16_t const lookup = rows.LookupOf(row);
+        return lookup && rows.Lookups()[lookup - 1].OwnLists;
+    };
+    std::sort(order.begin(), order.end(), [&](BlockKey const& left, BlockKey const& right)
+    {
+        Block const& a = blocks[left];
+        Block const& b = blocks[right];
+        std::size_t const mentionA = ownLists(a.Low) ? a.Mention : lookupMention[rows.LookupOf(a.Low)];
+        std::size_t const mentionB = ownLists(b.Low) ? b.Mention : lookupMention[rows.LookupOf(b.Low)];
+        return mentionA != mentionB ? mentionA < mentionB : a.Low < b.Low;
+    });
+
+    // A text two rows share is shown once: the later row is in the answer without a line of its own ("minimum
+    // level 80" under the 10-player raid and again under the 25-player one). A verdict is read as the player
+    // reads it: "You are in no group: [Azjol-Nerub] needs 5 players" for the normal dungeon and for the heroic
+    // one is the same statement twice. Two entries that link two things of one name stay two entries.
+    std::map<std::size_t, std::string> wordsOf;
+    auto const words = [&](std::size_t row) -> std::string const&
+    {
+        auto found = wordsOf.find(row);
+        if (found == wordsOf.end())
+        {
+            std::string const& text = *rows.Find(row);
+            found = wordsOf.emplace(row, Leads(rows.KindOf(row)) ? plain(link(text)) : text).first;
+        }
+
+        return found->second;
+    };
+
+    std::vector<std::size_t> body; // the rows under the opening ones, verdicts not yet among them
+    for (BlockKey const& key : order)
+        for (std::size_t const row : blocks[key].Rows)
+            body.push_back(row);
+
+    // All the rows of a lookup with adopted lists are in handle order, also the ones its text puts in no section
+    // (a line with several codes gives only its last one to the section).
+    for (std::size_t from = 0; from < body.size();)
+    {
+        std::size_t to = from + 1;
+        while (to < body.size() && rows.LookupOf(body[to]) == rows.LookupOf(body[from]))
+            ++to;
+
+        if (!ownLists(body[from]))
+            std::sort(body.begin() + static_cast<std::ptrdiff_t>(from), body.begin() + static_cast<std::ptrdiff_t>(to));
+
+        from = to;
+    }
+
+    std::set<std::size_t> twice;
+    auto const markRepeats = [&]
+    {
+        twice.clear();
+        std::set<std::string> seenTexts;
+        for (std::size_t const row : top)
+            seenTexts.insert(words(row));
+
+        for (std::size_t const row : body)
+            if (!seenTexts.insert(words(row)).second)
+                twice.insert(row);
+    };
+
+    // The budget, for the entries of lists that hold more than the answer can show: the lists a lookup cut or
+    // handed over as lists. The rows of a lookup about one thing (a dungeon's requirements, the sources of an
+    // item) are its full picture and stay. A list shown as a list (more than three rows) loses its tail first,
+    // the longest before the others; after that the answer loses rows from its end.
+    {
+        auto const counted = [&](std::size_t row)
+        {
+            std::uint16_t const list = rows.ListOf(row);
+            return rows.KindOf(row) == RowKind::Plain && list && rows.Lists()[list - 1].Counted;
+        };
+        // An entry on top was sent or is certain: it uses the budget and cannot be taken back.
+        std::size_t const fixed = static_cast<std::size_t>(std::count_if(top.begin(), top.end(), counted));
+        for (;;)
+        {
+            // Which row repeats which is read again after every cut: when the row that held a text goes, the
+            // next row with that text is shown, and counted, in its place. Marked once before the budget, that
+            // row stayed a repeat of a row no longer there and its text stood nowhere.
+            markRepeats();
+            std::map<BlockKey, std::vector<std::size_t>> open;
+            std::size_t total = fixed;
+            for (BlockKey const& key : order)
+                for (std::size_t const row : blocks[key].Rows)
+                    if (Want const& how = wanted[row];
+                        counted(row) && !how.Whole && !how.Brought && !twice.count(row))
+                    {
+                        open[key].push_back(row);
+                        ++total;
+                    }
+
+            if (total <= RowBudget)
+                break;
+
+            BlockKey const* from = nullptr;
+            for (auto it = order.rbegin(); it != order.rend(); ++it)
+                if (open[*it].size() > LeadBrings && (!from || open[*it].size() > open[*from].size()))
+                    from = &*it;
+
+            for (auto it = order.rbegin(); !from && it != order.rend(); ++it)
+                if (!open[*it].empty())
+                    from = &*it;
+
+            if (!from)
+                break;
+
+            std::size_t const row = open[*from].back();
+            std::vector<std::size_t>& shown = blocks[*from].Rows;
+            shown.erase(std::remove(shown.begin(), shown.end(), row), shown.end());
+            body.erase(std::remove(body.begin(), body.end(), row), body.end());
+            wanted.erase(row);
+            ++cutOf[static_cast<std::uint16_t>(from->second)];
+        }
+
+        // A list with nothing left stands nowhere among the rows: step 4 counts it in the closing line.
+        order.erase(std::remove_if(order.begin(), order.end(),
+            [&blocks](BlockKey const& key) { return blocks[key].Rows.empty(); }), order.end());
+    }
+
+    // A header is shown with its list: when enough of the list is, or when the model wrote its code.
+    for (std::size_t i = 0; i < rows.Lists().size(); ++i)
+    {
+        RowBook::List const& list = rows.Lists()[i];
+        if (!list.Head || !rows.Find(list.Head) || onTop(list.Head))
+            continue;
+
+        std::size_t const shown = static_cast<std::size_t>(std::count_if(list.Members.begin(), list.Members.end(),
+            [&wanted](std::size_t member) { return wanted.count(member) != 0; }));
+        bool const enough = shown && shown >= std::min(LeadBrings, list.Members.size());
+        auto const at = std::find(body.begin(), body.end(), list.Head);
+        if (at != body.end() && !enough && !list.Members.empty())
+        {
+            body.erase(at);
+            wanted.erase(list.Head);
+        }
+        else if (at == body.end() && enough)
+        {
+            auto const first = std::find_if(body.begin(), body.end(),
+                [&list](std::size_t row)
+                {
+                    return std::find(list.Members.begin(), list.Members.end(), row) != list.Members.end();
+                });
+            if (first != body.end())
+            {
+                want(list.Head, wanted[*first].Mention);
+                body.insert(first, list.Head);
+            }
+        }
+    }
+
+    // The verdicts. One its lookup registered as a verdict goes in front of the first shown row it stands over.
+    // One adopted from marker text keeps the place its lookup gave it among that lookup's rows: such a lookup
+    // may write the thing's own row first and its judgement under it ("[Booty Bay], part of Stranglethorn Vale"
+    // above "Level 23 is 8 below the level range"), and which of the two answers is the question's to say, not
+    // the server's. A verdict with nothing shown under it (the model wrote its code alone, or only named one of
+    // its rows in a sentence) stands where it was written.
+    std::map<std::size_t, std::vector<std::size_t>> inFront; // a row and the verdicts that go in front of it
+    std::map<std::size_t, std::vector<std::size_t>> behind;  // a row and the verdicts that go behind it
+    std::vector<std::pair<std::size_t, std::size_t>> alone;   // mention, verdict
+    for (std::size_t row = 1; row <= rows.Size(); ++row)
+    {
+        if (!Leads(rows.KindOf(row)) || !rows.Find(row) || onTop(row))
+            continue;
+
+        std::vector<std::size_t> const& members = under(row);
+        auto const over = [&](std::size_t shown)
+        {
+            return rows.KindOf(shown) == RowKind::Plain && !twice.count(shown)
+                && std::binary_search(members.begin(), members.end(), shown);
+        };
+        auto const first = std::find_if(body.begin(), body.end(), over);
+        if (first != body.end())
+        {
+            want(row, wanted[*first].Mention);
+            // Among the rows of its own lookup: in front of the first that the lookup wrote under it, else
+            // behind the last of them.
+            auto const sameLookup = [&](std::size_t shown) { return rows.LookupOf(shown) == rows.LookupOf(row); };
+            auto const next = std::find_if(body.begin(), body.end(),
+                [&](std::size_t shown) { return shown > row && sameLookup(shown); });
+            auto const last = std::find_if(body.rbegin(), body.rend(), sameLookup);
+            if (!rows.Adopted(row) || (next == body.end() && last == body.rend()))
+                inFront[*first].push_back(row);
+            else if (next != body.end())
+                inFront[*next].push_back(row);
+            else
+                behind[*last].push_back(row);
+
+            continue;
+        }
+
+        if (auto const listed = wanted.find(row); listed != wanted.end())
+        {
+            alone.emplace_back(listed->second.Mention, row);
+            continue;
+        }
+
+        std::size_t mention = 0;
+        for (std::size_t const member : members)
+            if (auto const found = named.find(member); found != named.end())
+                mention = mention ? std::min(mention, found->second) : found->second;
+
+        if (mention)
+        {
+            want(row, mention);
+            alone.emplace_back(mention, row);
+        }
+    }
+
+    std::vector<std::size_t> sequence = top;
+    {
+        std::sort(alone.begin(), alone.end());
+        std::size_t next = 0;
+        std::set<std::size_t> placed;
+        auto const place = [&](std::size_t row)
+        {
+            if (auto const leads = inFront.find(row); leads != inFront.end())
+                for (std::size_t const lead : leads->second)
+                    if (placed.insert(lead).second)
+                        sequence.push_back(lead);
+        };
+
+        for (std::size_t i = 0; i < body.size(); ++i)
+        {
+            std::size_t const row = body[i];
+            // A verdict with nothing under it stands before the rows written after it.
+            while (next < alone.size() && alone[next].first <= wanted[row].Mention
+                   && (i == 0 || keyOf(body[i - 1]) != keyOf(row)))
+                sequence.push_back(alone[next++].second);
+
+            // The verdicts of a list go above its header.
+            if (rows.KindOf(row) == RowKind::Header && i + 1 < body.size())
+                place(body[i + 1]);
+
+            place(row);
+            sequence.push_back(row);
+            if (auto const leads = behind.find(row); leads != behind.end())
+                for (std::size_t const lead : leads->second)
+                    if (placed.insert(lead).second)
+                        sequence.push_back(lead);
+        }
+
+        while (next < alone.size())
+            sequence.push_back(alone[next++].second);
+
+        // Two verdicts that say the same are one line as well.
+        std::set<std::string> seenTexts;
+        for (std::size_t const row : sequence)
+            if (!twice.count(row) && !seenTexts.insert(words(row)).second)
+                twice.insert(row);
+    }
+
+    // The rows as they are shown. The model's words behind a code go at the end of its row, dimmed and cut to
+    // a few words: not behind a row that is a whole sentence, and not when they state nothing the row does not.
+    // A row of which the links leave nothing (its one link is of a thing the game does not know) has no line.
+    std::map<std::size_t, std::string> shownText;
+    for (auto at = sequence.begin(); at != sequence.end();)
+    {
+        std::size_t const row = *at;
+        if (twice.count(row))
+        {
+            ++at;
+            continue;
+        }
+
+        std::string text = *rows.Find(row);
+        if (auto const how = wanted.find(row); how != wanted.end() && !how->second.Note.empty())
+        {
+            std::vector<std::size_t> const before = upTo(how->second.Listed);
+            std::string const said =
+                WrapBareIds(FirstWords(NameRows(how->second.Note, rows, &before).Text, MaxNoteWords));
+            if (text.back() == '.')
+                answer.Notes.emplace_back("the model's note behind a row that is a sentence: left out");
+            else if (HoldsCode(said))
+                answer.Notes.emplace_back("the model's note behind a row still held a row code: left out");
+            else if (RepeatsRow(link(said), text))
+                answer.Notes.emplace_back("the model's note behind a row only repeated the row: left out");
+            else
+                text += "  " + (said.find("[[") == std::string::npos ? "[[dim:" + CleanPart(said) + "]]" : said);
+        }
+
+        text = CollapseEcho(link(text));
+        if (Trimmed(text).empty())
+        {
+            answer.Notes.emplace_back("a row came out empty when its links were made: left out");
+            at = sequence.erase(at);
+            continue;
+        }
+
+        shownText[row] = std::move(text);
+        ++at;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // 4. One count line a list
+    // ------------------------------------------------------------------------------------------
+    std::set<std::size_t> const inAnswer(sequence.begin(), sequence.end());
+    std::map<std::uint16_t, std::size_t> lastOf; // a list and its last entry that has a line of its own
+    std::vector<std::uint16_t> listsUsed;        // the lists the answer shows a row of, in the order shown
+    for (std::size_t const row : sequence)
+    {
+        std::uint16_t const list = rows.ListOf(row);
+        if (!list || rows.KindOf(row) != RowKind::Plain)
+            continue;
+
+        if (std::find(listsUsed.begin(), listsUsed.end(), list) == listsUsed.end())
+            listsUsed.push_back(list);
+
+        if (!twice.count(row))
+            lastOf[list] = row;
+    }
+
+    // Then the lists it shows nothing of because the budget took every row the model listed of them.
+    for (auto const& [list, cut] : cutOf)
+        if (std::find(listsUsed.begin(), listsUsed.end(), list) == listsUsed.end())
+            listsUsed.push_back(list);
+
+    for (std::uint16_t const id : listsUsed)
+    {
+        RowBook::List const& list = rows.Lists()[id - 1];
+        ListUse use;
+        use.List = id;
+        use.More = list.Hidden;
+        for (std::size_t const member : list.Members)
+            if (rows.Find(member))
+                (inAnswer.count(member) ? use.Shown : use.LeftOut).push_back(member);
+
+        std::size_t const hidden = list.Hidden + use.LeftOut.size();
+        // Whether the answer shows the list as a list: all the lookup kept of it, a good part, or the verdict
+        // that stands over it. One or two rows without a verdict are a pick.
+        bool const leadShown = std::any_of(sequence.begin(), sequence.end(), [&](std::size_t row)
+        {
+            if (!Leads(rows.KindOf(row)))
+                return false;
+
+            std::vector<std::size_t> const& members = under(row);
+            return std::any_of(list.Members.begin(), list.Members.end(), [&members](std::size_t member)
+            {
+                return std::binary_search(members.begin(), members.end(), member);
+            });
+        });
+        bool const asList = use.LeftOut.empty() || use.Shown.size() >= 3 || leadShown;
+        // A count always says all the answer does not show of its list: the entries left out and those the
+        // lookup held back. A list the composer cut itself is counted whatever else holds.
+        if (hidden && (cutOf.count(id) || (list.Counted && asList)))
+            use.Count = hidden;
+
+        answer.Lists.push_back(std::move(use));
+    }
+
+    // A lookup of which one list is counted is counted throughout: with "(8 more not shown)" under its herbs,
+    // two of three kinds of ore without such a line read as all the ore there is. The lists of a lookup that
+    // cut one of them are lists of one kind of thing each, so what they leave out is a number as well.
+    {
+        std::set<std::uint16_t> countedLookups;
+        for (ListUse const& use : answer.Lists)
+            if (RowBook::List const& list = rows.Lists()[use.List - 1];
+                use.Count && list.Counted && list.Lookup && lastOf.count(use.List))
+                countedLookups.insert(list.Lookup);
+
+        for (ListUse& use : answer.Lists)
+            if (RowBook::List const& list = rows.Lists()[use.List - 1];
+                !use.Count && list.Spec.Countable && countedLookups.count(list.Lookup))
+                use.Count = list.Hidden + use.LeftOut.size();
+    }
+
+    // Where each count stands: directly under the last entry of its list. A list the answer shows no row of
+    // has no such place; those are said together in one line under the rows, never added to another list's.
+    std::map<std::size_t, std::size_t> countUnder; // the row a count line stands under, and what it says
+    std::size_t elsewhere = 0;                      // what the closing line says
+    std::size_t listsElsewhere = 0;
+    for (ListUse& use : answer.Lists)
+    {
+        if (!use.Count)
+            continue;
+
+        if (auto const last = lastOf.find(use.List); last != lastOf.end())
+            countUnder[last->second] = use.Count;
+        else if (cutOf.count(use.List))
+        {
+            elsewhere += use.Count;
+            ++listsElsewhere;
+        }
+        else
+            use.Count = 0;
+    }
+
+    if (listsElsewhere)
+        answer.Notes.emplace_back("the budget left no row of " + std::to_string(listsElsewhere)
+            + (listsElsewhere == 1 ? " list" : " lists") + " the model listed from: counted in one line");
+
+    // ------------------------------------------------------------------------------------------
+    // 5. The model's own lines, and its sentence
+    // ------------------------------------------------------------------------------------------
+    std::vector<std::size_t> shownRows;
+    for (std::size_t const row : sequence)
+        if (!twice.count(row))
+            shownRows.push_back(row);
+
+    for (std::size_t const row : noted)
+        if (std::find(shownRows.begin(), shownRows.end(), row) == shownRows.end())
+            answer.Notes.emplace_back("the model's note behind a row the answer does not show: left out");
+
+    auto const namedText = [&](OwnText const& text)
+    {
+        std::vector<std::size_t> const before = upTo(text.Listed);
+        std::string out = NameRows(text.Written, rows, &before).Text;
+        // What stood behind a code begins in lower case.
+        if (!text.About.empty() && !out.empty())
+            out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+
+        return out;
+    };
+
+    if (shownRows.empty())
+    {
+        // No row at all: the model's words are the answer, in the order written. The line rules (a bullet in
+        // front of a link, an entry of the model's own listed twice, runs of blank lines) are the old ones.
+        std::string whole;
+        for (OwnText const& text : texts)
+            whole += (text.Blank ? std::string() : link(namedText(text))) + "\n";
+
+        LineTidier tidier;
+        std::string tidy = CollapseEcho(tidier.Apply(whole));
+        while (!tidy.empty() && tidy.back() == '\n')
+            tidy.pop_back();
+
+        std::string tail = tidier.Finish();
+        while (!tail.empty() && tail.back() == '\n')
+            tail.pop_back();
+
+        if (!tail.empty())
+            tidy += (tidy.empty() ? "" : "\n") + tail;
+
+        for (std::string_view const line : LinesOf(tidy))
+        {
+            AnswerLine own;
+            own.Kind = AnswerLine::Type::Own;
+            own.Text = std::string(line);
+            answer.Lines.push_back(std::move(own));
+        }
+
+        return answer;
+    }
+
+    // The verdict rows the answer shows: one of them opens it, and the model's sentence is held against them.
+    std::string verdicts;
+    std::vector<std::size_t> verdictRows;
+    for (std::size_t const row : shownRows)
+        if (Leads(rows.KindOf(row)))
+        {
+            verdicts += *rows.Find(row) + "\n";
+            verdictRows.push_back(row);
+        }
+
+    // An entry the model wrote itself is listed once: one that begins with the link a row began with, or an
+    // earlier line of its own, goes. The rows are never dropped for it.
+    LineTidier tidier;
+    tidier.Allow(static_cast<std::size_t>(-1) / 2);
+    for (std::size_t const row : shownRows)
+        tidier.Apply(shownText[row] + "\n");
+
+    // A row as the answer shows it, also one that has no line because another row shows its text.
+    auto const asShown = [&](std::size_t row)
+    {
+        if (auto const shown = shownText.find(row); shown != shownText.end())
+            return shown->second;
+
+        return inAnswer.count(row) ? CollapseEcho(link(*rows.Find(row))) : std::string();
+    };
+
+    struct Kept
+    {
+        OwnText const* From = nullptr;
+        std::string    Named;  // codes as links, names not yet
+        std::string    Linked; // as shown
+    };
+    std::vector<Kept> kept;
+    for (OwnText const& text : texts)
+    {
+        if (text.Blank)
+            continue;
+
+        Kept line;
+        line.From = &text;
+        line.Named = namedText(text);
+        std::string tidy = CollapseEcho(tidier.Apply(link(line.Named) + "\n"));
+        // The line rules set a sentence apart from the rows by a blank line; where it stands is decided below.
+        while (!tidy.empty() && tidy.back() == '\n')
+            tidy.pop_back();
+
+        tidy.erase(0, tidy.find_first_not_of('\n'));
+        line.Linked = std::move(tidy);
+        if (line.Linked.empty())
+        {
+            answer.Notes.emplace_back("a line of the model's own was an entry listed already: left out");
+            continue;
+        }
+
+        // What stood behind the code of a row shown already is a gloss of that row. One that states facts,
+        // and only facts its row states, adds nothing: "R1: needs Enchanting 320, yours is 245" under the row
+        // that says so.
+        if (!text.About.empty())
+        {
+            std::string glossed;
+            for (std::size_t const row : text.About)
+                glossed += asShown(row) + "\n";
+
+            if (RepeatsRow(line.Linked, glossed))
+            {
+                answer.Notes.emplace_back("the model's note behind a row shown already only repeated the row: "
+                                          "left out");
+                continue;
+            }
+        }
+
+        kept.push_back(std::move(line));
+    }
+
+    // The sentence is the last line of the model's own, unless that line is an entry it wrote itself (parts two
+    // spaces apart), stands in round brackets, or is a row word for word.
+    bool haveSentence = false;
+    bool gloss = false; // the sentence was the note behind the code of a row shown already
+    std::string sentence;
+    if (!kept.empty())
+    {
+        std::string const& last = kept.back().Named;
+        haveSentence = !rows.Has(last) && last.find("  [[") == std::string::npos
+            && !(last.front() == '(' && last.back() == ')');
+    }
+
+    if (haveSentence)
+    {
+        Kept const line = kept.back();
+        kept.pop_back();
+        sentence = line.Linked;
+        gloss = !line.From->About.empty();
+
+        // It quotes a verdict row the answer shows ("worn gear ok for level 23 says your gear is fine"): the
+        // row stands there already, and the sentence around its words reads garbled.
+        if (sentence.find("  [[") == std::string::npos && sentence.compare(0, 2, "[[") != 0)
+        {
+            std::string const said = Lowered(plain(sentence));
+            for (std::size_t const row : verdictRows)
+            {
+                std::string const& text = *rows.Find(row);
+                std::string const quoted = Lowered(plain(text.substr(0, text.find("  "))));
+                if (quoted.size() >= MinQuoteBytes && said.find(quoted) != std::string::npos)
+                {
+                    answer.Notes.emplace_back("closing sentence quoted a verdict row: left out");
+                    sentence.clear();
+                    break;
+                }
+            }
+        }
+
+        // It still holds a row code: the code stands for nothing the player can see.
+        if (!sentence.empty() && HoldsCode(sentence))
+        {
+            answer.Notes.emplace_back("the sentence still held row codes: left out");
+            sentence.clear();
+        }
+
+        // A code became a link the sentence held already ("[Krunn] is [Krunn], 41 yards west").
+        if (!sentence.empty() && NamedMoreThanWritten(line.From->Written, sentence, rows, true))
+        {
+            answer.Notes.emplace_back("a row code became a link the sentence held already: left out");
+            sentence.clear();
+        }
+
+        haveSentence = !sentence.empty();
+    }
+
+    // Under a verdict of the server every line of the model's own loses the parts that only restate two or more
+    // numbers of the verdict rows; what it adds stays.
+    // The sentence closes the answer under a verdict of the server and under rows the player was sent already.
+    // So does a gloss: said of one row, it does not open an answer ("Costs 13000 honor points, not gold." above
+    // the row that names who sells the thing).
+    bool const closes = !verdictRows.empty() || !sent.empty() || gloss;
+    if (!verdictRows.empty())
+    {
+        if (haveSentence)
+        {
+            std::string trimmed = TrimRepeats(sentence, verdicts);
+            if (trimmed != sentence)
+                answer.Notes.emplace_back(trimmed.empty()
+                    ? "the model's sentence only repeated a verdict row of the server: left out"
+                    : "a part of the model's sentence repeated a verdict row of the server: left out");
+
+            sentence = std::move(trimmed);
+            haveSentence = !sentence.empty();
+            // A sentence that began as the note behind a row code starts in lower case.
+            if (haveSentence)
+                sentence[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(sentence[0])));
+        }
+
+        for (auto line = kept.begin(); line != kept.end();)
+        {
+            std::string trimmed = TrimRepeats(line->Linked, verdicts);
+            if (trimmed != line->Linked)
+                answer.Notes.emplace_back(trimmed.empty()
+                    ? "a line of the model's own only repeated a verdict row of the server: left out"
+                    : "a part of a line of the model's own repeated a verdict row of the server: left out");
+
+            if (trimmed.empty())
+                line = kept.erase(line);
+            else
+                (line++)->Linked = std::move(trimmed);
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // 6. The lines
+    // ------------------------------------------------------------------------------------------
+    auto const add = [&answer](AnswerLine::Type kind, std::string text)
+    {
+        AnswerLine line;
+        line.Kind = kind;
+        line.Text = std::move(text);
+        answer.Lines.push_back(std::move(line));
+    };
+
+    if (haveSentence && !closes)
+        add(AnswerLine::Type::Sentence, sentence);
+
+    // A line of the model's own stays under the row it was written under. One written before any row stands
+    // above the rows, though below what the player was sent already; one written under a row the answer does
+    // not show stands below them.
+    auto const anchored = [&](std::size_t row)
+    {
+        for (Kept const& line : kept)
+            if (line.From->After == row)
+                add(AnswerLine::Type::Own, line.Linked);
+    };
+    // The line for the lists without a row of their own closes the entries: it stands under the last entry
+    // (and that entry's own count), not under a verdict row that follows the entries. With no entry shown at
+    // all it stands under the last row.
+    std::size_t lastEntry = shownRows.back();
+    for (std::size_t const row : shownRows)
+        if (rows.KindOf(row) == RowKind::Plain)
+            lastEntry = row;
+
+    bool opened = false;
+    for (std::size_t const row : shownRows)
+    {
+        if (!opened && !sentRows.count(row))
+        {
+            anchored(0);
+            opened = true;
+        }
+
+        AnswerLine line;
+        line.Kind = AnswerLine::Type::Row;
+        line.Handle = row;
+        line.List = rows.ListOf(row);
+        line.Text = shownText[row];
+        answer.Lines.push_back(std::move(line));
+        if (auto const count = countUnder.find(row); count != countUnder.end())
+        {
+            AnswerLine countLine;
+            countLine.Kind = AnswerLine::Type::Count;
+            countLine.Hidden = count->second;
+            countLine.List = rows.ListOf(row);
+            countLine.Text = CountLine(count->second);
+            answer.Lines.push_back(std::move(countLine));
+        }
+
+        if (elsewhere && row == lastEntry)
+        {
+            AnswerLine countLine;
+            countLine.Kind = AnswerLine::Type::Count;
+            countLine.Hidden = elsewhere;
+            countLine.Text = OtherListsLine(elsewhere, listsElsewhere);
+            answer.Lines.push_back(std::move(countLine));
+        }
+
+        anchored(row);
+    }
+
+    if (!opened)
+        anchored(0);
+
+    for (Kept const& line : kept)
+        if (line.From->After && std::find(shownRows.begin(), shownRows.end(), line.From->After) == shownRows.end())
+            add(AnswerLine::Type::Own, line.Linked);
+
+    if (haveSentence && closes)
+        add(AnswerLine::Type::Sentence, sentence);
+
+    return answer;
+}
+
+std::vector<AnswerLine> ComposeAnswer(std::string_view finalText, RowBook const& rows,
+    std::vector<std::size_t> const& sent, std::function<std::string(std::string const&)> const& link)
+{
+    ComposeHooks hooks;
+    hooks.Link = link;
+    return ComposeAnswer(finalText, rows, sent, hooks).Lines;
+}
+
+ShownAnswer ComposeShown(std::string_view modelText, RowBook const& rows, ComposeHooks const& hooks,
+    LeadTrimmer& lead, std::vector<std::size_t> const& sent)
+{
+    // Round by round, as Flush does it: what a round wrote before going off to look something up is not answer,
+    // and neither is what stands in front of the first row code.
+    std::string text;
+    std::size_t droppedBefore = 0; // what was dropped before the last round began
+    bool startedBefore = false;    // a row code had come before the last round
+    for (std::size_t at = 0;;)
+    {
+        std::size_t const mark = modelText.find(RoundMark, at);
+        std::string_view const part = modelText.substr(at, mark == std::string_view::npos ? mark : mark - at);
+        if (mark == std::string_view::npos)
+        {
+            droppedBefore = lead.Dropped().size();
+            startedBefore = !text.empty();
+        }
+
+        text += lead.Feed(part, rows);
+        if (mark == std::string_view::npos)
+            break;
+
+        lead.RoundEnded();
+        at = mark + RoundMark.size();
+    }
+
+    bool const startedInLast = !startedBefore && !text.empty();
+    text += lead.Finish();
+
+    // A closing reasoning tag in the middle of the text: what came before it was the model thinking aloud.
+    if (std::size_t const stray = text.rfind(ReasoningEnd); stray != std::string::npos)
+        text.erase(0, stray + ReasoningEnd.size());
+
+    // The model's sentence is its last line of words, also when it wrote it in front of its list and nothing
+    // behind it ("Two vendors sell it. / R1 / R2"): dropped for its place, the answer lost its only sentence.
+    // Only what the last round wrote counts (what an earlier round wrote before it looked something up is no
+    // answer), and only one short sentence on one line: several lines or sentences, a long line and a line
+    // with a reasoning tag in it are the model thinking aloud. Whether one short line is an answer or an
+    // announcement ("Let me list them.") no data tells; every line kept this way is noted, to be counted.
+    ShownAnswer out;
+    if (startedInLast && lead.Dropped().size() == droppedBefore + 1)
+    {
+        std::string const& before = lead.Dropped().back();
+        bool const sentence = before.find('\n') == std::string::npos && before.find("think>") == std::string::npos
+            && OneSentence(before) && WordCount(before) <= MaxLeadWords;
+        bool wordsBehind = false;
+        bool listBegun = false;
+        for (std::string_view const line : LinesOf(text))
+        {
+            CodeLine const code = ReadCodeLine(line, rows);
+            listBegun = listBegun || code.Kind == CodeLine::Type::Entry;
+            wordsBehind = wordsBehind || (listBegun && code.Kind == CodeLine::Type::Text)
+                || (listBegun && code.Kind == CodeLine::Type::Entry && !code.Note.empty());
+        }
+
+        if (sentence && !wordsBehind)
+        {
+            text += (text.empty() || text.back() == '\n' ? "" : "\n") + lead.TakeBack();
+            out.Notes.emplace_back("a sentence written in front of the list, with nothing behind the list, is "
+                                   "kept as the model's sentence");
+        }
+    }
+
+    ComposedAnswer answer = ComposeAnswer(text, rows, sent, hooks);
+    for (std::size_t i = 0; i < answer.Lines.size(); ++i)
+    {
+        out.Shown += (i ? "\n" : "") + answer.Lines[i].Text;
+        if (answer.Lines[i].Kind == AnswerLine::Type::Row)
+            out.Listed.push_back(answer.Lines[i].Handle);
+    }
+
+    while (!out.Shown.empty() && out.Shown.back() == '\n')
+        out.Shown.pop_back();
+
+    out.Lines = std::move(answer.Lines);
+    out.Lists = std::move(answer.Lists);
+    out.Notes.insert(out.Notes.end(), answer.Notes.begin(), answer.Notes.end());
+    return out;
+}
+
+namespace
+{
+// An answer in a few characters, for the checks below: "R1 R2 (5) own S".
+std::string Brief(ComposedAnswer const& answer)
+{
+    std::string out;
+    for (AnswerLine const& line : answer.Lines)
+    {
+        if (!out.empty())
+            out += ' ';
+
+        switch (line.Kind)
+        {
+            case AnswerLine::Type::Row:
+                out += "R" + std::to_string(line.Handle);
+                break;
+            case AnswerLine::Type::Count:
+                out += "(" + std::to_string(line.Hidden) + ")";
+                break;
+            case AnswerLine::Type::Own:
+                out += "own";
+                break;
+            case AnswerLine::Type::Sentence:
+                out += "S";
+                break;
+        }
+    }
+
+    return out;
+}
+
+// The text of the answer's sentence; empty when it has none.
+std::string SentenceOf(ComposedAnswer const& answer)
+{
+    for (AnswerLine const& line : answer.Lines)
+        if (line.Kind == AnswerLine::Type::Sentence)
+            return line.Text;
+
+    return {};
+}
+
+// A lookup result line as a lookup writes it: the text for the model, then the tag of the row.
+std::string Entry(RowBook& book, std::string const& text, std::string const& row)
+{
+    std::string const tag = book.Add(row);
+    return text + tag + "\n";
+}
+}
+
+void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& expect)
+{
+    ComposeHooks const hooks;
+    auto const brief = [&hooks](std::string_view text, RowBook const& book)
+    {
+        return Brief(ComposeAnswer(text, book, {}, hooks));
+    };
+
+    // A "no" is forced only while it stands.
+    {
+        RowBook retried;
+        retried.BeginLookup("find gathering", R"({"zone":"Elwynn Forest"})");
+        retried.Add("[[warn:nothing for Mining in this zone]]", RowKind::No);
+        retried.EndLookup({}, true);
+        retried.BeginLookup("find gathering", R"({"zone":"Westfall"})");
+        std::string veins = Entry(retried, "- vein", "[[object:2]]");
+        veins += Entry(retried, "- vein", "[[object:3]]");
+        retried.EndLookup(veins, true);
+        expect(!retried.Standing(1) && brief("R2\n", retried) == "R2",
+            "a \"no\" answered by the same lookup asked again elsewhere is not shown");
+
+        RowBook later;
+        later.BeginLookup("find items", "{}");
+        std::string items = Entry(later, "- a", "[[item:1]]");
+        items += Entry(later, "- b", "[[item:2]]");
+        later.EndLookup(items, true);
+        later.BeginLookup("nearby", "{}");
+        later.Add("[[bad:no vendor on this continent]]", RowKind::No);
+        later.EndLookup({}, true);
+        expect(later.Standing(3) && brief("R1\n", later) == "R3 R1", "a \"no\" of the last lookup goes first");
+
+        RowBook same;
+        same.BeginLookup("find quests", "{}");
+        same.Add("[[bad:Your quest log is empty]]", RowKind::No);
+        std::string quests = Entry(same, "- q", "[[quest:2]]");
+        same.EndLookup(quests, true);
+        expect(brief("R2\n", same) == "R1 R2", "a \"no\" beside rows of its own lookup goes first");
+        same.BeginLookup("explain quest", "{}");
+        std::string asked = Entry(same, "- q", "[[quest:3]]");
+        same.EndLookup(asked, true);
+        expect(!same.Standing(1) && same.Certain().empty() && brief("R3\n", same) == "R3"
+            && brief("R2\n", same) == "R1 R2",
+            "a \"no\" beside rows of its own stops standing when a later lookup finds rows; it stays with its rows");
+
+        RowBook other;
+        other.BeginLookup("route", "{}");
+        other.Add("[[warn:no flight helps]]", RowKind::Verdict);
+        other.EndLookup({}, true);
+        other.BeginLookup("explain zone", "{}");
+        std::string zone = Entry(other, "- z", "[[loc:16:50.0:50.0:Azshara]] is for levels 44-55.");
+        other.EndLookup(zone, true);
+        expect(other.Standing(1) && brief("R2\n", other) == "R1 R2",
+            "a verdict that is all its lookup returned stands while only another kind of lookup finds rows");
+
+        RowBook halves;
+        halves.BeginLookup("find gathering", R"({"zone":"Elwynn Forest","node":"ore"})");
+        halves.Add("[[warn:nothing for Mining in this zone]]", RowKind::Verdict);
+        halves.EndLookup({}, true);
+        halves.BeginLookup("find gathering", R"({"zone":"Elwynn Forest","node":"herbs"})");
+        std::string herbs = Entry(halves, "- herb", "[[object:2]]");
+        halves.EndLookup(herbs, true);
+        expect(!halves.Standing(1) && halves.Under(1) == std::vector<std::size_t>{ 2 }
+            && brief("R2\n", halves) == "R1 R2",
+            "a verdict alone in its result goes with the rows of the same kind of lookup about the same place");
+    }
+
+    // Headers: shown with their list, and a header written alone brings the first entries.
+    {
+        RowBook gather;
+        gather.BeginLookup("find gathering", "{}");
+        gather.BeginList({});
+        gather.Add("Herbs of the zone", RowKind::Header);
+        for (int i = 2; i <= 5; ++i)
+            gather.Add("[[object:" + std::to_string(i) + "]]");
+
+        ListSpec ore;
+        ore.Total = 8;
+        gather.BeginList(ore);
+        gather.Add("Ore of the zone", RowKind::Header);
+        for (int i = 7; i <= 10; ++i)
+            gather.Add("[[object:" + std::to_string(i) + "]]");
+
+        gather.EndLookup({}, true);
+        ComposedAnswer const answer = ComposeAnswer("R1\nR2\nR3\nR4\nR5\nR6\n", gather, {}, hooks);
+        expect(Brief(answer) == "R1 R2 R3 R4 R5 R6 R7 R8 R9 (5)" && answer.Lists.size() == 2
+            && answer.Lists[1].Shown == std::vector<std::size_t>({ 7, 8, 9 })
+            && answer.Lists[1].LeftOut == std::vector<std::size_t>{ 10 } && answer.Lists[1].More == 4
+            && answer.Lists[1].Count == 5 && answer.Lists[0].Count == 0,
+            "a header written alone brings three entries of its list and the count of the rest");
+
+        RowBook stock;
+        stock.BeginLookup("npc_offers", "{}");
+        stock.BeginList({});
+        stock.Add("[[npc:9]] sells 8 items", RowKind::Header);
+        for (int i = 2; i <= 9; ++i)
+            stock.Add("[[item:" + std::to_string(i) + "]]");
+
+        stock.EndLookup({}, true);
+        expect(brief("R4\n", stock) == "R4" && brief("R1\n", stock) == "R1 R2 R3 R4 (5)"
+            && brief("R5\nR3\nR4\n", stock) == "R1 R3 R4 R5 (5)",
+            "one entry is a pick without its header; the header alone, or three entries, show the list as a list");
+    }
+
+    // Counts and the budget.
+    {
+        RowBook two;
+        two.BeginLookup("find quests", "{}");
+        ListSpec first;
+        first.Total = 16;
+        two.BeginList(first);
+        two.Add("[[npc:1]]  [[dim:sells arrows]]");
+        two.Add("[[npc:1]]  [[dim:repairs]]");
+        for (int i = 3; i <= 6; ++i)
+            two.Add("[[npc:" + std::to_string(i) + "]]");
+
+        ListSpec second;
+        second.Total = 9;
+        two.BeginList(second);
+        for (int i = 7; i <= 12; ++i)
+            two.Add("[[quest:" + std::to_string(i) + "]]");
+
+        two.EndLookup({}, true);
+        std::string all;
+        for (int i = 1; i <= 12; ++i)
+            all += "R" + std::to_string(i) + "\n";
+
+        expect(brief(all, two) == "R1 R2 R3 R4 (12) R7 R8 R9 R10 (5)",
+            "two cut lists share the budget: one count under each, two rows about one NPC both stay");
+
+        RowBook ranked;
+        ranked.BeginLookup("find items", "{}");
+        std::string listing = "Header\n";
+        for (int i = 1; i <= 5; ++i)
+            listing += Entry(ranked, "- entry " + std::to_string(i), "row " + std::to_string(i));
+
+        ranked.EndLookup(KeepTopRows(listing, 3, ranked), true);
+        expect(brief("R1\nR2\nR3\n", ranked) == "R1 R2 R3 (2)" && brief("R1\nR3\n", ranked) == "R1 R3"
+            && brief("R4\n", ranked).empty(),
+            "a cut list shown whole says how many more exist; a pick from it does not; a withdrawn row shows nothing");
+
+        RowBook part;
+        part.BeginLookup("find items", "{}");
+        listing.clear();
+        for (int i = 1; i <= 9; ++i)
+            listing += Entry(part, "- entry " + std::to_string(i), "row " + std::to_string(i));
+
+        part.EndLookup(KeepTopRows(listing, 6, part), true);
+        expect(brief("R1\nR2\nR3\n", part) == "R1 R2 R3 (6)" && brief("R1\nR2\n", part) == "R1 R2",
+            "three of a cut list's entries shown: the rest is counted, kept or not");
+
+        RowBook mixed;
+        mixed.BeginLookup("find nearby", "{}");
+        listing.clear();
+        for (int i = 1; i <= 5; ++i)
+            listing += Entry(mixed, "- entry " + std::to_string(i), "row " + std::to_string(i));
+
+        mixed.EndLookup(KeepTopRows(listing, 3, mixed, true, 0, false), true);
+        expect(brief("R1\nR2\nR3\n", mixed) == "R1 R2 R3", "a cut list of mixed kinds gets no count");
+
+        RowBook facts;
+        facts.BeginLookup("explain dungeon", "{}");
+        listing.clear();
+        for (int i = 1; i <= 11; ++i)
+            listing += Entry(facts, "- fact " + std::to_string(i), "fact " + std::to_string(i));
+
+        facts.EndLookup(listing, true);
+        all.clear();
+        for (int i = 1; i <= 11; ++i)
+            all += "R" + std::to_string(i) + "\n";
+
+        expect(ComposeAnswer(all, facts, {}, hooks).Lines.size() == 11,
+            "the rows of a lookup about one thing are outside the budget");
+
+        RowBook dungeon;
+        dungeon.BeginLookup("explain dungeon", "{}");
+        dungeon.BeginList({});
+        dungeon.Add("minimum level 80");
+        dungeon.Add("average item level 180");
+        dungeon.BeginList({});
+        for (int i = 1; i <= 5; ++i)
+            dungeon.Add("[[npc:" + std::to_string(i) + "]]  [[dim:boss]]");
+
+        dungeon.EndLookup({}, true);
+        expect(!dungeon.Lists()[0].Counted && dungeon.Lists()[1].Counted && brief("R1\n", dungeon) == "R1"
+            && brief("R3\nR4\nR5\n", dungeon) == "R3 R4 R5 (2)",
+            "a list a lookup opens is counted from four entries on; two requirement rows are facts");
+
+        RowBook picks;
+        picks.BeginLookup("loot_table", "{}");
+        listing.clear();
+        for (int boss = 1; boss <= 6; ++boss)
+        {
+            listing += "- boss " + std::to_string(boss) + ":\n";
+            for (int i = 1; i <= 5; ++i)
+                listing += Entry(picks, "  - drop", "drop " + std::to_string(boss) + "." + std::to_string(i));
+        }
+
+        picks.EndLookup(KeepTopRows(listing, 6, picks), true);
+        // Each boss keeps two of its five drops: rows 1-2, 6-7, 11-12, 16-17, 21-22, 26-27.
+        ComposedAnswer const cut =
+            ComposeAnswer("R1\nR2\nR6\nR7\nR11\nR12\nR16\nR17\nR21\nR22\nR26\nR27\n", picks, {}, hooks);
+        expect(Brief(cut) == "R1 R2 (3) R6 R7 (3) R11 R12 (3) R16 R17 (3) (10)"
+            && cut.Lines.back().Text == "(in 2 other lists: 10 more not shown)" && cut.Lines.back().List == 0
+            && cut.Lists.size() == 6 && cut.Lists[3].Count == 3 && cut.Lists[4].Shown.empty()
+            && cut.Lists[4].LeftOut == std::vector<std::size_t>({ 21, 22 }) && cut.Lists[4].More == 3
+            && cut.Lists[4].Count == 5 && cut.Lists[5].Count == 5,
+            "rows past the budget go from the end of the answer; the lists left without a row are counted in one "
+            "line of their own, each with its data, and never under another list's number");
+    }
+
+    // Verdicts adopted from marker text.
+    {
+        RowBook led;
+        led.BeginLookup("me upgrades", "{}");
+        std::string judged = Entry(led, "Verdict (worked out by the server): fine.", "[[good:fine]]");
+        judged += Entry(led, "- a", "[[item:1]]");
+        judged += Entry(led, "- b", "[[item:2]]");
+        led.EndLookup(judged, true);
+        expect(led.KindOf(1) == RowKind::Verdict && led.Adopted(1) && led.Lookups().front().Adopted.Verdicts == 1
+            && brief("R3\nR2\n", led) == "R1 R2 R3" && brief("R1\nR2\n", led) == "R1 R2",
+            "a verdict row goes with its lookup's rows and is not added again when the model showed it");
+        ComposedAnswer const again = ComposeAnswer("R1\nR2\nR1: fine, R2 is the pick.\n", led, {}, hooks);
+        expect(Brief(again) == "R1 R2 S" && SentenceOf(again) == "Fine, [[item:1]] is the pick.",
+            "a verdict row written again with a note leaves the note as the closing sentence");
+
+        RowBook skills;
+        skills.BeginLookup("find gathering", "{}");
+        std::string gather = "Mining (does not have it):\n";
+        gather += Entry(skills, "Verdict (worked out by the server): not learned.", "[[warn:Mining not learned]]");
+        gather += Entry(skills, "- ore", "[[object:1]]");
+        gather += "Herbalism (has skill 50):\n";
+        gather += Entry(skills, "- herb", "[[object:2]]");
+        skills.EndLookup(gather, true);
+        expect(skills.Under(1) == std::vector<std::size_t>{ 2 } && brief("R3\n", skills) == "R3"
+            && brief("R3\nR2\n", skills) == "R1 R2 R3" && skills.Lookups().front().Adopted.Sections == 2,
+            "a verdict row stands over the rows of its own section only");
+
+        RowBook stock;
+        stock.BeginLookup("explain npc", "{}");
+        std::string npc = Entry(stock, "npc:9 Innkeeper", "[[npc:9]]  [[dim:innkeeper]]");
+        npc += "What it sells:\n";
+        npc += Entry(stock, "Verdict (worked out by the server): this is the stock of npc:9, 2 items.",
+            "[[npc:9]]  [[dim:sells 2 items]]");
+        npc += "Sells 2 items:\n";
+        npc += Entry(stock, "- a", "[[item:1]]");
+        npc += Entry(stock, "- b", "[[item:2]]");
+        stock.EndLookup(npc, true);
+        expect(stock.Under(2) == std::vector<std::size_t>({ 3, 4 }) && brief("R1\n", stock) == "R1"
+            && brief("R4\n", stock) == "R2 R4" && stock.Certain().empty(),
+            "a verdict line between the lists of a result stands over what follows it, not over what stands above");
+
+        RowBook placed;
+        placed.BeginLookup("explain zone", "{}");
+        std::string zone = Entry(placed, "- zone",
+            "[[loc:33:27.6:76.7:Booty Bay]]  [[dim:part of Stranglethorn Vale]]");
+        zone += Entry(placed, "Verdict (worked out by the server) for level 23: below.",
+            "Level 23 is [[warn:8 below]].");
+        placed.EndLookup(zone, true);
+        expect(brief("R1\n", placed) == "R1 R2", "an adopted verdict keeps the place its lookup gave it");
+
+        RowBook registered;
+        registered.BeginLookup("explain zone", "{}");
+        registered.BeginList({});
+        registered.Add("[[loc:33:27.6:76.7:Booty Bay]]  [[dim:part of Stranglethorn Vale]]");
+        registered.Add("Level 23 is [[warn:8 below]].", RowKind::Verdict);
+        registered.EndLookup({}, true);
+        expect(brief("R1\n", registered) == "R2 R1" && registered.Certain().empty(),
+            "a verdict its lookup registered inside a list goes in front of the first shown row of that list");
+
+        RowBook whole;
+        whole.BeginLookup("explain zone", "{}");
+        whole.Add("Level 23 is [[warn:8 below]].", RowKind::Verdict);
+        whole.BeginList({});
+        whole.Add("[[loc:33:27.6:76.7:Booty Bay]]  [[dim:part of Stranglethorn Vale]]");
+        whole.EndLookup({}, true);
+        expect(whole.Certain() == std::vector<std::size_t>{ 1 } && brief("Some words.\n", whole) == "R1 S",
+            "a verdict registered for the whole of the only lookup opens the answer whatever the model writes");
+    }
+
+    // What the model writes itself.
+    {
+        RowBook book;
+        book.BeginLookup("nearby", "{}");
+        std::string result = Entry(book, "- npc:1", "[[npc:1]]  [[dim:repairs]]");
+        result += Entry(book, "- npc:1", "[[npc:1]]  [[dim:sells arrows]]");
+        result += Entry(book, "- level", "minimum level 35  [[dim:or higher]]");
+        result += Entry(book, "- quest", "[[warn:from level 18]]  [[quest:5]]");
+        book.EndLookup(result, true);
+
+        ComposedAnswer const top = ComposeAnswer("R1\nR2\n[[npc:1]] - again\nR2 is closest.\n", book, {}, hooks);
+        expect(Brief(top) == "S R1 R2" && SentenceOf(top) == "[[npc:1]] is closest.",
+            "with no verdict shown the sentence opens the answer; an entry of the model's own listed already goes");
+
+        ComposedAnswer const cited = ComposeAnswer("R3\nIt needs level 35 (R3).\n", book, {}, hooks);
+        expect(Brief(cited) == "S R3" && SentenceOf(cited) == "It needs level 35.",
+            "a code in round brackets that no link can name goes, the sentence stays");
+
+        ComposedAnswer const label = ComposeAnswer("R3\nR3: needed for the heroic one.\n", book, {}, hooks);
+        expect(Brief(label) == "R3 S" && SentenceOf(label) == "Needed for the heroic one.",
+            "the note behind the code of a row shown already is the model's sentence, and closes the answer");
+
+        ComposedAnswer const unnamed = ComposeAnswer("R1\nR3 is what you lack.\n", book, {}, hooks);
+        expect(Brief(unnamed) == "R1 R3" && unnamed.Notes.size() == 1,
+            "a code in running words that no link can name: its row is shown in place of the sentence, with a note");
+
+        ComposedAnswer const styled = ComposeAnswer("R1\nStart with R4.\n", book, {}, hooks);
+        expect(SentenceOf(styled) == "Start with [[quest:5]].",
+            "a row that opens with a styled part is named by its link");
+
+        expect(brief("r2-r4\n", book) == "R2 R3 R4", "a range in lower case lists its rows");
+
+        ComposedAnswer const prose = ComposeAnswer("First.\n\nSecond.\n", book, {}, hooks);
+        expect(prose.Lines.size() == 3 && prose.Lines[0].Text == "First." && prose.Lines[2].Text == "Second.",
+            "an answer without rows keeps its lines in the order written");
+
+        ComposedAnswer const early = ComposeAnswer("R2\nIt is north.\n", book, { 1 }, hooks);
+        expect(Brief(early) == "R1 R2 S", "rows sent early stay first and the sentence closes the answer");
+
+        RowBook same;
+        same.BeginLookup("explain dungeon", "{}");
+        std::string twice = Entry(same, "- a", "minimum level 80  [[bad:too low]]");
+        twice += Entry(same, "- b", "[[dungeon:2]]: raid, 25 players");
+        twice += Entry(same, "- c", "minimum level 80  [[bad:too low]]");
+        same.EndLookup(twice, true);
+        expect(brief("R1\nR2\nR3\n", same) == "R1 R2", "a text two rows share is shown once");
+    }
+
+    // The sentence under a verdict of the server.
+    {
+        RowBook book;
+        book.BeginLookup("explain dungeon", "{}");
+        std::string result = Entry(book, "Verdict (worked out by the server): too low.",
+            "Level 26 is 40 below the level 66 that [[dungeon:225]] asks for.");
+        result += Entry(book, "- dungeon", "[[dungeon:225]]: dungeon, 5 players");
+        book.EndLookup(result, true);
+
+        ComposedAnswer const trimmed = ComposeAnswer(
+            "R2\nAlso level 26 against 66 here.\n"
+            "[[dungeon:225]] needs no key, but at level 26 you are far below its level 66 minimum.\n",
+            book, {}, hooks);
+        expect(Brief(trimmed) == "R1 R2 S" && SentenceOf(trimmed) == "[[dungeon:225]] needs no key."
+            && trimmed.Notes.size() == 2,
+            "under a verdict the sentence closes the answer without the part that restates two of its numbers; a "
+            "line above it that only restates them goes");
+
+        ComposedAnswer const quoted = ComposeAnswer(
+            "R2\nlevel 26 is 40 below the level 66 that [[dungeon:225]] asks for. So wait.\n", book, {}, hooks);
+        expect(Brief(quoted) == "R1 R2" && quoted.Notes.size() == 1, "a sentence that quotes a shown verdict row goes");
+
+        ComposedAnswer const coded = ComposeAnswer("R2\nSee R77 for more.\n", book, {}, hooks);
+        expect(Brief(coded) == "R1 R2", "a sentence that still holds a row code goes");
+    }
+
+    // A list its lookup calls whole.
+    {
+        RowBook route;
+        route.BeginLookup("route", "{}");
+        std::string result = "The way, show every one:\n";
+        for (int i = 1; i <= 16; ++i)
+            result += Entry(route, "- step", "step " + std::to_string(i));
+
+        route.EndLookup(result, true);
+        ComposedAnswer const whole = ComposeAnswer("R3\n", route, {}, hooks);
+        expect(whole.Lines.size() == MaxPinnedEntries + 1 && whole.Lines.front().Handle == 1
+            && whole.Lines.back().Kind == AnswerLine::Type::Count && whole.Lines.back().Hidden == 2
+            && route.Lookups().front().Adopted.Wholes == 1,
+            "one code of a whole list shows the list, up to fourteen rows, and counts the rest");
+
+        RowBook phrase;
+        phrase.BeginLookup("nearby", "{}");
+        std::string places = Entry(phrase,
+            "Verdict (worked out by the server): 3 places; show every one of the entries below.", "[[dim:3 places]]");
+        places += Entry(phrase, "- a", "[[npc:1]]");
+        places += Entry(phrase, "- b", "[[npc:2]]");
+        places += Entry(phrase, "- c", "[[npc:3]]");
+        phrase.EndLookup(places, true);
+        expect(phrase.Wholes().size() == 1 && phrase.Wholes().front() == std::vector<std::size_t>({ 2, 3, 4 })
+            && brief("R3\n", phrase) == "R1 R2 R3 R4",
+            "a whole list named on a verdict line does not take the verdict row for an entry");
+    }
+
+    // The rows that open the answer whatever the model writes.
+    {
+        RowBook book;
+        book.BeginLookup("find quests", "{}");
+        book.Add("[[bad:Your quest log is empty]]", RowKind::No);
+        std::string result = Entry(book, "- q", "[[quest:2]]");
+        result += Entry(book, "- q", "[[quest:3]]");
+        book.EndLookup(result, true);
+        bool opens = book.Certain() == std::vector<std::size_t>{ 1 };
+        for (char const* const text : { "R2\n", "R3\nR2\n", "Some words.\n", "R2 is fine.\n", "R1\nR3\n" })
+        {
+            ComposedAnswer const answer = ComposeAnswer(text, book, {}, hooks);
+            opens = opens && !answer.Lines.empty() && answer.Lines.front().Kind == AnswerLine::Type::Row
+                && answer.Lines.front().Handle == 1;
+        }
+
+        expect(opens, "whatever the model writes, the answer starts with the rows that are certain");
+        book.BeginLookup("explain quest", "{}");
+        std::string later = Entry(book, "- q", "[[quest:4]]");
+        book.EndLookup(later, true);
+        expect(book.Certain().empty(), "after a later lookup adds rows the \"no\" row is no longer certain");
+
+        // Written out and read back, the book answers the same.
+        RowBook restored;
+        restored.Load(book.All());
+        restored.LoadMeta(nlohmann::json::parse(book.Meta().dump()));
+        expect(restored.Meta() == book.Meta() && brief("R4\nR2\n", restored) == brief("R4\nR2\n", book)
+            && restored.KindOf(1) == RowKind::No && restored.Lookups().size() == 2,
+            "a row book written as row_meta and loaded again is the same book");
+    }
+
+    // From the model's text of every round to the shown text.
+    {
+        RowBook book;
+        book.BeginLookup("nearby", "{}");
+        std::string result = Entry(book, "- npc:1", "[[npc:1]]  [[dim:repairs]]");
+        result += Entry(book, "- npc:2", "[[npc:2]]  [[dim:sells arrows]]");
+        book.EndLookup(result, true);
+
+        LeadTrimmer before;
+        std::string text(RoundMark);
+        text += "Two vendors sell it.\nR1\nR2\n";
+        ShownAnswer const kept = ComposeShown(text, book, hooks, before);
+        expect(kept.Shown == "Two vendors sell it.\n[[npc:1]]  [[dim:repairs]]\n[[npc:2]]  [[dim:sells arrows]]"
+            && before.Dropped().empty() && kept.Listed == std::vector<std::size_t>({ 1, 2 }),
+            "a sentence written before the list is the model's sentence when none follows the list");
+
+        LeadTrimmer behind;
+        text = std::string(RoundMark) + "Let me list them.\nR1\nR2\nBoth are close.\n";
+        ShownAnswer const dropped = ComposeShown(text, book, hooks, behind);
+        expect(dropped.Shown == "Both are close.\n[[npc:1]]  [[dim:repairs]]\n[[npc:2]]  [[dim:sells arrows]]"
+            && behind.Dropped().size() == 1,
+            "with a sentence behind the list, what stands before the list is dropped as before");
+
+        LeadTrimmer rounds;
+        text = std::string(RoundMark) + "I will look for vendors.\n" + std::string(RoundMark) + "R2\n";
+        ShownAnswer const second = ComposeShown(text, book, hooks, rounds);
+        expect(second.Shown == "[[npc:2]]  [[dim:sells arrows]]" && rounds.Dropped().size() == 1,
+            "what a round wrote before it went on to lookups is not the model's sentence");
+    }
+}
+}

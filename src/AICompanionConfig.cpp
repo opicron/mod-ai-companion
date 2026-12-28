@@ -68,6 +68,7 @@ void LoadConfig()
     c.stylesDir       = sConfigMgr->GetOption<std::string>("AICompanion.StylesDir", "");
     c.style           = sConfigMgr->GetOption<std::string>("AICompanion.Style", "");
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
+    c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", false);
     c.evalFile        = sConfigMgr->GetOption<std::string>("AICompanion.EvalFile", "");
     c.travelEnabled   = sConfigMgr->GetOption<bool>("AICompanion.Travel.Enable", false);
     c.travelMinSecurity = sConfigMgr->GetOption<uint32>("AICompanion.Travel.MinSecurity", 2);

@@ -11,6 +11,16 @@ class Player;
 
 namespace AICompanion
 {
+// What a member does in a group, as bits. Talents can fit two roles (a death knight's: tank and melee
+// damage); a playerbot's mode is one.
+enum GroupRole : uint8_t
+{
+    GROUP_ROLE_TANK   = 0x1,
+    GROUP_ROLE_HEALER = 0x2,
+    GROUP_ROLE_MELEE  = 0x4,
+    GROUP_ROLE_RANGED = 0x8
+};
+
 // One member of the player's group, the player included. For a member who is offline only name,
 // class and level are known.
 struct GroupMember
@@ -25,6 +35,8 @@ struct GroupMember
     std::string CombatModes;     // a playerbot's active combat strategies, comma separated
     std::string NonCombatModes;  // and its out-of-combat ones
     std::string Zone;   // only when in another zone than the player
+    uint8_t     TalentRoles = 0; // TalentRole as GroupRole bits; 0 while it is empty
+    uint8_t     BotRoles = 0;    // BotRole as its GroupRole bit; 0 for players
     uint8_t     Level = 0;
     float       ItemLevel = 0.0f;
     bool        Online = false;

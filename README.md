@@ -107,7 +107,7 @@ The companion does not just hold facts, it follows the threads between them: an 
 
 | Thing | What you can ask | Linked to |
 |---|---|---|
-| **Item** | What it is and does, where it is used, whether it is an upgrade for you (scored for your class and spec against what you wear), how many you have in bags and bank | Its **sources**, its **uses**, its **set**, the **spell** it teaches |
+| **Item** | What it is and what it does when used, worn or on a hit, in the game's own tooltip words; what it teaches (a mount with its speed, a recipe with what it makes); where it is used, whether it is an upgrade for you (scored for your class and spec against what you wear), how many you have in bags and bank | Its **sources**, its **uses**, its **set**, the **spell** it teaches |
 | Item: where it comes from | Sold by, quest reward, crafted, dropped, looted from chests, found inside other items, fished up, skinned, mined, herbed, pickpocketed, disenchanted, prospected, milled; each with the chance and with what the server asks first (one side, a profession, a quest, an event) | **Vendors** with price or the currency by name, **quests**, **recipes** with reagents and how the recipe is learned, **creatures** with level and place, **chests** and the **boss** they belong to, **zones** for fishing, the **gear** or **ore** or **herb** it is broken down from |
 | Item: what it is used for | Which recipes it is a reagent of, which quests ask for it, what it buys when it is a badge or token, what a key opens, what disenchanting, prospecting or milling it gives | **Recipes** by profession and skill, **quests**, **items** a vendor sells for it, **doors and chests**, the **materials** it turns into |
 | Item set | The pieces, the bonuses for wearing several, the class it is made for | **Items**, **class** |
@@ -118,15 +118,15 @@ The companion does not just hold facts, it follows the threads between them: an 
 | **Quest** | What it asks and where each target is, who gives and takes it, rewards, your progress | **Creatures**, **objects**, **items** with their sources, **givers** and **enders**, reward **items** |
 | Quest: chain and gating | What comes before and after, how many steps are left, alternatives of which only one can be done, groups that must be done as a whole, lead-in quests | Other **quests**, your **quest log** |
 | Quests to do | What you can pick up around you or in a zone, what is in your log and what is ready to hand in, quests for another level or side | **Givers** with distance, **zones** |
-| **Spell** | Who teaches it at what level and cost, whether it is a talent, what you can train now and what comes next | **Trainers**, the **item** or **quest** that teaches it, **class** |
+| **Spell** | What it does, in the game's own tooltip words with the numbers of your level or of a level you name; its cost, cast time, cooldown and range; who teaches it at what level and cost, whether it is a talent, what you can train now and what comes next | **Trainers**, the **item** or **quest** that teaches it, **class** |
 | **Talents** | Your trees, unspent points, the next picks of your server's build for your spec | **Spells**, **class** |
-| **Profession** | Your professions, what you can craft now, what still gives skill points, what a profession makes at any skill, who trains it; how one named thing is made; a kind of thing ("healing potions", "bags") as what you can make and what you can use, also from a misspelled name; which professions are worth having for your class, level and gear | **Recipes**, **reagents**, **trainers**, your **gear** |
+| **Profession** | Your professions, what you can craft now, what still gives skill points, what a profession makes at any skill, who trains it; how one named thing is made and what an enchant gives; a kind of thing ("healing potions", "bags") as what you can make and what you can use, also from a misspelled name; which professions are worth having for your class, level and gear | **Recipes**, **reagents**, **trainers**, your **gear** |
 | **Enchants** | What is on each piece you wear, which enchant that fits it scores highest for your class and spec, every enchant for one slot with who makes it or the item that applies it | Your **gear**, **professions**, **reagents**, **items** |
 | **Zone** | Level range, whose territory, what lives there, rares, tameable beasts, ore, herbs and fishing with the skill needed, where to level next | **Creatures**, **objects**, **quests**, **flight points**, neighbouring **zones** |
 | **Dungeon** | Level range, where the entrance is, what you need to get in, its bosses and their loot, whether your group can do it | **Bosses**, **items**, your **party**, **zone** |
-| **Travel** | Flight points you have and lack, the way to a place over flights, boats, zeppelins and portals, for you or for another side or starting town | **Flight masters**, **boats**, **zones** |
+| **Travel** | Flight points you have and lack, the way to a place or to a dungeon's door over flights, boats, zeppelins and portals, for you or for another side or starting town | **Flight masters**, **boats**, **zones** |
 | **Nearby** | The nearest vendor, repairer, trainer, innkeeper, flight master, banker, mailbox; who sells something you name; the nearest trainer for each of your professions | **Creatures** with distance and direction, the **items** they sell |
-| **Reputation** | Every standing, how to gain it with a faction, what each standing unlocks | **Quests**, **creatures**, **items** sold at a standing |
+| **Reputation** | Every standing, how to gain it with a faction and what one kill gives your character, what each standing unlocks | **Quests**, **creatures**, **items** sold at a standing |
 | **Your character** | Gear upgrades for every slot, whether your gear is ok for your level, what is in your bags and bank, what you can safely sell | **Items** with sources, **vendors** |
 | **Your party** | Each member's level, class, gear, bag space, durability, how their quest logs differ from yours; for a bot its talents and mode | **Members**, **quests**, **items** |
 | **Events** | When a holiday runs; NPCs, quests and vendor stock that only exist during one | **Creatures**, **quests**, **items** |
@@ -140,6 +140,7 @@ Not linked yet: achievements and titles, what an NPC can cast, and items that on
 - **The server reaches the verdict.** "Nearest", "an upgrade", "behind for your level", "ready to hand in" are worked out by the server, not guessed from a list.
 - **Answers are checked before you see them.** One that names things nobody looked up is thrown away and asked again. Repeated names and duplicate lines are removed.
 - **It knows what the server asks first.** One side only, a profession, a finished quest, a standing, a running event: the game's own test is applied to your character, and what you cannot get is not offered to you.
+- **The game's own words for what things do.** What a spell, a potion, a trinket or an enchant does is the tooltip text from the game's data, with its numbers filled in the way the client fills them. A number that depends on your own stats is marked as not computed, never guessed.
 - **Real chances.** A drop from a shared loot table reads "about 0.005% chance", worked out through the table.
 - **Never an empty answer.** When nothing fits you, the search widens by itself and says so.
 
@@ -192,7 +193,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 
 | Tool | Answers |
 |---|---|
-| `lookup_item` | One item: stats, price, how many you own, and for gear whether it is an upgrade over what you wear. |
+| `lookup_item` | One item: stats, price, what it does when used or worn, what it teaches, how many you own, and for gear whether it is an upgrade over what you wear. |
 | `find_items` | Items by slot, type, stat, quality or level, sorted by score for your character; or the best upgrade for every slot at once. |
 | `item_sources` | Where an item comes from: vendors, quests, drops, crafting with its materials. |
 | `loot_table` | What a creature or a dungeon's bosses drop. |
@@ -202,16 +203,16 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `quest_chain` | The whole chain a quest belongs to, and where you are in it. |
 | `lookup_npc` | An NPC's level, role and location. |
 | `lookup_object` | Altars, chests and other objects a quest sends you to. |
-| `lookup_spell` | When a spell is trained and what it costs (class spells, riding, flying, profession ranks), or that it is a talent. |
+| `lookup_spell` | What a spell does (the game's tooltip text), its cost, cast time, cooldown and range at your level or a level you name; when it is trained and what that costs (class spells, riding, flying, profession ranks), or that it is a talent. |
 | `talents` | The character's talent trees, what it can take now, and the next picks of a premade build (from mod-playerbots, when installed). |
 | `class_spells` | What your class trainer teaches now, next, or at a given level. |
 | `find_nearby` | The closest vendor, trainer, innkeeper, mailbox and so on, who sells a thing, or the ones in a city you name. |
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |
 | `lookup_dungeon` | Group size, enemy levels, entrance, bosses, entry requirements; on request, whether your group is ready. |
-| `profession_info` | Your recipes, reagents, and what you can craft now; what any profession makes at a skill level; how one named thing is made; a kind of thing as what you can make or use; every profession judged for your character. |
+| `profession_info` | Your recipes, reagents, and what you can craft now; what any profession makes at a skill level; how one named thing is made and what an enchant gives; a kind of thing as what you can make or use; every profession judged for your character. |
 | `find_enchants` | The enchant on each piece you wear and the best one that fits it for your class and spec; or every enchant for one slot, with who makes it. |
 | `party_status` | Bag space, durability and quest differences of your group. |
-| `flight_paths` | Your faction's flight points, known or not, the flights to take to a town, and the boats and zeppelins that stop there. |
+| `flight_paths` | Your faction's flight points, known or not, the flights to take to a town or to a dungeon's door, and the boats and zeppelins that stop there. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
 | `zone_info` | A zone's level range and the zones that fit your level. |
 | `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
@@ -293,6 +294,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
 | `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 25. Leave one out to offer its lookups separately; empty offers the full list. |
+| `AICompanion.Compose` | `0` | How a complete answer is put together. `0`: by the earlier steps. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |

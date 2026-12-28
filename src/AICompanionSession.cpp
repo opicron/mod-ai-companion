@@ -2,11 +2,13 @@
 
 #include "AICompanionSession.h"
 #include "AICompanionChecks.h"
+#include "AICompanionCompose.h"
 
 #include "AICompanionConfig.h"
 #include "AICompanionLlm.h"
 #include "AICompanionProtocol.h"
 #include "AICompanionSnapshot.h"
+#include "AICompanionSpellText.h"
 #include "AICompanionTools.h"
 #include "Chat.h"
 #include "Group.h"
@@ -145,6 +147,9 @@ struct Job
     uint32      ModelCalls = 0;
     uint32      PromptTokens = 0;
     uint32      CachedTokens = 0;
+    // The size in bytes of each part of the request, for a question asked from the console: what a smaller
+    // prompt would have to cut is measured, not guessed.
+    nlohmann::json PromptParts;
     uint32      CompletionTokens = 0;
     uint32      ReasoningBytes = 0;
 };
@@ -310,6 +315,21 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
         if (member.Name.size() >= MinMemberLinkBytes)
             session.Links.emplace(member.Name, "member:" + member.Name);
     job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
+    if (eval)
+    {
+        std::size_t history = 0;
+        for (ChatTurn const& turn : session.History)
+            history += turn.Question.size() + turn.Answer.size();
+
+        job->PromptParts = { { "system_prompt", config.systemPrompt.size() },
+                             { "instructions", ToolInstructionsFor().size() },
+                             { "guides", GuideIndex().size() },
+                             { "examples", ExamplesFor(config.stylesDir).size() },
+                             { "style", job->Style.Rules.size() },
+                             { "tools", ToolDefinitionsFor().size() },
+                             { "history", history },
+                             { "state", snapshot.size() } };
+    }
 
     {
         std::lock_guard<std::mutex> guard(QueueMutex);
@@ -1062,9 +1082,11 @@ std::string RecordedResult(Job& job, ToolCall& call)
     call.Usable = job.Recorded[found].value("usable", true);
     std::string const result = job.Recorded[found].value("result", std::string());
     job.Rows.ReleaseIn(result);
+    // What the rows of this lookup are is kept as data. A recording says it in its text only: it is adopted.
+    job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
     job.Rows.NotePinned(result);
     job.Rows.NoteLeads(result, LookupKind(call.Name, call.Arguments));
-    return result;
+    return job.Rows.EndLookup(result, call.Usable);
 }
 
 // Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread.
@@ -1114,6 +1136,11 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         {
             // Lookups run on the thread that runs the game, so what they cost is watched.
             Clock::time_point const began = Clock::now();
+            // The rows registered from here on are the rows of this lookup: the row book keeps what they are
+            // (kind, list, lookup) as data, for the composer and for the evaluation record.
+            if (job.Style.Rows)
+                job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
+
             call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
                 job.Style.Rows ? &job.Rows : nullptr);
             if (call.Usable && job.LookupNote.size() < 600)
@@ -1123,6 +1150,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             {
                 job.Rows.NotePinned(call.Result);
                 job.Rows.NoteLeads(call.Result, LookupKind(call.Name, call.Arguments));
+                call.Result = job.Rows.EndLookup(std::move(call.Result), call.Usable);
             }
 
             lookupMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
@@ -1260,7 +1288,9 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
         { "rows", job.Rows.All() },
+        { "row_meta", job.Rows.Meta() },
         { "checks", job.Checks },
+        { "prompt_parts", job.PromptParts },
         { "dropped", job.Lead.Dropped() },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
                      { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
@@ -1277,6 +1307,32 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
     if (!file)
         LOG_ERROR("module.aicompanion", "mod-ai-companion: cannot write AICompanion.EvalFile \"{}\"",
             config.evalFile);
+}
+
+// AICompanion.Compose: a complete answer of a style that works with rows is put together by the composer
+// (AICompanionCompose.h) in place of the steps in Flush: which rows, in which order, one count line under each
+// list that was cut, where the model's sentence stands. `text` is the model's text of every round, round marks
+// in it. Only what needs the game is done here: the names in a line become links, a line is read as plain words.
+void ComposeComplete(std::string const& text, Job& job, Session& session, Config const& config)
+{
+    ComposeHooks hooks;
+    hooks.Link = [&session](std::string const& line)
+    {
+        std::size_t consumed = 0;
+        return Linkify(line, session.Links, true, consumed);
+    };
+    hooks.Plain = [](std::string const& linked) { return PlainAnswer(linked); };
+
+    ShownAnswer answer = ComposeShown(text, job.Rows, hooks, job.Lead);
+    for (std::string& note : answer.Notes)
+        Note(job, config, std::move(note));
+
+    job.Listed = std::move(answer.Listed);
+    job.Finished = true;
+    // Exactly what goes to the player is what is remembered and recorded.
+    session.Shown += answer.Shown;
+    std::string const known = session.PlaceLabels ? answer.Shown : UnlabelPlaces(answer.Shown);
+    session.Outbox += session.Styled ? known : PlainStyles(known);
 }
 
 // Sends what the worker produced since the last flush. Returns false when the session should be dropped.
@@ -1327,6 +1383,14 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     // nothing goes out until the first entry arrives or the answer is over.
     std::string text = session.Raw.substr(0, ready);
     session.Raw.erase(0, ready);
+    // With the composer switched on it puts the complete answer together; nothing is left for the steps below,
+    // which then find no text and an answer that is finished.
+    if (config.compose && job.Style.Rows && done && !job.Finished)
+    {
+        ComposeComplete(text, job, session, config);
+        text.clear();
+    }
+
     {
         // Round by round: what a round wrote before going off to look something up is not answer.
         std::string passed;
@@ -1713,6 +1777,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
 void Start()
 {
+    // The spell texts first: what the lookups build once may quote them.
+    LoadSpellTexts();
     PreloadToolData();
 
     // The answer checks are plain string functions; run their tests on every start so a regression

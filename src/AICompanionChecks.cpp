@@ -2,6 +2,7 @@
 
 #include <set>
 #include "AICompanionChecks.h"
+#include "AICompanionCompose.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -392,14 +393,16 @@ bool ReadHandle(std::string_view text, std::size_t& number, std::size_t& length)
 // Reads handles joined into one word at the start of `text`, as they were written: a pair
 // ("R2-R4", "R2 to R4", "R4 through R2") or three and more joined by dashes ("R10-R8-R6"). What
 // they stand for is worked out by RunMembers.
-bool ReadRange(std::string_view text, std::vector<std::size_t>& handles, std::size_t& length)
+// `anyCase`: "r2-r4" is read as well, as ReadHandle reads "r2" (the composer; ExpandRows keeps to "R").
+bool ReadRange(std::string_view text, std::vector<std::size_t>& handles, std::size_t& length, bool anyCase = false)
 {
     handles.clear();
     std::size_t at = 0;
     bool spelled = false; // joined by "to" or "through", which only a pair can be
+    auto const letter = [anyCase](char c) { return c == 'R' || (anyCase && c == 'r'); };
     for (;;)
     {
-        if (at + 1 >= text.size() || text[at] != 'R' || !IsDigit(text[at + 1]))
+        if (at + 1 >= text.size() || !letter(text[at]) || !IsDigit(text[at + 1]))
             return false;
 
         std::size_t number = 0;
@@ -412,7 +415,7 @@ bool ReadRange(std::string_view text, std::vector<std::size_t>& handles, std::si
                  std::string_view(" - "), std::string_view(" to "), std::string_view(" through ") })
         {
             std::size_t const after = at + link.size();
-            if (!next && StartsWith(text.substr(at), link) && after + 1 < text.size() && text[after] == 'R'
+            if (!next && StartsWith(text.substr(at), link) && after + 1 < text.size() && letter(text[after])
                 && IsDigit(text[after + 1]))
             {
                 next = after;
@@ -553,14 +556,62 @@ std::string_view StripEntryEnd(std::string_view text)
 
 // The link a row is about, for a handle used inside a sentence; empty when it starts with text.
 // A row starts with its subject: where that thing stands (a waypoint) comes right after it.
-std::string_view RowLink(std::string const& row)
+bool IsStyleMarker(std::string_view marker)
+{
+    return StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
+        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:");
+}
+
+// A waypoint ("[[loc:405:21.6:74.0:>211 yd SW;Shadowprey Village]]") says where the thing in front of it
+// stands. It is drawn as nothing (the addon makes it the click of the link before it), so in a sentence it
+// names nothing: "R2 is the flight to Orgrimmar" read "is the flight to Orgrimmar".
+bool IsWaypoint(std::string_view marker)
+{
+    std::string_view const body = marker.substr(0, marker.find("]]"));
+    return StartsWith(body, "[[loc:") && body.find(":>") != std::string_view::npos;
+}
+
+// `realLinks` (the composer): a row that opens with styled parts is about the link that follows them directly
+// ("[[warn:from level 18]]  [[quest:5]]" is the quest). With words in between ("[[warn:Flight master not
+// discovered yet]]: walk to the one at ...") the row is a statement, and a link further on in it is not what
+// it is about: named by that link, "R1 is the one to discover first" read "[Ratchet] is the one to discover
+// first". The styled part then stands for the row, as without `realLinks`. A waypoint is no link to name by.
+std::string_view RowLink(std::string const& row, bool realLinks = false)
 {
     std::string_view const subject = row;
     if (!StartsWith(subject, "[["))
         return {};
 
     std::size_t const close = subject.find("]]");
-    return close == std::string_view::npos ? std::string_view() : subject.substr(0, close + 2);
+    if (close == std::string_view::npos)
+        return {};
+
+    if (realLinks && IsWaypoint(subject))
+        return {};
+
+    if (realLinks && IsStyleMarker(subject))
+        for (std::size_t at = close + 2;;)
+        {
+            while (at < subject.size() && subject[at] == ' ')
+                ++at;
+
+            std::string_view const next = subject.substr(std::min(at, subject.size()));
+            std::size_t const end = next.find("]]");
+            if (!StartsWith(next, "[[") || end == std::string_view::npos)
+                break;
+
+            if (!IsStyleMarker(next))
+            {
+                if (IsWaypoint(next))
+                    break;
+
+                return next.substr(0, end + 2);
+            }
+
+            at += end + 2;
+        }
+
+    return subject.substr(0, close + 2);
 }
 
 // At most `count` words of `text`.
@@ -616,7 +667,7 @@ std::string_view RowLabel(std::string const& row)
 // Handles inside ordinary text become the link of their row. A handle nobody gave out stays as it
 // is: it is more likely a word ("R1 rank") than a reference.
 std::string InlineHandles(std::string_view text, RowBook const& rows,
-    std::vector<std::size_t> const* listed = nullptr)
+    std::vector<std::size_t> const* listed = nullptr, bool realLinks = false)
 {
     std::string out;
     for (std::size_t i = 0; i < text.size();)
@@ -627,14 +678,14 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
 
         // "R2-R4 are the recipes": the entries the range stands for, as "R2, R3, R4", read again.
         std::vector<std::size_t> run;
-        if ((i == 0 || !IsWord(text[i - 1])) && ReadRange(text.substr(i), run, length))
+        if ((i == 0 || !IsWord(text[i - 1])) && ReadRange(text.substr(i), run, length, realLinks))
         {
             // A range too long to spell out is named by its two ends.
             bool tooLong = false;
             std::string members;
             for (std::size_t const handle : RunMembers(run, rows, listed, tooLong))
                 members += (members.empty() ? "" : tooLong ? " to " : ", ")
-                    + InlineHandles("R" + std::to_string(handle), rows);
+                    + InlineHandles("R" + std::to_string(handle), rows, nullptr, realLinks);
 
             if (!members.empty())
             {
@@ -649,7 +700,9 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
 
         // A row that starts with plain words ("minimum level 35") lends those words instead: the
         // handle itself must never reach the player.
-        std::string_view link = row ? RowLink(*row) : std::string_view();
+        // A verdict is a statement, not a thing: no link inside it names it ("[Azjol-Nerub] is the verdict").
+        std::string_view link = row ? RowLink(*row, realLinks && rows.KindOf(number) == RowKind::Plain)
+                                    : std::string_view();
         if (row && link.empty())
             link = RowLabel(*row);
 
@@ -676,6 +729,7 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
 
         // A row that starts with what to do ("Walk to", "Fly from", "to"): the place or the thing it names
         // stands for it in a sentence. Its first words gave "Walk to is nearest" and "to is one flight".
+        // With `realLinks` a waypoint does not: it is drawn as nothing, and the sentence lost its subject.
         if (row && link.empty())
             for (std::size_t at = row->find("[["); at != std::string::npos; at = row->find("[[", at + 2))
             {
@@ -686,7 +740,7 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
                 std::string_view const marker = std::string_view(*row).substr(at, close + 2 - at);
                 bool const style = StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:")
                     || StartsWith(marker, "[[warn:") || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:");
-                if (!style)
+                if (!style && !(realLinks && IsWaypoint(marker)))
                 {
                     link = marker;
                     break;
@@ -730,8 +784,28 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
 
 std::string RowBook::Add(std::string line)
 {
+    return Add(std::move(line), RowKind::Plain);
+}
+
+std::string RowBook::Add(std::string line, RowKind kind)
+{
     _rows.push_back(std::move(line));
-    return std::string(RowTag) + "R" + std::to_string(_rows.size());
+    std::size_t const number = _rows.size();
+    // Kinds and lists are kept only once something was said about them: a book that is given plain rows and
+    // nothing else stays as small as it was.
+    if (kind != RowKind::Plain || _openLookup || !_kinds.empty())
+    {
+        GrowMeta();
+        _kinds[number - 1] = kind;
+        _lookupOf[number - 1] = _openLookup;
+        _listOf[number - 1] = _openList;
+        if (_openList && kind == RowKind::Plain)
+            _lists[_openList - 1].Members.push_back(number);
+        else if (_openList && kind == RowKind::Header)
+            _lists[_openList - 1].Head = number;
+    }
+
+    return std::string(RowTag) + "R" + std::to_string(number);
 }
 
 void RowBook::DropPart(std::size_t from, std::string_view part)
@@ -771,6 +845,15 @@ void RowBook::Hide(std::size_t number)
 {
     if (number >= 1 && number <= _rows.size())
         _rows[number - 1].clear();
+
+    // A withdrawn row is no entry of its list any more.
+    if (std::uint16_t const list = ListOf(number))
+    {
+        std::vector<std::size_t>& members = _lists[list - 1].Members;
+        members.erase(std::remove(members.begin(), members.end(), number), members.end());
+        if (_lists[list - 1].Head == number)
+            _lists[list - 1].Head = 0;
+    }
 }
 
 std::string CollapseEcho(std::string_view text)
@@ -858,6 +941,14 @@ void RowBook::ReleaseIn(std::string_view result)
         if (ReadHandle(result.substr(tag + RowTag.size()), number, length) && number >= 1 && number <= _held.size())
             _held[number - 1] = false;
     }
+}
+
+void RowBook::NoteCut(std::vector<std::size_t> kept, std::size_t hidden)
+{
+    _cuts.push_back({ std::move(kept), hidden });
+    // The cut belongs to a list of the lookup that is running: EndLookup finds which.
+    if (_openLookup)
+        _openCuts.push_back(_cuts.size() - 1);
 }
 
 std::size_t RowBook::HiddenBehind(std::vector<std::size_t> const& listed) const
@@ -1226,6 +1317,58 @@ void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
     // Rows the lookup registered but did not show cannot be referred to: they stay, withdrawn.
     for (std::size_t i = from; i < _rows.size(); ++i)
         _rows[i] = i - from < moved.size() ? std::move(moved[i - from]) : std::string();
+
+    if (_kinds.empty())
+        return;
+
+    // What was registered about a row moves with it: its kind, its lookup, its list.
+    GrowMeta();
+    std::map<std::size_t, std::size_t> renumbered; // the old number of a row and its new one
+    for (std::size_t i = 0; i < order.size(); ++i)
+        if (order[i] > from && order[i] <= _rows.size() && from + i < _rows.size())
+            renumbered.emplace(order[i], from + i + 1);
+
+    std::vector<RowKind> const kinds = _kinds;
+    std::vector<bool> const adopted = _adopted;
+    std::vector<std::uint16_t> const lookupOf = _lookupOf;
+    std::vector<std::uint16_t> const listOf = _listOf;
+    for (std::size_t i = from; i < _rows.size(); ++i)
+    {
+        _kinds[i] = RowKind::Plain;
+        _adopted[i] = false;
+        _listOf[i] = 0;
+    }
+
+    for (auto const& [before, after] : renumbered)
+    {
+        _kinds[after - 1] = kinds[before - 1];
+        _adopted[after - 1] = adopted[before - 1];
+        _lookupOf[after - 1] = lookupOf[before - 1];
+        _listOf[after - 1] = listOf[before - 1];
+    }
+
+    auto const renumber = [&renumbered, from](std::vector<std::size_t>& numbers)
+    {
+        std::vector<std::size_t> out;
+        for (std::size_t const number : numbers)
+            if (number <= from)
+                out.push_back(number);
+            else if (auto const found = renumbered.find(number); found != renumbered.end())
+                out.push_back(found->second);
+
+        std::sort(out.begin(), out.end());
+        numbers = std::move(out);
+    };
+
+    for (List& list : _lists)
+    {
+        renumber(list.Members);
+        if (list.Head > from)
+        {
+            auto const found = renumbered.find(list.Head);
+            list.Head = found == renumbered.end() ? 0 : found->second;
+        }
+    }
 }
 
 std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBook& rows)
@@ -1429,12 +1572,13 @@ namespace
 {
 // "R2, R3, R4" for a line that is nothing but a range of handles ("R2-R4", "- R2 to R4."); empty
 // for any other line, and when the range stands for no row.
-std::string SpellOutRange(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed)
+std::string SpellOutRange(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed,
+    bool anyCase = false)
 {
     std::string_view const rest = StripEntryStart(line);
     std::vector<std::size_t> run;
     std::size_t length = 0;
-    if (!ReadRange(rest, run, length))
+    if (!ReadRange(rest, run, length, anyCase))
         return {};
 
     std::string_view const after = Trimmed(StripEntryEnd(rest.substr(length)));
@@ -1741,6 +1885,11 @@ std::string TrimRepeats(std::string_view sentence, std::string_view verdictRows)
 
 bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows)
 {
+    return NamedMoreThanWritten(written, linked, rows, false);
+}
+
+bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows, bool realLinks)
+{
     std::map<std::size_t, std::size_t> codes; // how often each code stands in what the model wrote
     for (std::size_t i = 0; i < written.size();)
     {
@@ -1758,7 +1907,7 @@ bool NamedMoreThanWritten(std::string_view written, std::string_view linked, Row
     std::vector<std::string_view> const targets = LinkTargets(linked);
     for (auto const& [handle, count] : codes)
     {
-        std::string const name = InlineHandles("R" + std::to_string(handle), rows);
+        std::string const name = InlineHandles("R" + std::to_string(handle), rows, nullptr, realLinks);
         std::vector<std::string_view> const own = LinkTargets(name);
         if (name.compare(0, 2, "[[") != 0 || own.empty())
             continue;
@@ -1925,6 +2074,988 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
     return out;
 }
 
+// ---------------------------------------------------------------------------------------------
+// What the rows are, as data
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+constexpr std::string_view SaysNoMark = "(this says no; the server shows it first)";
+constexpr std::size_t MinCountedEntries = 4; // a list of fewer that nothing was cut from is not counted
+constexpr std::array<std::string_view, 3> WholePhrases =
+    { "show all of them, in this order", "show every one", "show them all" };
+
+// Whether two calls of one kind of lookup are about the same place: the same "zone" argument, or none in
+// both. A retry of a lookup in another zone answers another question than the first call did.
+bool SamePlace(std::string const& left, std::string const& right)
+{
+    auto const zone = [](std::string const& arguments)
+    {
+        nlohmann::json const parsed = nlohmann::json::parse(arguments, nullptr, false);
+        if (!parsed.is_object())
+            return std::string();
+
+        auto const found = parsed.find("zone");
+        return found != parsed.end() && found->is_string() ? Lowered(found->get_ref<std::string const&>())
+                                                           : std::string();
+    };
+
+    return zone(left) == zone(right);
+}
+
+// The handles a line of a lookup result carries, in the order they stand on it.
+std::vector<std::size_t> HandlesOnLine(std::string_view line)
+{
+    std::vector<std::size_t> handles;
+    for (std::size_t tag = line.find(RowTag); tag != std::string_view::npos; tag = line.find(RowTag, tag + 1))
+    {
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
+            handles.push_back(number);
+    }
+
+    return handles;
+}
+}
+
+void RowBook::GrowMeta()
+{
+    if (_kinds.size() < _rows.size())
+    {
+        _kinds.resize(_rows.size(), RowKind::Plain);
+        _adopted.resize(_rows.size(), false);
+        _lookupOf.resize(_rows.size(), 0);
+        _listOf.resize(_rows.size(), 0);
+    }
+}
+
+RowKind RowBook::KindOf(std::size_t row) const
+{
+    return row >= 1 && row <= _kinds.size() ? _kinds[row - 1] : RowKind::Plain;
+}
+
+bool RowBook::Adopted(std::size_t row) const
+{
+    return row >= 1 && row <= _adopted.size() && _adopted[row - 1];
+}
+
+std::uint16_t RowBook::LookupOf(std::size_t row) const
+{
+    return row >= 1 && row <= _lookupOf.size() ? _lookupOf[row - 1] : 0;
+}
+
+std::uint16_t RowBook::ListOf(std::size_t row) const
+{
+    return row >= 1 && row <= _listOf.size() ? _listOf[row - 1] : 0;
+}
+
+std::uint16_t RowBook::BeginLookup(std::string kind, std::string arguments)
+{
+    if (_openLookup)
+        CloseLookup();
+
+    GrowMeta();
+    Lookup lookup;
+    lookup.Kind = std::move(kind);
+    lookup.Arguments = std::move(arguments);
+    _lookups.push_back(std::move(lookup));
+    _openLookup = static_cast<std::uint16_t>(_lookups.size());
+    _openList = 0;
+    _openCuts.clear();
+    return _openLookup;
+}
+
+std::uint16_t RowBook::BeginList(ListSpec spec)
+{
+    // A list is of a lookup: one opened outside any is of a lookup of its own.
+    if (!_openLookup)
+        BeginLookup({}, {});
+
+    List list;
+    list.Spec = std::move(spec);
+    list.Lookup = _openLookup;
+    _lists.push_back(std::move(list));
+    _lookups[_openLookup - 1].OwnLists = true;
+    _openList = static_cast<std::uint16_t>(_lists.size());
+    return _openList;
+}
+
+std::string RowBook::EndLookup(std::string result, bool usable)
+{
+    if (!_openLookup)
+        BeginLookup({}, {});
+
+    _lookups[_openLookup - 1].Usable = usable;
+    AdoptMarkers(result);
+    CloseLookup();
+    return result;
+}
+
+void RowBook::CloseLookup()
+{
+    if (!_openLookup)
+        return;
+
+    GrowMeta();
+    Lookup& lookup = _lookups[_openLookup - 1];
+    for (List& list : _lists)
+    {
+        if (list.Lookup != _openLookup || !lookup.OwnLists)
+            continue;
+
+        // A list the lookup opened itself: what it said about it is all there is to know.
+        std::sort(list.Members.begin(), list.Members.end());
+        if (list.Spec.Total > list.Members.size())
+            list.Hidden = std::max(list.Hidden, list.Spec.Total - list.Members.size());
+
+        // As KeepTopRows and NoteWholeLists note it for the lists read from text: a list is counted when the
+        // lookup held entries back, or when it is long enough that showing a part of it leaves something out
+        // worth saying. Two requirement rows of a dungeon are facts about one thing, not a list to count.
+        list.Counted = list.Counted
+            || (list.Spec.Countable && (list.Hidden > 0 || list.Members.size() >= MinCountedEntries));
+        if (list.Spec.Whole && !list.Members.empty())
+            _wholes.push_back(list.Members);
+    }
+
+    lookup.Rows.clear();
+    for (std::size_t row = 1; row <= _rows.size(); ++row)
+        if (_lookupOf[row - 1] == _openLookup && !_rows[row - 1].empty())
+            lookup.Rows.push_back(row);
+
+    _openLookup = 0;
+    _openList = 0;
+    _openCuts.clear();
+}
+
+std::size_t RowBook::AdoptMarkers(std::string_view result)
+{
+    // A result handed over outside any lookup (a recording made before lookups were announced) is a lookup
+    // of its own.
+    if (!_openLookup)
+    {
+        BeginLookup({}, {});
+        std::size_t const adopted = AdoptMarkers(result);
+        CloseLookup();
+        return adopted;
+    }
+
+    GrowMeta();
+    std::uint16_t const number = _openLookup;
+    std::size_t const before = _lookups[number - 1].Adopted.Sum();
+    bool const ownLists = _lookups[number - 1].OwnLists;
+
+    // The rows of each section (a line without a handle that ends in a colon opens one, as NoteLeads and
+    // KeepTopRows read it) and the verdict rows that stand in it.
+    struct Section
+    {
+        std::vector<std::size_t> Leads;
+        std::vector<std::size_t> Others;
+        bool                     Headed = false;
+    };
+    std::vector<Section> sections(1);
+    std::vector<std::size_t> all;                    // the plain rows, in the order of the text
+    std::vector<std::size_t> nos;
+    std::map<std::size_t, std::size_t> plainBefore;  // a verdict row and how many plain rows stand above its line
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string_view const line = Trimmed(result.substr(start, end - start));
+        start = end + 1;
+        std::size_t const tag = line.rfind(RowTag);
+        if (tag == std::string_view::npos)
+        {
+            if (!line.empty() && line.back() == ':')
+            {
+                if (!sections.back().Leads.empty() || !sections.back().Others.empty())
+                    sections.emplace_back();
+
+                sections.back().Headed = true;
+            }
+
+            continue;
+        }
+
+        // Every row the text names is a row of this lookup, also where a replay loaded the rows beforehand.
+        for (std::size_t const handle : HandlesOnLine(line))
+            if (Find(handle))
+                _lookupOf[handle - 1] = number;
+
+        // As the readers before it, the line's last handle is the entry's own.
+        std::size_t row = 0;
+        std::size_t length = 0;
+        if (!ReadHandle(line.substr(tag + RowTag.size()), row, length) || !Find(row))
+            continue;
+
+        // The marker counts only where a line begins with it, and only for a row whose lookup did not say
+        // what it is.
+        if (IsVerdictLine(line) && _kinds[row - 1] == RowKind::Plain)
+        {
+            bool const no = line.find(SaysNoMark) != std::string_view::npos;
+            _kinds[row - 1] = no ? RowKind::No : RowKind::Verdict;
+            _adopted[row - 1] = true;
+            ++(no ? _lookups[number - 1].Adopted.Nos : _lookups[number - 1].Adopted.Verdicts);
+            if (std::uint16_t const list = _listOf[row - 1])
+            {
+                std::vector<std::size_t>& members = _lists[list - 1].Members;
+                members.erase(std::remove(members.begin(), members.end(), row), members.end());
+            }
+        }
+
+        switch (_kinds[row - 1])
+        {
+            case RowKind::No:
+                nos.push_back(row);
+                break;
+            case RowKind::Verdict:
+                sections.back().Leads.push_back(row);
+                plainBefore[row] = all.size();
+                break;
+            case RowKind::Header:
+                break;
+            case RowKind::Plain:
+                sections.back().Others.push_back(row);
+                all.push_back(row);
+                break;
+        }
+    }
+
+    // Each section with entries is a list, unless the lookup opened its lists itself.
+    if (!ownLists)
+        for (Section const& section : sections)
+        {
+            if (section.Others.empty())
+                continue;
+
+            List list;
+            list.Lookup = number;
+            list.Members = section.Others;
+            std::sort(list.Members.begin(), list.Members.end());
+            _lists.push_back(std::move(list));
+            std::uint16_t const id = static_cast<std::uint16_t>(_lists.size());
+            for (std::size_t const row : section.Others)
+                _listOf[row - 1] = id;
+
+            for (std::size_t const row : section.Leads)
+                _listOf[row - 1] = id;
+
+            if (section.Headed)
+                ++_lookups[number - 1].Adopted.Sections;
+        }
+
+    // What each verdict stands over: the entries of its own section ("Mining not learned" over the ore, not
+    // over the herbs). One whose section has none stands in front of what it is about: over the rows that
+    // follow it when rows stand above it too (the stock line of an NPC, under that NPC's own row and its
+    // quests), else over all of them.
+    for (Section const& section : sections)
+        for (std::size_t const lead : section.Leads)
+        {
+            std::vector<std::size_t> over;
+            if (ownLists)
+            {
+                std::uint16_t const list = _listOf[lead - 1];
+                over = list && !_lists[list - 1].Members.empty() ? _lists[list - 1].Members : all;
+            }
+            else if (!section.Others.empty())
+                over = section.Others;
+            else if (std::size_t const above = plainBefore[lead]; above && above < all.size())
+                over.assign(all.begin() + static_cast<std::ptrdiff_t>(above), all.end());
+            else
+                over = all;
+
+            std::sort(over.begin(), over.end());
+            _over[lead] = std::move(over);
+        }
+
+    // A "no" is about the whole lookup.
+    for (std::size_t const no : nos)
+    {
+        std::vector<std::size_t> over = all;
+        std::sort(over.begin(), over.end());
+        _over[no] = std::move(over);
+    }
+
+    // A result that says its entries are the whole answer: said in the heading of a list it covers that
+    // list, said anywhere else every entry of the result (the phrase may stand above its entries or below
+    // them). Verdict rows are no entries: they come with the rows they stand over.
+    if (!ownLists && std::any_of(WholePhrases.begin(), WholePhrases.end(),
+            [result](std::string_view phrase) { return result.find(phrase) != std::string_view::npos; }))
+    {
+        std::size_t from = 0;
+        std::size_t to = result.size();
+        for (std::string_view const phrase : WholePhrases)
+        {
+            std::size_t const at = result.find(phrase);
+            if (at == std::string_view::npos)
+                continue;
+
+            std::size_t const lineEnd = std::min(result.find('\n', at), result.size());
+            std::string_view const line = Trimmed(result.substr(at, lineEnd - at));
+            if (line.empty() || line.back() != ':')
+                break;
+
+            from = lineEnd;
+            for (std::size_t start = lineEnd + 1; start < result.size();)
+            {
+                std::size_t const end = std::min(result.find('\n', start), result.size());
+                std::string_view const next = Trimmed(result.substr(start, end - start));
+                if (!next.empty() && next.back() == ':' && next.find(RowTag) == std::string_view::npos)
+                {
+                    to = start;
+                    break;
+                }
+
+                start = end + 1;
+            }
+
+            break;
+        }
+
+        std::vector<std::size_t> group;
+        std::size_t named = 0;
+        for (std::size_t tag = result.find(RowTag, from); tag != std::string_view::npos && tag < to;
+             tag = result.find(RowTag, tag + 1))
+        {
+            std::size_t row = 0;
+            std::size_t length = 0;
+            if (!ReadHandle(result.substr(tag + RowTag.size()), row, length) || !Find(row))
+                continue;
+
+            ++named;
+            if (_kinds[row - 1] == RowKind::Plain && std::find(group.begin(), group.end(), row) == group.end())
+                group.push_back(row);
+        }
+
+        if (named > 1 && !group.empty())
+        {
+            std::sort(group.begin(), group.end());
+            for (List& list : _lists)
+                if (list.Lookup == number && !list.Members.empty()
+                    && std::all_of(list.Members.begin(), list.Members.end(), [&group](std::size_t row)
+                       {
+                           return std::binary_search(group.begin(), group.end(), row);
+                       }))
+                    list.Spec.Whole = true;
+
+            _wholes.push_back(std::move(group));
+            ++_lookups[number - 1].Adopted.Wholes;
+        }
+    }
+
+    // The cuts noted while the lookup ran: each is of the list that holds its entries.
+    for (std::size_t const at : _openCuts)
+    {
+        Cut const& cut = _cuts[at];
+        std::uint16_t best = 0;
+        std::size_t shared = 0;
+        for (std::size_t i = 0; i < _lists.size(); ++i)
+        {
+            if (_lists[i].Lookup != number)
+                continue;
+
+            std::vector<std::size_t> const& members = _lists[i].Members;
+            std::size_t const common = static_cast<std::size_t>(std::count_if(cut.Kept.begin(), cut.Kept.end(),
+                [&members](std::size_t row)
+                {
+                    return std::find(members.begin(), members.end(), row) != members.end();
+                }));
+            if (common > shared)
+            {
+                shared = common;
+                best = static_cast<std::uint16_t>(i + 1);
+            }
+        }
+
+        if (!best)
+        {
+            // Entries the text does not show under any heading: the cut itself is the list.
+            List list;
+            list.Lookup = number;
+            for (std::size_t const row : cut.Kept)
+                if (Find(row) && _kinds[row - 1] == RowKind::Plain && !_listOf[row - 1])
+                    list.Members.push_back(row);
+
+            if (list.Members.empty())
+                continue;
+
+            std::sort(list.Members.begin(), list.Members.end());
+            _lists.push_back(std::move(list));
+            best = static_cast<std::uint16_t>(_lists.size());
+            for (std::size_t const row : _lists[best - 1].Members)
+                _listOf[row - 1] = best;
+        }
+
+        // Two cuts noted for one list are one count, as the old assembly added them up under one row.
+        List& list = _lists[best - 1];
+        list.Hidden = list.Counted ? list.Hidden + cut.Hidden : cut.Hidden;
+        list.Counted = true;
+    }
+
+    _openCuts.clear();
+    return _lookups[number - 1].Adopted.Sum() - before;
+}
+
+bool RowBook::HasPlainRows(std::uint16_t lookup) const
+{
+    for (std::size_t row = 1; row <= _rows.size(); ++row)
+        if (LookupOf(row) == lookup && KindOf(row) == RowKind::Plain && !_rows[row - 1].empty())
+            return true;
+
+    return false;
+}
+
+bool RowBook::IsNoLike(std::size_t row) const
+{
+    if (row < 1 || row > _rows.size() || _rows[row - 1].empty())
+        return false;
+
+    if (KindOf(row) == RowKind::No)
+        return true;
+
+    // A verdict that is all its lookup returned ("nothing here is near your level") is the answer of that
+    // lookup, and it says that nothing was found.
+    return KindOf(row) == RowKind::Verdict && LookupOf(row) && !HasPlainRows(LookupOf(row));
+}
+
+bool RowBook::Standing(std::size_t noRow) const
+{
+    if (!IsNoLike(noRow))
+        return false;
+
+    // A "no" beside rows of its own ("your log is empty; the ones below can be picked up here") speaks of those
+    // rows: any later lookup that found something moved the answer on. A "no" that is all its lookup returned
+    // ("no flight helps", "nothing here is near your level") is that lookup's whole answer: only the same kind
+    // of lookup, asked again and finding something, takes its place.
+    std::uint16_t const own = LookupOf(noRow);
+    bool const alone = own && !HasPlainRows(own);
+    for (std::size_t later = static_cast<std::size_t>(own) + 1; later <= _lookups.size(); ++later)
+    {
+        if (alone && (_lookups[later - 1].Kind.empty() || _lookups[later - 1].Kind != _lookups[own - 1].Kind))
+            continue;
+
+        if (HasPlainRows(static_cast<std::uint16_t>(later)))
+            return false;
+    }
+
+    return true;
+}
+
+std::vector<std::size_t> RowBook::Certain() const
+{
+    std::vector<std::size_t> out;
+    for (std::size_t row = 1; row <= _rows.size(); ++row)
+        if (Standing(row) && Find(row))
+            out.push_back(row);
+
+    // The verdicts a lookup registered for the whole of itself, when it is the only lookup that gave rows:
+    // whatever the answer shows, it shows something of that lookup or nothing at all. Verdicts adopted from
+    // marker text are left out: among them are lines that only head a list ("this is the stock of ...").
+    std::uint16_t only = 0;
+    bool several = false;
+    for (std::size_t row = 1; row <= _rows.size(); ++row)
+        if (Find(row) && LookupOf(row))
+        {
+            several = several || (only && only != LookupOf(row));
+            only = LookupOf(row);
+        }
+
+    if (only && !several)
+        for (std::size_t row = 1; row <= _rows.size(); ++row)
+        {
+            if (!Find(row) || KindOf(row) != RowKind::Verdict || Adopted(row)
+                || std::find(out.begin(), out.end(), row) != out.end())
+                continue;
+
+            std::uint16_t const list = ListOf(row);
+            if (!list || _lists[list - 1].Members.empty())
+                out.push_back(row);
+        }
+
+    return out;
+}
+
+std::vector<std::size_t> RowBook::Under(std::size_t lead) const
+{
+    std::vector<std::size_t> out;
+    RowKind const kind = KindOf(lead);
+    if (kind == RowKind::Plain || lead < 1 || lead > _rows.size() || _rows[lead - 1].empty())
+        return out;
+
+    std::uint16_t const list = ListOf(lead);
+    std::uint16_t const lookup = LookupOf(lead);
+    if (kind == RowKind::Header)
+        return list ? _lists[list - 1].Members : out;
+
+    if (auto const stored = _over.find(lead); stored != _over.end())
+        out = stored->second;
+    else if (list && !_lists[list - 1].Members.empty() && kind != RowKind::No)
+        out = _lists[list - 1].Members;
+    else
+        for (std::size_t row = 1; row <= _rows.size(); ++row)
+            if (LookupOf(row) == lookup && KindOf(row) == RowKind::Plain)
+                out.push_back(row);
+
+    // A verdict that is all its lookup returned: over the rows the same kind of lookup gave elsewhere in
+    // the question, about the same place (ore and herbs of one zone are two halves of one answer).
+    if (lookup && !HasPlainRows(lookup))
+        for (std::size_t other = 1; other <= _lookups.size(); ++other)
+        {
+            if (other == lookup || _lookups[other - 1].Kind.empty()
+                || _lookups[other - 1].Kind != _lookups[lookup - 1].Kind
+                || !SamePlace(_lookups[other - 1].Arguments, _lookups[lookup - 1].Arguments))
+                continue;
+
+            for (std::size_t row = 1; row <= _rows.size(); ++row)
+                if (LookupOf(row) == other && KindOf(row) == RowKind::Plain)
+                    out.push_back(row);
+        }
+
+    out.erase(std::remove_if(out.begin(), out.end(), [this](std::size_t row)
+        {
+            return row < 1 || row > _rows.size() || _rows[row - 1].empty();
+        }), out.end());
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+nlohmann::json RowBook::Meta() const
+{
+    static constexpr std::string_view letters = "PVNH";
+    std::string kinds;
+    for (std::size_t row = 1; row <= _rows.size(); ++row)
+        kinds += letters[static_cast<std::size_t>(KindOf(row))];
+
+    nlohmann::json adopted = nlohmann::json::array();
+    nlohmann::json lookupOf = nlohmann::json::array();
+    nlohmann::json listOf = nlohmann::json::array();
+    for (std::size_t row = 1; row <= _rows.size(); ++row)
+    {
+        if (Adopted(row))
+            adopted.push_back(row);
+
+        lookupOf.push_back(LookupOf(row));
+        listOf.push_back(ListOf(row));
+    }
+
+    nlohmann::json lookups = nlohmann::json::array();
+    for (Lookup const& lookup : _lookups)
+        lookups.push_back({ { "kind", lookup.Kind }, { "arguments", lookup.Arguments }, { "usable", lookup.Usable },
+            { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows },
+            { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
+                           { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
+
+    nlohmann::json lists = nlohmann::json::array();
+    for (List const& list : _lists)
+        lists.push_back({ { "lookup", list.Lookup }, { "head", list.Head }, { "members", list.Members },
+            { "hidden", list.Hidden }, { "counted", list.Counted }, { "whole", list.Spec.Whole },
+            { "ranked", list.Spec.Ranked }, { "countable", list.Spec.Countable }, { "total", list.Spec.Total },
+            { "of", list.Spec.Of } });
+
+    nlohmann::json over = nlohmann::json::array();
+    for (auto const& [lead, rows] : _over)
+        over.push_back({ { "row", lead }, { "over", rows } });
+
+    // What the old assembly reads, so a recorded question can be put through it again as it stood.
+    nlohmann::json leads = nlohmann::json::array();
+    for (Lead const& lead : _leads)
+        leads.push_back({ { "row", lead.Row }, { "members", lead.Members }, { "alone", lead.Alone },
+            { "no", lead.No } });
+
+    nlohmann::json cuts = nlohmann::json::array();
+    for (Cut const& cut : _cuts)
+        cuts.push_back({ { "kept", cut.Kept }, { "hidden", cut.Hidden } });
+
+    return { { "v", 1 }, { "kinds", kinds }, { "adopted", adopted }, { "lookup_of", lookupOf },
+        { "list_of", listOf }, { "lookups", lookups }, { "lists", lists }, { "wholes", _wholes }, { "over", over },
+        { "pinned", _pinned }, { "leads", leads }, { "cuts", cuts } };
+}
+
+void RowBook::LoadMeta(nlohmann::json const& meta)
+{
+    if (!meta.is_object())
+        return;
+
+    // Every value is read with its type checked and held against the rows the book has; the book is changed
+    // only at the end. A record written by another build, or by hand, loads as far as it makes sense: it
+    // never throws half way and never leaves a number that is no row, list or lookup.
+    auto const field = [](nlohmann::json const& from, char const* key) -> nlohmann::json const*
+    {
+        if (!from.is_object())
+            return nullptr;
+
+        auto const found = from.find(key);
+        return found == from.end() ? nullptr : &*found;
+    };
+    auto const number = [&field](nlohmann::json const& from, char const* key) -> std::size_t
+    {
+        nlohmann::json const* const value = field(from, key);
+        return value && value->is_number_unsigned() ? value->get<std::size_t>() : 0;
+    };
+    auto const flag = [&field](nlohmann::json const& from, char const* key, bool otherwise)
+    {
+        nlohmann::json const* const value = field(from, key);
+        return value && value->is_boolean() ? value->get<bool>() : otherwise;
+    };
+    auto const text = [&field](nlohmann::json const& from, char const* key)
+    {
+        nlohmann::json const* const value = field(from, key);
+        return value && value->is_string() ? value->get<std::string>() : std::string();
+    };
+    // Numbers as they stand in the record, for what the old assembly reads in the order written.
+    auto const numbers = [](nlohmann::json const* from)
+    {
+        std::vector<std::size_t> out;
+        if (from && from->is_array())
+            for (auto const& value : *from)
+                if (value.is_number_unsigned())
+                    out.push_back(value.get<std::size_t>());
+
+        return out;
+    };
+    // Rows of the book, each once, in handle order: what the composer searches.
+    auto const rowsOf = [&numbers, this](nlohmann::json const* from)
+    {
+        std::vector<std::size_t> out = numbers(from);
+        out.erase(std::remove_if(out.begin(), out.end(),
+            [this](std::size_t row) { return row < 1 || row > _rows.size(); }), out.end());
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    };
+    // One number a row, by its place in the array.
+    auto const byRow = [&field, &meta, this](char const* key)
+    {
+        std::vector<std::uint16_t> out(_rows.size(), 0);
+        nlohmann::json const* const from = field(meta, key);
+        if (from && from->is_array())
+            for (std::size_t i = 0; i < out.size() && i < from->size(); ++i)
+                if (nlohmann::json const& value = (*from)[i];
+                    value.is_number_unsigned() && value.get<std::size_t>() <= UINT16_MAX)
+                    out[i] = static_cast<std::uint16_t>(value.get<std::size_t>());
+
+        return out;
+    };
+
+    static constexpr std::string_view letters = "PVNH";
+    std::string const written = text(meta, "kinds");
+    std::vector<RowKind> kinds(_rows.size(), RowKind::Plain);
+    for (std::size_t i = 0; i < kinds.size() && i < written.size(); ++i)
+        if (std::size_t const kind = letters.find(written[i]); kind != std::string_view::npos)
+            kinds[i] = static_cast<RowKind>(kind);
+
+    std::vector<bool> adopted(_rows.size(), false);
+    for (std::size_t const row : rowsOf(field(meta, "adopted")))
+        adopted[row - 1] = true;
+
+    // A lookup or a list that is no object keeps its place, so the numbers behind it still fit.
+    std::vector<Lookup> lookups;
+    if (nlohmann::json const* const from = field(meta, "lookups"); from && from->is_array())
+        for (auto const& entry : *from)
+        {
+            Lookup lookup;
+            lookup.Kind = text(entry, "kind");
+            lookup.Arguments = text(entry, "arguments");
+            lookup.Usable = flag(entry, "usable", true);
+            lookup.OwnLists = flag(entry, "own_lists", false);
+            lookup.Rows = rowsOf(field(entry, "rows"));
+            if (nlohmann::json const* const counts = field(entry, "adopted"))
+            {
+                lookup.Adopted.Verdicts = number(*counts, "verdicts");
+                lookup.Adopted.Nos = number(*counts, "nos");
+                lookup.Adopted.Wholes = number(*counts, "wholes");
+                lookup.Adopted.Sections = number(*counts, "sections");
+            }
+
+            lookups.push_back(std::move(lookup));
+        }
+
+    std::vector<List> lists;
+    if (nlohmann::json const* const from = field(meta, "lists"); from && from->is_array())
+        for (auto const& entry : *from)
+        {
+            List list;
+            if (std::size_t const lookup = number(entry, "lookup"); lookup <= lookups.size())
+                list.Lookup = static_cast<std::uint16_t>(lookup);
+
+            if (std::size_t const head = number(entry, "head"); head <= _rows.size())
+                list.Head = head;
+
+            list.Members = rowsOf(field(entry, "members"));
+            list.Hidden = number(entry, "hidden");
+            list.Counted = flag(entry, "counted", false);
+            list.Spec.Whole = flag(entry, "whole", false);
+            list.Spec.Ranked = flag(entry, "ranked", false);
+            list.Spec.Countable = flag(entry, "countable", true);
+            list.Spec.Total = number(entry, "total");
+            list.Spec.Of = text(entry, "of");
+            lists.push_back(std::move(list));
+        }
+
+    // A row that names a lookup or a list the record does not hold is in none.
+    std::vector<std::uint16_t> lookupOf = byRow("lookup_of");
+    std::vector<std::uint16_t> listOf = byRow("list_of");
+    for (std::size_t i = 0; i < _rows.size(); ++i)
+    {
+        if (lookupOf[i] > lookups.size())
+            lookupOf[i] = 0;
+
+        if (listOf[i] > lists.size())
+            listOf[i] = 0;
+    }
+
+    std::vector<std::vector<std::size_t>> wholes;
+    if (nlohmann::json const* const from = field(meta, "wholes"); from && from->is_array())
+        for (auto const& group : *from)
+            if (std::vector<std::size_t> rows = rowsOf(&group); !rows.empty())
+                wholes.push_back(std::move(rows));
+
+    std::map<std::size_t, std::vector<std::size_t>> over;
+    if (nlohmann::json const* const from = field(meta, "over"); from && from->is_array())
+        for (auto const& entry : *from)
+            if (std::size_t const row = number(entry, "row"); row >= 1 && row <= _rows.size())
+                over[row] = rowsOf(field(entry, "over"));
+
+    std::vector<std::vector<std::size_t>> pinned;
+    if (nlohmann::json const* const from = field(meta, "pinned"); from && from->is_array())
+        for (auto const& group : *from)
+            pinned.push_back(numbers(&group));
+
+    std::vector<Lead> leads;
+    if (nlohmann::json const* const from = field(meta, "leads"); from && from->is_array())
+        for (auto const& entry : *from)
+            if (entry.is_object())
+                leads.push_back({ number(entry, "row"), numbers(field(entry, "members")),
+                    flag(entry, "alone", false), flag(entry, "no", false) });
+
+    std::vector<Cut> cuts;
+    if (nlohmann::json const* const from = field(meta, "cuts"); from && from->is_array())
+        for (auto const& entry : *from)
+            if (entry.is_object())
+                cuts.push_back({ numbers(field(entry, "kept")), number(entry, "hidden") });
+
+    _kinds = std::move(kinds);
+    _adopted = std::move(adopted);
+    _lookupOf = std::move(lookupOf);
+    _listOf = std::move(listOf);
+    _lookups = std::move(lookups);
+    _lists = std::move(lists);
+    _wholes = std::move(wholes);
+    _over = std::move(over);
+    _pinned = std::move(pinned);
+    _leads = std::move(leads);
+    _cuts = std::move(cuts);
+    _openLookup = 0;
+    _openList = 0;
+    _openCuts.clear();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model's text read line by line
+// ---------------------------------------------------------------------------------------------
+
+CodeLine ReadCodeLine(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed)
+{
+    CodeLine out;
+    if (IsBlank(line))
+    {
+        out.Kind = CodeLine::Type::Blank;
+        return out;
+    }
+
+    // "R2-R4" on a line of its own lists those entries.
+    std::string const spelled = SpellOutRange(line, rows, listed, true);
+    std::string_view rest;
+    std::size_t number = 0;
+    std::size_t length = 0;
+    if (!ReadEntry(spelled.empty() ? line : std::string_view(spelled), rest, number, length))
+    {
+        // What is left of a code when the model's tokens ran out in the middle of one ("R"), or a code written
+        // with a doubled letter ("RR1").
+        if (std::string_view const bare = Trimmed(line);
+            bare.front() == 'R' && bare.find_first_not_of("R0123456789") == std::string_view::npos)
+            out.Kind = CodeLine::Type::Nothing;
+
+        return out;
+    }
+
+    // One or more codes ("R3, R5 and R6"), then what the model wrote behind them.
+    for (;;)
+    {
+        if (rows.Find(number) && std::find(out.Rows.begin(), out.Rows.end(), number) == out.Rows.end())
+            out.Rows.push_back(number);
+
+        rest = StripEntryEnd(rest.substr(length));
+        std::string_view next = Trimmed(rest);
+        while (!next.empty() && (next.front() == ',' || next.front() == ';'))
+            next = Trimmed(next.substr(1));
+
+        if (StartsWith(next, "and "))
+            next = Trimmed(next.substr(4));
+
+        next = StripEntryStart(next);
+        if (!ReadHandle(next, number, length))
+            break;
+
+        rest = next;
+    }
+
+    // A code nobody gave out takes its line with it.
+    if (out.Rows.empty())
+    {
+        out.Kind = CodeLine::Type::Nothing;
+        return out;
+    }
+
+    std::string_view note = Trimmed(rest);
+    while (!note.empty() && std::string_view(":-,.;").find(note.front()) != std::string_view::npos)
+        note = Trimmed(note.substr(1));
+
+    if (std::any_of(note.begin(), note.end(), IsWord))
+        out.Note = std::string(note);
+
+    out.Kind = CodeLine::Type::Entry;
+    return out;
+}
+
+NamedLine NameRows(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed)
+{
+    NamedLine out;
+    // Whether a row can be named inside a sentence: by the link it is about, or by the label it opens with.
+    auto const nameable = [&rows](std::size_t handle)
+    {
+        std::string const* row = rows.Find(handle);
+        return row && (!RowLabel(*row).empty()
+            || InlineHandles("R" + std::to_string(handle), rows, nullptr, true).compare(0, 2, "[[") == 0);
+    };
+    auto const point = [&out](std::size_t handle)
+    {
+        if (std::find(out.Rows.begin(), out.Rows.end(), handle) == out.Rows.end())
+            out.Rows.push_back(handle);
+    };
+
+    // First the codes that stand beside the words and not in them: in round brackets on their own ("... needs
+    // 200 (R8)") or as a label ("R5: you lack Mining"). Where no link can name the row, such a pointer goes and
+    // the sentence stays whole; in the running words the same code would take the sentence with it.
+    std::string text;
+    for (std::size_t i = 0; i < line.size();)
+    {
+        if (line[i] == '(')
+        {
+            std::vector<std::size_t> cited;
+            std::size_t at = i + 1;
+            bool closed = false;
+            for (;;)
+            {
+                std::size_t number = 0;
+                std::size_t length = 0;
+                if (!ReadHandle(line.substr(at), number, length) || !rows.Find(number))
+                    break;
+
+                cited.push_back(number);
+                at += length;
+                if (at < line.size() && line[at] == ')')
+                {
+                    closed = true;
+                    break;
+                }
+
+                std::string_view const after = line.substr(std::min(at, line.size()));
+                std::size_t skip = 0;
+                for (std::string_view const joint : { std::string_view(", and "), std::string_view(", "),
+                                                      std::string_view(" and "), std::string_view("; ") })
+                    if (!skip && StartsWith(after, joint))
+                        skip = joint.size();
+
+                if (!skip)
+                    break;
+
+                at += skip;
+            }
+
+            if (closed && std::none_of(cited.begin(), cited.end(), nameable))
+            {
+                for (std::size_t const number : cited)
+                {
+                    point(number);
+                    out.Beside.push_back(number);
+                }
+
+                if (!text.empty() && text.back() == ' ')
+                    text.pop_back();
+
+                i = at + 1;
+                continue;
+            }
+        }
+
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if ((i == 0 || !IsWord(line[i - 1])) && ReadHandle(line.substr(i), number, length) && rows.Find(number)
+            && i + length < line.size() && line[i + length] == ':' && !nameable(number))
+        {
+            point(number);
+            out.Beside.push_back(number);
+            std::size_t next = i + length + 1;
+            while (next < line.size() && line[next] == ' ')
+                ++next;
+
+            // What stood behind the label now begins the sentence.
+            std::string_view const before = Trimmed(text);
+            if (next < line.size() && (before.empty() || before.back() == '.' || before.back() == '!'
+                    || before.back() == '?'))
+                text += static_cast<char>(std::toupper(static_cast<unsigned char>(line[next++])));
+
+            i = next;
+            continue;
+        }
+
+        text += line[i++];
+    }
+
+    // Then the codes in the words themselves.
+    for (std::size_t i = 0; i < text.size();)
+    {
+        bool const wordStart = i == 0 || !IsWord(text[i - 1]);
+        std::vector<std::size_t> run;
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (wordStart && ReadRange(std::string_view(text).substr(i), run, length, true))
+        {
+            bool tooLong = false;
+            std::vector<std::size_t> const members = RunMembers(run, rows, listed, tooLong);
+            if (!members.empty())
+            {
+                for (std::size_t const member : members)
+                {
+                    point(member);
+                    out.Unnamed = out.Unnamed || !nameable(member);
+                }
+
+                i += length;
+                continue;
+            }
+        }
+
+        if (wordStart && ReadHandle(std::string_view(text).substr(i), number, length))
+        {
+            if (rows.Find(number))
+            {
+                point(number);
+                out.Unnamed = out.Unnamed || !nameable(number);
+            }
+
+            i += std::max<std::size_t>(length, 1);
+            continue;
+        }
+
+        ++i;
+    }
+
+    out.Text = InlineHandles(text, rows, listed, true);
+    return out;
+}
+
 void LeadTrimmer::Drop(std::string_view text)
 {
     if (!IsBlank(text))
@@ -1975,6 +3106,16 @@ std::string LeadTrimmer::Feed(std::string_view lines, RowBook const& rows)
     }
 
     return {};
+}
+
+std::string LeadTrimmer::TakeBack()
+{
+    if (_dropped.empty())
+        return {};
+
+    std::string last = std::move(_dropped.back());
+    _dropped.pop_back();
+    return last;
 }
 
 void LeadTrimmer::RoundEnded()
@@ -2863,6 +4004,61 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(UnbackedMarkers("[[Item:999]] [[item: 998]] item:997", shown).size() == 3,
         "made-up ids are found however they are written");
     expect(UnbackedMarkers("[[Item: 1234]]", shown).empty(), "a shown id passes however it is written");
+
+    // What a row is, kept as data.
+    {
+        RowBook kinds;
+        kinds.BeginLookup("explain item", "{}");
+        std::string const first = kinds.Add("[[item:1]]");
+        std::string const verdict = kinds.Add("A Warrior [[good:can]] use [[item:1]].", RowKind::Verdict);
+        std::string const second = kinds.Add("[[item:3]]");
+        // The lookup shows the verdict first and its entries in another order than it registered them.
+        std::string text = "For the class asked about: can use." + verdict + "\n";
+        text += "- c" + second + "\n";
+        text += "- a" + first + "\n";
+        std::string const shownText = NumberRowsAsShown(text, 0, kinds);
+        kinds.EndLookup(shownText, true);
+        expect(kinds.KindOf(1) == RowKind::Verdict && kinds.KindOf(2) == RowKind::Plain
+            && kinds.KindOf(3) == RowKind::Plain && !kinds.Adopted(1) && *kinds.Find(2) == "[[item:3]]"
+            && kinds.Under(1) == std::vector<std::size_t>({ 2, 3 }) && kinds.Lookups().front().Adopted.Sum() == 0,
+            "a verdict keeps its kind when the rows are renumbered in the order shown");
+
+        RowBook adopted;
+        adopted.BeginLookup("nearby", "{}");
+        std::string const lead = adopted.Add("[[good:fine]]");
+        std::string const entry = adopted.Add("[[item:2]]");
+        std::string const no = adopted.Add("[[bad:nothing here]]", RowKind::No);
+        text = "Verdict (worked out by the server): fine." + lead + "\n";
+        text += "- a, which is no Verdict (worked out by the server) of its own" + entry + "\n";
+        text += "Pasted into a sentence: Verdict (worked out by the server): (this says no; the server shows it "
+                "first) nothing." + no + "\n";
+        adopted.EndLookup(text, true);
+        expect(adopted.KindOf(1) == RowKind::Verdict && adopted.Adopted(1) && adopted.KindOf(2) == RowKind::Plain
+            && adopted.KindOf(3) == RowKind::No && !adopted.Adopted(3) && adopted.Standing(3)
+            && adopted.Certain() == std::vector<std::size_t>{ 3 }
+            && adopted.Lookups().front().Adopted.Verdicts == 1 && adopted.Lookups().front().Adopted.Nos == 0,
+            "a marker counts at the start of a line and for a row still plain; a registered \"no\" leads without it");
+
+        RowBook hidden;
+        hidden.BeginLookup("find items", "{}");
+        hidden.BeginList({});
+        hidden.Add("[[item:1]]");
+        hidden.Add("[[item:2]]");
+        hidden.Hide(2);
+        hidden.EndLookup({}, true);
+        expect(hidden.Lists().size() == 1 && hidden.Lists().front().Members == std::vector<std::size_t>{ 1 }
+            && hidden.ListOf(1) == 1 && hidden.LookupOf(1) == 1 && hidden.Lookups().front().Rows.size() == 1,
+            "a withdrawn row is no entry of its list any more");
+    }
+
+    expect(RepeatsRow("Lunar Festival starts in 42 days and lasts 14 days.",
+               "Not running: it starts in 42 days and lasts 14 days.")
+        && !RepeatsRow("It costs 2200 points.", "Not running: it starts in 42 days and lasts 14 days.")
+        && !RepeatsRow("Its vendors stand in every capital.", "Not running: it starts in 42 days and lasts 14 days."),
+        "a sentence repeats a row when it states facts and every one of them is in the row");
+
+    // Putting an answer together (AICompanionCompose.cpp).
+    ComposeSelfTests(expect);
     return failures;
 }
 }

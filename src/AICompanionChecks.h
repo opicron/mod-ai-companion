@@ -74,6 +74,26 @@ inline constexpr std::string_view VerdictPrefix = "Verdict (worked out by the se
 // its own). Never shown.
 inline constexpr std::string_view RoundMark = "\x01\n";
 
+// What a row is to the answer. The lookup says so when it registers the row, so the server never has to find it
+// out again from the words of its own lookup text.
+enum class RowKind : std::uint8_t
+{
+    Plain,   // an entry of a list
+    Verdict, // a conclusion the server worked out: it answers, and goes in front of the rows it stands over
+    No,      // a conclusion that says no to the question: shown first while no later lookup found something
+    Header   // says what its list is ("[npc] sells 12 items"): shown only together with that list
+};
+
+// What a lookup says about a list it opens.
+struct ListSpec
+{
+    bool        Whole = false;    // the entries are the whole answer: all are shown, whichever of them the model wrote
+    bool        Ranked = false;   // best or nearest first
+    bool        Countable = true; // one kind of thing: what an answer leaves out of it is said as a number
+    std::size_t Total = 0;        // how many entries of that kind exist (0: the entries registered are all)
+    std::string Of;               // what the entries are ("herbs"), for the count line
+};
+
 // The rows of one question. A handle is "R" and the row's number, counted from 1 over all the
 // lookups of the question. Only rows the model was actually shown can be used.
 class RowBook
@@ -81,6 +101,8 @@ class RowBook
 public:
     // Registers a line and returns the tag to append to the entry: " || handle R3".
     std::string Add(std::string line);
+    // The same for a row that is more than an entry: a verdict, a "no", the header of a list.
+    std::string Add(std::string line, RowKind kind);
 
     // Withdraws a row the model is not shown after all.
     void Hide(std::size_t number);
@@ -138,7 +160,8 @@ public:
         std::vector<std::size_t> Kept;
         std::size_t              Hidden = 0;
     };
-    void NoteCut(std::vector<std::size_t> kept, std::size_t hidden) { _cuts.push_back({ std::move(kept), hidden }); }
+    void NoteCut(std::vector<std::size_t> kept, std::size_t hidden);
+    std::vector<Cut> const& Cuts() const { return _cuts; }
     // How many more entries exist than the answer shows, over the cut lists the answer lists from: a list
     // shown whole (every kept entry) or in part (three or more of them; one or two entries are a pick, not a list).
     std::size_t HiddenBehind(std::vector<std::size_t> const& listed) const;
@@ -158,7 +181,98 @@ public:
     // they are to have. A row it does not name is withdrawn.
     void Reorder(std::size_t from, std::vector<std::size_t> const& order);
 
+    // -----------------------------------------------------------------------------------------
+    // What the rows are, as data: kinds, lookups and lists. The composer (AICompanionCompose.h) reads
+    // only this; NotePinned, NoteLeads and the count functions above serve the assembly it replaces.
+    // -----------------------------------------------------------------------------------------
+
+    // How often the marker text of a lookup result had to be read to learn what its rows are (see
+    // AdoptMarkers). A lookup that registers kinds and lists itself counts nothing here.
+    struct Adoption
+    {
+        std::size_t Verdicts = 0; // rows taken for a verdict by the "Verdict (worked out by the server)" line
+        std::size_t Nos = 0;      // rows taken for a "no" by "(this says no; the server shows it first)"
+        std::size_t Wholes = 0;   // lists taken as whole by "show every one" and its like
+        std::size_t Sections = 0; // lines that end in a colon, taken for the head of a list
+
+        std::size_t Sum() const { return Verdicts + Nos + Wholes + Sections; }
+    };
+
+    struct Lookup
+    {
+        std::string              Kind;          // what kind of lookup it was ("find gathering")
+        std::string              Arguments;     // its arguments as JSON text
+        bool                     Usable = true;
+        bool                     OwnLists = false; // it opened its lists itself (BeginList)
+        std::vector<std::size_t> Rows;          // its rows that can be used, in handle order
+        Adoption                 Adopted;
+    };
+
+    struct List
+    {
+        ListSpec                 Spec;
+        std::uint16_t            Lookup = 0;      // the lookup it is of, counted from 1
+        std::size_t              Head = 0;        // its Header row; 0 when it has none
+        std::vector<std::size_t> Members;         // the entries that kept their handle, in handle order
+        std::size_t              Hidden = 0;      // entries beyond those, which the lookup held back
+        // What an answer leaves out of it is said as a number, and its entries share the answer's budget: a
+        // list its lookup cut, or one of four or more entries of one kind. Shorter ones are facts about a thing.
+        bool                     Counted = false;
+    };
+
+    // A lookup begins: the rows registered until EndLookup are its rows. `kind` names the kind of lookup, as
+    // NoteLeads is given it. Returns the lookup's number, counted from 1.
+    std::uint16_t BeginLookup(std::string kind, std::string arguments);
+    // The lookup is over and `result` is the text it returned: its rows are counted, what it did not say as
+    // data is adopted from the text (AdoptMarkers), its lists are closed. Returns the result.
+    std::string EndLookup(std::string result, bool usable);
+    // Opens a list of the lookup that is running: the Plain rows registered from here on are its entries, a
+    // Header row is its head, a Verdict or No row stands over it. Returns the list's number, counted from 1.
+    std::uint16_t BeginList(ListSpec spec);
+
+    RowKind KindOf(std::size_t row) const;
+    // Whether the kind of a row was read from marker text, not registered by its lookup.
+    bool Adopted(std::size_t row) const;
+    std::uint16_t LookupOf(std::size_t row) const; // 0: registered outside any lookup
+    std::uint16_t ListOf(std::size_t row) const;   // 0: in no list
+    std::vector<Lookup> const& Lookups() const { return _lookups; }
+    std::vector<List> const& Lists() const { return _lists; }
+    // Groups of rows that are shown whole together (see ListSpec::Whole): each in handle order.
+    std::vector<std::vector<std::size_t>> const& Wholes() const { return _wholes; }
+
+    // The rows a Verdict, No or Header row stands over, in handle order: the entries of its own list, or of
+    // its whole lookup when it was registered before any list or in a list without entries. A verdict that
+    // is all its lookup returned also stands over the rows of the other lookups of the same kind and place.
+    std::vector<std::size_t> Under(std::size_t lead) const;
+
+    // Whether a "no" still stands. One beside rows of its own stands until a later lookup registers a plain
+    // row; one that is all its lookup returned (a verdict alone counts as a "no") until a later lookup of the
+    // same kind does. A "no" that no longer stands was answered by that later lookup (a retry elsewhere,
+    // another way to the same thing) and is shown only with the rows it stands over.
+    bool Standing(std::size_t noRow) const;
+
+    // The rows that open the answer whatever the model writes: the "no" rows that stand, then the verdicts
+    // registered for the whole of the only lookup that has rows. In handle order within each.
+    std::vector<std::size_t> Certain() const;
+
+    // The one place that still reads marker text. For a lookup that does not say what its rows are: a row
+    // on a line that begins with VerdictPrefix becomes a Verdict (a No with the "says no" mark), lines that
+    // end in a colon divide the rows into lists, "show every one" and its like make the lists whole. Only
+    // rows still Plain are adopted, and lists only for a lookup that opened none itself. Returns how many
+    // things it had to adopt; the lookup's Adoption keeps the count by kind.
+    std::size_t AdoptMarkers(std::string_view result);
+
+    // Everything above as JSON, for the evaluation record ("row_meta"), and back. With the rows themselves
+    // (All / Load) it restores the book exactly, the pins, verdicts and cuts of the old assembly included.
+    nlohmann::json Meta() const;
+    void LoadMeta(nlohmann::json const& meta);
+
 private:
+    void GrowMeta();
+    void CloseLookup();
+    bool IsNoLike(std::size_t row) const;
+    bool HasPlainRows(std::uint16_t lookup) const;
+
     std::vector<std::string> _rows; // a withdrawn row is empty
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
     std::vector<std::vector<std::size_t>> _pinned;
@@ -166,6 +280,19 @@ private:
     std::vector<Lead> _leads;
     std::map<std::string, std::vector<std::size_t>> _lookupRows;  // the plain rows each kind of lookup gave
     std::map<std::string, std::vector<std::size_t>> _aloneLeads;  // positions in _leads of verdicts alone in their result
+
+    // By row, as long as _rows once a kind or a lookup was registered.
+    std::vector<RowKind>       _kinds;
+    std::vector<bool>          _adopted;
+    std::vector<std::uint16_t> _lookupOf;
+    std::vector<std::uint16_t> _listOf;
+    std::vector<Lookup> _lookups;
+    std::vector<List>   _lists;
+    std::vector<std::vector<std::size_t>> _wholes;
+    std::map<std::size_t, std::vector<std::size_t>> _over; // a verdict row and the rows of its own lookup under it
+    std::uint16_t _openLookup = 0;          // the lookup that is running, counted from 1; 0: none
+    std::uint16_t _openList = 0;            // the list its rows go to; 0: none
+    std::vector<std::size_t> _openCuts;     // positions in _cuts of the cuts noted while it ran
 };
 
 // The most entries of a pinned group that are shown; the rest is counted as "more not shown".
@@ -256,6 +383,50 @@ bool NamedMoreThanWritten(std::string_view written, std::string_view linked, Row
 std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {},
     std::vector<std::size_t>* listed = nullptr);
 
+// ---------------------------------------------------------------------------------------------
+// The model's text read line by line, for the composer (AICompanionCompose.h). The same reading of
+// codes as ExpandRows, given out as data instead of as finished text.
+// ---------------------------------------------------------------------------------------------
+
+// One line of the model's text: whether it lists rows by their codes, and which.
+struct CodeLine
+{
+    enum class Type : std::uint8_t
+    {
+        Text,   // words of the model's own (codes may stand inside them: see NameRows)
+        Blank,
+        Entry,  // codes and nothing else but a note: "R3", "- R3", "R3, R5", "R2-R4", "r2 to r4", "R3: a few words"
+        Nothing // a code nobody gave out, or what is left of one ("R", "RR1"): the line shows nothing
+    };
+
+    Type                     Kind = Type::Text;
+    std::vector<std::size_t> Rows; // Entry: the rows listed, in the order written, each once
+    std::string              Note; // Entry: the model's words behind the codes, a code inside them as written
+};
+CodeLine ReadCodeLine(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed = nullptr);
+
+// A line of the model's own words with the row codes in it put into words.
+struct NamedLine
+{
+    // The line with every code as its row's link, or the label the row opens with. A row that opens with a
+    // styled part is named by its first real link ("[[warn:from level 18]]  [[quest:5]]" is the quest).
+    std::string              Text;
+    // The rows the codes stand for, in the order written, each once.
+    std::vector<std::size_t> Rows;
+    // A code in the running words stands for a row that neither a link nor a label can name ("R2 is nearest"
+    // for "minimum level 35"): the line cannot be shown, its rows are shown in its place.
+    bool                     Unnamed = false;
+    // Rows that were only pointed at beside the words, in round brackets ("... needs 200 (R8)") or as a label
+    // ("R5: you lack Mining"), and that no link can name: the pointer is gone from Text and the rows are to
+    // be shown. They are among Rows as well.
+    std::vector<std::size_t> Beside;
+};
+NamedLine NameRows(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed = nullptr);
+
+// As NamedMoreThanWritten above, for a line whose codes were named by NameRows (`realLinks`: a row that opens
+// with a styled part counts by its first real link).
+bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows, bool realLinks);
+
 // Whether a note says anything that `rowText` does not already say.
 
 // True when a sentence says nothing beyond the one entry shown above it and the question it
@@ -287,6 +458,10 @@ public:
 
     // What was dropped, a paragraph or line each, for judging afterwards whether it mattered.
     std::vector<std::string> const& Dropped() const { return _dropped; }
+
+    // The text dropped last is not dropped after all (it turned out to be the model's sentence, written in
+    // front of its list): returns it and forgets it. Empty when nothing was dropped.
+    std::string TakeBack();
 
 private:
     void Drop(std::string_view text);

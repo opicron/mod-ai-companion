@@ -34,6 +34,7 @@ struct Config
     std::string stylesDir;
     std::string style;
     std::string compactTools; // experiment: compact tools that stand in for several lookups ("me,route")
+    bool        compose = false; // a complete rows answer is put together by the composer (AICompanionCompose.h)
     std::string evalFile;
     bool        travelEnabled = false;
     uint32_t    travelMinSecurity = 2;

@@ -140,19 +140,38 @@ std::string AreaName(uint32 areaId, LocaleConstant locale)
     return name ? name : "";
 }
 
-// What a character with most points in `tree` usually does in a group.
-char const* RoleName(uint8 cls, uint8 tree)
+// What a character with most points in `tree` usually does in a group, as GroupRole bits: the talents of a
+// death knight or a feral druid fit two roles.
+uint8 TreeRoles(uint8 cls, uint8 tree)
 {
     switch (cls)
     {
-        case CLASS_WARRIOR:      return tree == 2 ? "tank" : "melee damage";
-        case CLASS_PALADIN:      return tree == 0 ? "healer" : tree == 1 ? "tank" : "melee damage";
-        case CLASS_PRIEST:       return tree == 2 ? "ranged damage" : "healer";
-        case CLASS_SHAMAN:       return tree == 2 ? "healer" : tree == 1 ? "melee damage" : "ranged damage";
-        case CLASS_DRUID:        return tree == 2 ? "healer" : tree == 1 ? "tank or melee damage" : "ranged damage";
-        case CLASS_DEATH_KNIGHT: return "tank or melee damage";
-        case CLASS_ROGUE:        return "melee damage";
-        default:                 return "ranged damage";
+        case CLASS_WARRIOR:      return tree == 2 ? GROUP_ROLE_TANK : GROUP_ROLE_MELEE;
+        case CLASS_PALADIN:      return tree == 0 ? GROUP_ROLE_HEALER : tree == 1 ? GROUP_ROLE_TANK : GROUP_ROLE_MELEE;
+        case CLASS_PRIEST:       return tree == 2 ? GROUP_ROLE_RANGED : GROUP_ROLE_HEALER;
+        case CLASS_SHAMAN:       return tree == 2 ? GROUP_ROLE_HEALER : tree == 1 ? GROUP_ROLE_MELEE
+                                                                                  : GROUP_ROLE_RANGED;
+        case CLASS_DRUID:
+            if (tree == 1)
+                return GROUP_ROLE_TANK | GROUP_ROLE_MELEE;
+
+            return tree == 2 ? GROUP_ROLE_HEALER : GROUP_ROLE_RANGED;
+        case CLASS_DEATH_KNIGHT: return GROUP_ROLE_TANK | GROUP_ROLE_MELEE;
+        case CLASS_ROGUE:        return GROUP_ROLE_MELEE;
+        default:                 return GROUP_ROLE_RANGED;
+    }
+}
+
+// Those roles in words, the same for talents and for a bot's mode.
+char const* RoleName(uint8 roles)
+{
+    switch (roles)
+    {
+        case GROUP_ROLE_TANK:                    return "tank";
+        case GROUP_ROLE_HEALER:                  return "healer";
+        case GROUP_ROLE_MELEE:                   return "melee damage";
+        case GROUP_ROLE_TANK | GROUP_ROLE_MELEE: return "tank or melee damage";
+        default:                                 return "ranged damage";
     }
 }
 
@@ -200,7 +219,8 @@ void DescribeOnline(Player* member, GroupMember& info)
     {
         uint8 const tree = member->GetMostPointsTalentTree();
         info.Spec = TalentTreeName(cls, tree);
-        info.TalentRole = RoleName(cls, tree);
+        info.TalentRoles = TreeRoles(cls, tree);
+        info.TalentRole = RoleName(info.TalentRoles);
         info.Role = info.TalentRole;
     }
 
@@ -215,8 +235,9 @@ void DescribeOnline(Player* member, GroupMember& info)
     if (PlayerbotAI* botAI = sPlayerbotsMgr.GetPlayerbotAI(member))
     {
         info.Bot = true;
-        info.BotRole = PlayerbotAI::IsTank(member) ? "tank" : PlayerbotAI::IsHeal(member) ? "healer"
-            : PlayerbotAI::IsRanged(member) ? "ranged damage" : "melee damage";
+        info.BotRoles = PlayerbotAI::IsTank(member) ? GROUP_ROLE_TANK : PlayerbotAI::IsHeal(member) ? GROUP_ROLE_HEALER
+            : PlayerbotAI::IsRanged(member) ? GROUP_ROLE_RANGED : GROUP_ROLE_MELEE;
+        info.BotRole = RoleName(info.BotRoles);
         info.Role = info.BotRole;
         auto const join = [](std::vector<std::string> const& names)
         {
