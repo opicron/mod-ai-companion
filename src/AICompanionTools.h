@@ -39,7 +39,8 @@ void LoadGuides(std::string const& directory);
 std::string GuideIndex();
 
 // How answers are to be written. `Rules` goes at the end of the system prompt, `Reminder` after
-// every lookup result; `Rows` asks the list lookups for ready-made display rows.
+// every lookup result. With `Rows` the model answers with the codes of the display rows the lookups
+// prepared; without it the model writes the whole answer and reads the lookup results without the codes.
 struct AnswerStyle
 {
     std::string Name;

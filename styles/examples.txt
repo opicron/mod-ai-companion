@@ -151,3 +151,10 @@ how much mana does frostbolt cost at level 60, what does a spell do at a level t
 how much does a runic healing potion heal, what does this trinket do when used, does this robe give spell power, is this glyph major or minor => lookup_item {"query":"Runic Healing Potion"}
 how fast is this mount, what does this recipe or formula teach, what does it make => lookup_item {"query":"Reins of the Blue Proto-Drake"}
 what does enchant boots - greater assault give, what does mongoose do (what ONE named enchant gives) => profession_info {"name":"Enchant Boots - Greater Assault"}
+is there a mailbox in undercity for horde, a forge in thunder bluff for a horde player (a mailbox, forge or anvil, and a side is named) => find_nearby {"role":"mailbox","zone":"Undercity","for_faction":"horde"}
+what does the tailoring trainer teach at skill 150, a profession trainer's recipes from 200 to 250 (a skill value, not a level) => npc_offers {"npc":"Georgio Bolero","min_skill":150}
+which keys do i carry, do i have the key to scholomance (keys and emblems are listed with the bags) => list_inventory {"location":"bags","name":"key"}
+can i fish in azshara with 150 fishing, what can i mine at 175 in badlands, which herbs can i pick there at 230 (a skill level the question names) => gathering_spots {"zone":"Azshara","kind":"fishing","skill":150}
+where should a level 20 horde character level, alliance zones for a level 35 (a side the question names) => zone_info {"level":20,"for_faction":"horde"}
+what do i need for heroic nexus, what item level for heroic violet hold, the heroic version of a dungeon or raid the question names => lookup_dungeon {"name":"The Nexus","only":"heroics"}
+what is Agmar's Hammer, i am stuck on Agmar's Hammer, a name with nothing that tells whether it is a quest, an item, an NPC or a place => lookup_name {"query":"Agmar's Hammer"}

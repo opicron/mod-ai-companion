@@ -122,7 +122,7 @@ The companion does not just hold facts, it follows the threads between them: an 
 | **Talents** | Your trees, unspent points, the next picks of your server's build for your spec | **Spells**, **class** |
 | **Profession** | Your professions, what you can craft now, what still gives skill points, what a profession makes at any skill, who trains it; how one named thing is made and what an enchant gives; a kind of thing ("healing potions", "bags") as what you can make and what you can use, also from a misspelled name; which professions are worth having for your class, level and gear | **Recipes**, **reagents**, **trainers**, your **gear** |
 | **Enchants** | What is on each piece you wear, which enchant that fits it scores highest for your class and spec, every enchant for one slot with who makes it or the item that applies it | Your **gear**, **professions**, **reagents**, **items** |
-| **Zone** | Level range, whose territory, what lives there, rares, tameable beasts, ore, herbs and fishing with the skill needed, where to level next | **Creatures**, **objects**, **quests**, **flight points**, neighbouring **zones** |
+| **Zone** | Level range, whose territory, what lives there, rares, tameable beasts, ore, herbs and fishing at your skill or one you name, where to level next for your side or the other | **Creatures**, **objects**, **quests**, **flight points**, neighbouring **zones** |
 | **Dungeon** | Level range, where the entrance is, what you need to get in, its bosses and their loot, whether your group can do it | **Bosses**, **items**, your **party**, **zone** |
 | **Travel** | Flight points you have and lack, the way to a place or to a dungeon's door over flights, boats, zeppelins and portals, for you or for another side or starting town | **Flight masters**, **boats**, **zones** |
 | **Nearby** | The nearest vendor, repairer, trainer, innkeeper, flight master, banker, mailbox; who sells something you name; the nearest trainer for each of your professions | **Creatures** with distance and direction, the **items** they sell |
@@ -142,6 +142,7 @@ Not linked yet: achievements and titles, what an NPC can cast, and items that on
 - **It knows what the server asks first.** One side only, a profession, a finished quest, a standing, a running event: the game's own test is applied to your character, and what you cannot get is not offered to you.
 - **The game's own words for what things do.** What a spell, a potion, a trinket or an enchant does is the tooltip text from the game's data, with its numbers filled in the way the client fills them. A number that depends on your own stats is marked as not computed, never guessed.
 - **Real chances.** A drop from a shared loot table reads "about 0.005% chance", worked out through the table.
+- **It finds what you meant.** A misspelled name gets the closest names the server holds, and a name that a quest, an item and a place share is told as each of them.
 - **Never an empty answer.** When nothing fits you, the search widens by itself and says so.
 
 ## Install in three steps
@@ -189,7 +190,7 @@ Then type `/ai hello` in game. That is all.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (25 read-only tools)</summary>
+<summary><b>What it can look up</b> (26 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
@@ -217,6 +218,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `zone_info` | A zone's level range and the zones that fit your level. |
 | `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
+| `lookup_name` | A name with nothing that says what it is: every kind of thing that carries it (a quest, an item, an NPC, a place), or the closest names when it is misspelled. |
 | `read_guide` | Opens one of your own guide files. |
 
 </details>
@@ -264,6 +266,8 @@ These styles are included in [`styles/`](styles):
 
 In a test of 90 questions, `handles` answered in 4 seconds on average against 6 for `table`.
 
+`styles/prose.txt` is the style behind `AICompanion.Answer = "model"`: no rows, the model writes the whole answer itself.
+
 `styles/examples.txt` is not a style: it holds worked examples, one per line, of the form `a question => the lookup that answers it`. For every question the server shows the model the few lines most like it, which makes a small model pick the right lookup more reliably. When the model picks a wrong lookup for some kind of question, adding a line there is the fix. Remove the file to switch this off. `form.txt` is an experiment that makes the final answer a forced tool call; it measured worse than `handles` and is not recommended.
 
 </details>
@@ -293,9 +297,11 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
+| `AICompanion.Answer` | `rows` | Who writes the answer. `rows`: the server writes the lines and the model adds one sentence. `model`: the model writes the whole answer from the lookup results, in the style `prose`; the server still makes the links and checks them. |
 | `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 25. Leave one out to offer its lookups separately; empty offers the full list. |
 | `AICompanion.Compose` | `0` | How a complete answer is put together. `0`: by the earlier steps. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
+| `AICompanion.EvalAlsoModel` | `0` | For tests: a console question answered with rows also gets a model-written answer from the same lookups, kept beside it in the record. Never for a player's own question. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |
 | `AICompanion.Debug` | `0` | Log questions, lookups and replies. |

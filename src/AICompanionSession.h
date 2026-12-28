@@ -29,7 +29,9 @@ void HandleMessage(Player* player, std::string_view payload);
 void OnLogout(Player* player);
 
 // Asks a question on behalf of an online character, from the server console or SOAP, and records the
-// outcome in AICompanion.EvalFile. `style` names an answer style ("default" for the configured one).
+// outcome in AICompanion.EvalFile. `style` names an answer style ("default" for the one a player's question gets:
+// AICompanion.Answer, then AICompanion.Style). With AICompanion.EvalAlsoModel a question answered with rows is
+// recorded with a second answer, written by the model alone from the same lookups.
 // Returns a line for the caller; the answer itself arrives later. World thread only.
 std::string AskFromConsole(Player* player, std::string const& style, std::string const& question);
 

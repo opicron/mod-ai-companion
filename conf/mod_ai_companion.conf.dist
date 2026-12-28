@@ -193,6 +193,23 @@ AICompanion.StylesDir = ""
 #     Default:     "" (built-in style)
 AICompanion.Style = ""
 
+# AICompanion.Answer
+#     Description: Who writes the answer a player gets. "rows": the server
+#                  writes the lines from the rows its lookups prepare and
+#                  the model adds one sentence; AICompanion.Style names the
+#                  row style. "model": the model writes the whole answer
+#                  from the lookup results, in the style "prose" (prose.txt
+#                  in AICompanion.StylesDir; without that file the built-in
+#                  style). The server still turns the names and ids the
+#                  lookups gave into links, checks every link, labels places
+#                  and keeps its limit on list entries. Any other value
+#                  counts as "rows" and is logged when the settings are
+#                  loaded. The console command follows this setting when its
+#                  style is "default"; a style named there ("prose",
+#                  "handles") is used whatever is set here.
+#     Default:     "rows"
+AICompanion.Answer = "rows"
+
 # AICompanion.CompactTools
 #     Description: Compact tools that stand in for several lookups, so the
 #                  model chooses from 6 tools instead of 24. Separated by
@@ -231,6 +248,22 @@ AICompanion.Compose = 0
 #                  error and nothing is recorded.
 #     Default:     "" (not recorded)
 AICompanion.EvalFile = ""
+
+# AICompanion.EvalAlsoModel
+#     Description: For tests. A question asked with the console command and
+#                  answered with a style that works with rows also gets an
+#                  answer the model writes alone, from the same lookups: one
+#                  more model call when the row answer is complete, with the
+#                  instructions of the style "prose", the lookup results
+#                  without row codes and no lookups on offer. The evaluation
+#                  record then also holds "reply_model_raw", "reply_model"
+#                  (as a player would see it), "model_seconds",
+#                  "model_usage" and "model_error" (empty when it worked).
+#                  The row answer and its own fields do not change; the
+#                  record is written when that call is over. Never for a
+#                  player's own question.
+#     Default:     0
+AICompanion.EvalAlsoModel = 0
 
 # AICompanion.Travel.Enable
 #     Description: Let players Alt-click an NPC, quest or dungeon link in the

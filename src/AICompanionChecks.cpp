@@ -3,6 +3,7 @@
 #include <set>
 #include "AICompanionChecks.h"
 #include "AICompanionCompose.h"
+#include "AICompanionNames.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1438,6 +1439,11 @@ void NoteWholeLists(std::string_view result, RowBook& rows)
     close();
 }
 
+// Two parts of the note KeepTopRows writes under a list it cut, by which CodelessView knows the note again: what
+// follows the number of entries left without a code, and what follows the number of entries not kept at all.
+constexpr char const* CutNote = " of the entries above have no handle";
+constexpr char const* UnlistedNote = " more are not listed.";
+
 std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked, std::size_t total,
     bool countable)
 {
@@ -1558,10 +1564,10 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     closeSection();
 
     if (hidden)
-        out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + " of the entries above have no handle"
+        out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + CutNote
             + (ranked && sections <= 1 ? ": they rank lower" : "")
             + ". Only entries with a handle can be shown as entries; the others may be counted or named in the sentence."
-            + (hidden > MaxHiddenLinesKept ? " " + std::to_string(hidden - MaxHiddenLinesKept) + " more are not listed."
+            + (hidden > MaxHiddenLinesKept ? " " + std::to_string(hidden - MaxHiddenLinesKept) + UnlistedNote
                                            : std::string())
             + ")\n";
 
@@ -1703,59 +1709,6 @@ bool RepeatsRow(std::string_view sentence, std::string_view row)
     {
         return std::find(shown.begin(), shown.end(), fact) != shown.end();
     });
-}
-
-std::vector<std::uint32_t> NameSlices(std::string_view name)
-{
-    std::vector<std::uint32_t> slices;
-    std::string word;
-    auto const close = [&slices, &word]
-    {
-        if (word.empty())
-            return;
-
-        std::string const marked = "^" + word + "$";
-        for (std::size_t i = 0; i + 2 < marked.size(); ++i)
-            slices.push_back(static_cast<std::uint32_t>(static_cast<unsigned char>(marked[i])) << 16
-                | static_cast<std::uint32_t>(static_cast<unsigned char>(marked[i + 1])) << 8
-                | static_cast<std::uint32_t>(static_cast<unsigned char>(marked[i + 2])));
-
-        word.clear();
-    };
-
-    for (char const c : name)
-        if (std::isalnum(static_cast<unsigned char>(c)))
-            word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        else if (c != '\'')
-            close();
-
-    close();
-    std::sort(slices.begin(), slices.end());
-    slices.erase(std::unique(slices.begin(), slices.end()), slices.end());
-    return slices;
-}
-
-float SliceScore(std::vector<std::uint32_t> const& name, std::vector<std::uint32_t> const& query)
-{
-    if (name.empty() || query.empty())
-        return 0.0f;
-
-    std::size_t shared = 0;
-    for (std::size_t a = 0, b = 0; a < name.size() && b < query.size();)
-    {
-        if (name[a] == query[b])
-        {
-            ++shared;
-            ++a;
-            ++b;
-        }
-        else if (name[a] < query[b])
-            ++a;
-        else
-            ++b;
-    }
-
-    return 2.0f * static_cast<float>(shared) / static_cast<float>(name.size() + query.size());
 }
 
 // What a link is of, from the inside of its marker: "item:123" for a thing, "loc:zone:x:y" for a place (what
@@ -3395,6 +3348,63 @@ std::string WrapBareIds(std::string const& text)
     return out;
 }
 
+std::string CodelessView(std::string_view result)
+{
+    std::string out;
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string line(result.substr(start, end - start));
+        bool const lineBreak = end < result.size();
+        start = end + 1;
+
+        // The note under a cut list speaks of codes. What it says beside that is how many entries the text
+        // does not hold; when it holds them all, nothing.
+        if (line.find(CutNote) != std::string::npos)
+        {
+            std::size_t const unlisted = line.find(UnlistedNote);
+            if (unlisted == std::string::npos)
+                continue;
+
+            std::size_t digits = unlisted;
+            while (digits && IsDigit(line[digits - 1]))
+                --digits;
+
+            line = "(" + line.substr(digits, unlisted - digits) + UnlistedNote + ")";
+        }
+
+        // The server's conclusion about this one entry: beside rows it becomes a verdict line with the entry's
+        // code, here it is said on the entry's own line.
+        if (std::size_t const pick = line.find(PickMark); pick != std::string::npos)
+        {
+            std::size_t const stop = std::min(line.find(RowTag, pick), line.size());
+            std::string_view const why = Trimmed(std::string_view(line).substr(pick + PickMark.size(),
+                stop - pick - PickMark.size()));
+            line.replace(pick, stop - pick, " - " + std::string(VerdictPrefix) + ": this entry " + std::string(why));
+        }
+
+        for (std::size_t tag = line.find(RowTag); tag != std::string::npos; tag = line.find(RowTag, tag))
+        {
+            std::size_t number = 0;
+            std::size_t length = 0;
+            if (ReadHandle(std::string_view(line).substr(tag + RowTag.size()), number, length))
+                line.erase(tag, RowTag.size() + length);
+            else
+                tag += RowTag.size();
+        }
+
+        // No row is shown in front of such an answer: the model has to say the no itself.
+        if (std::size_t const no = line.find(SaysNoMark); no != std::string::npos)
+            line.erase(no, SaysNoMark.size() + (line.compare(no + SaysNoMark.size(), 1, " ") == 0 ? 1 : 0));
+
+        out += line;
+        if (lineBreak)
+            out += '\n';
+    }
+
+    return out;
+}
+
 std::string CutAtLine(std::string text, std::size_t maxBytes)
 {
     if (text.size() <= maxBytes)
@@ -3948,6 +3958,46 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(CutAtLine("line one\nline two || handle R12\n", 30) == "line one\n", "a result is cut at a line break");
     expect(CutAtLine("short", 30) == "short", "a short result is left alone");
 
+    // A lookup result as a style without rows reads it.
+    expect(CodelessView("Shops (2); show every one: || handle R1\n- npc:5 Ann, Stormwind [[loc:1519:60.1:70.2]]"
+        " || handle R12\n  sells bread\n\n- npc:6 Bob || handle R13") == "Shops (2); show every one:\n- npc:5 Ann, "
+        "Stormwind [[loc:1519:60.1:70.2]]\n  sells bread\n\n- npc:6 Bob",
+        "without codes a lookup result keeps its text, its lines and its place markers");
+    expect(CodelessView("- item:7 Ring: score 8 ^pick:has the highest gain (+8) || handle R2\n")
+        == "- item:7 Ring: score 8 - Verdict (worked out by the server): this entry has the highest gain (+8)\n",
+        "without codes the server's remark on an entry is said on its line");
+    expect(CodelessView("- zone 1 ^pick:is listed first\n- zone 2\n")
+        == "- zone 1 - Verdict (worked out by the server): this entry is listed first\n- zone 2\n",
+        "a remark on an entry that has no code is said the same way");
+    expect(CodelessView("Verdict (worked out by the server): (this says no; the server shows it first) no flight "
+        "master stands here. || handle R4\n") == "Verdict (worked out by the server): no flight master stands here.\n",
+        "without codes a verdict that says no is not said to be shown by the server");
+    expect(CodelessView("- a || handle R1 and - b || handle R2\nR2-D2 || handle Rx\n")
+        == "- a and - b\nR2-D2 || handle Rx\n", "every code on a line goes; what is no code stays");
+    {
+        // The note is taken from KeepTopRows itself, so the two cannot drift apart.
+        RowBook cut;
+        std::string list;
+        for (int i = 1; i <= 40; ++i)
+            list += "- item:" + std::to_string(i) + cut.Add("[[item:" + std::to_string(i) + "]]") + "\n";
+
+        std::string const kept = KeepTopRows(list, 6, cut);
+        std::string const plain = CodelessView(kept);
+        expect(kept.find(CutNote) != std::string::npos && plain.find("handle") == std::string::npos
+            && plain.find("- item:36\n(4 more are not listed.)\n") != std::string::npos
+            && plain.find("- item:37") == std::string::npos,
+            "without codes the note under a cut list says only how many entries are not listed");
+
+        RowBook few;
+        std::string eight;
+        for (int i = 1; i <= 8; ++i)
+            eight += "- item:" + std::to_string(i) + few.Add("[[item:" + std::to_string(i) + "]]") + "\n";
+
+        expect(CodelessView(KeepTopRows(eight, 6, few))
+            == "- item:1\n- item:2\n- item:3\n- item:4\n- item:5\n- item:6\n- item:7\n- item:8\n",
+            "without codes a cut list that still holds every entry has no note");
+    }
+
     // Names that become links: plurals, fragments of longer names, and a name two things share.
     expect(NameLengthAt("5 Uncracked Scarab Shells to", 2, "Uncracked Scarab Shell", true) == 23
         && NameLengthAt("5 Uncracked Scarab Shells to", 2, "Uncracked Scarab Shell", false) == 0
@@ -4059,6 +4109,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
 
     // Putting an answer together (AICompanionCompose.cpp).
     ComposeSelfTests(expect);
+
+    // Finding a thing by its name (AICompanionNames.cpp).
+    std::size_t namesPassed = 0;
+    for (std::string& failure : RunNameSelfTests(namesPassed))
+        failures.push_back(std::move(failure));
+
+    passed += namesPassed;
     return failures;
 }
 }

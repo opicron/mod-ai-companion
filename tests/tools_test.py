@@ -111,7 +111,7 @@ CASES = [
     ("rares in a zone", "zone_creatures", {"zone": "Elwynn Forest", "rare": True}, [r"npc:\d+", r"(?i)rare"], []),
     ("quest chain has numbered stages", "quest_chain", {"query": "The Defias Brotherhood"},
         [r"linked stages", r"(?m)^1\. quest:\d+", r"(?m)^2\. quest:\d+"], []),
-    ("quest chain, unknown quest", "quest_chain", {"query": "zzqqxx"}, [r"No quest name contains"], []),
+    ("quest chain, unknown quest", "quest_chain", {"query": "zzqqxx"}, [r"No quest is called"], []),
     ("zone creatures by level", "zone_creatures", {"zone": "Elwynn Forest", "min_level": 5, "max_level": 10},
         [r"npc:\d+", r"level \d+", r"spawn points"], []),
     ("tameable creatures show the pet family", "zone_creatures", {"zone": "Elwynn Forest", "tameable": True},

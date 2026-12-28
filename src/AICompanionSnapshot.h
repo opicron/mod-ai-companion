@@ -8,6 +8,7 @@
 #include <vector>
 
 class Player;
+struct ItemTemplate;
 
 namespace AICompanion
 {
@@ -51,6 +52,16 @@ std::vector<GroupMember> GroupMembers(Player* player);
 // What is known about the character with that name, online or not. False when there is no such
 // character. World thread only.
 bool DescribeCharacter(std::string const& name, GroupMember& out);
+
+// The free bag slots of a character: `general` in the backpack and the bags that take any item, `special` in the
+// bags that take one kind of item only (a quiver, a soul bag, a herb bag), which `specialBags` then names.
+// Counted together, free room for arrows or soul shards read as room for loot. World thread only.
+void FreeBagSlots(Player* player, uint32_t& general, uint32_t& special,
+    std::vector<ItemTemplate const*>* specialBags = nullptr);
+
+// The same in words, for the character sheet: "12", or "12 (and 16 more in item:21340 Soul Pouch, a bag for one
+// kind of item only)". With `row`: the sentence a display row says to the character, its bags as links.
+std::string FreeBagSlotsText(Player* player, bool row = false);
 
 // Compact plain-text description of the character for the prompt: identity,
 // talents, location, gold, equipped gear, quest log, professions.

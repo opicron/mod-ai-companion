@@ -10,6 +10,7 @@
 #include "Group.h"
 #include "Guild.h"
 #include "GuildMgr.h"
+#include <algorithm>
 #include <ctime>
 #include "Item.h"
 #include "ItemTemplate.h"
@@ -320,6 +321,58 @@ char const* EquipmentSlotName(unsigned char slot)
     return SlotName(slot);
 }
 
+void FreeBagSlots(Player* player, uint32& general, uint32& special, std::vector<ItemTemplate const*>* specialBags)
+{
+    general = 0;
+    special = 0;
+    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+        if (!player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            ++general;
+
+    for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+    {
+        Bag const* bag = player->GetBagByPos(slot);
+        uint32 const free = bag ? bag->GetFreeSlots() : 0;
+        if (!free)
+            continue;
+
+        // The core's own rule (ItemCanGoIntoBag): only a plain container takes any item.
+        ItemTemplate const* proto = bag->GetTemplate();
+        if (proto->Class == ITEM_CLASS_CONTAINER && proto->SubClass == ITEM_SUBCLASS_CONTAINER)
+        {
+            general += free;
+            continue;
+        }
+
+        special += free;
+        if (specialBags && std::find(specialBags->begin(), specialBags->end(), proto) == specialBags->end())
+            specialBags->push_back(proto);
+    }
+}
+
+std::string FreeBagSlotsText(Player* player, bool row)
+{
+    uint32 general = 0;
+    uint32 special = 0;
+    std::vector<ItemTemplate const*> bags;
+    FreeBagSlots(player, general, special, &bags);
+    std::string names;
+    for (std::size_t i = 0; i < bags.size(); ++i)
+        names += (!i ? "" : i + 1 == bags.size() ? " and " : ", ")
+            + (row ? Acore::StringFormat("[[item:{}]]", bags[i]->ItemId)
+                   : Acore::StringFormat("item:{} {}", bags[i]->ItemId, bags[i]->Name1));
+
+    // With no general slot free the room in such a bag is not "more": "no free bag slots, but 5 in the quiver".
+    std::string const more = !special ? std::string()
+        : Acore::StringFormat("{} {}{} in {}, {} for one kind of item only", general ? "and" : "but", special,
+              general ? " more" : "", names, bags.size() == 1 ? "a bag" : "bags");
+    if (!row)
+        return std::to_string(general) + (more.empty() ? std::string() : " (" + more + ")");
+
+    return Acore::StringFormat("You have {} free bag slot{}{}.", general ? std::to_string(general) : std::string("no"),
+        general == 1 ? "" : "s", more.empty() ? std::string() : ", " + more);
+}
+
 std::string BuildSnapshot(Player* player)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
@@ -465,7 +518,7 @@ std::string BuildSnapshot(Player* player)
     }
 
     out += professions.empty() ? "Professions: none\n" : "Professions:\n" + professions;
-    tail += Acore::StringFormat("Free bag slots: {}\n", player->GetFreeInventorySpace());
+    tail += Acore::StringFormat("Free bag slots: {}\n", FreeBagSlotsText(player));
 
     uint32 const money = player->GetMoney();
     tail += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);

@@ -2,6 +2,8 @@
 
 // Console commands for testing the companion without a game client:
 //   .aicompanion ask <character> <style> <question...>
+//       <style> is the name of a style file; "default" is what a player's question gets (AICompanion.Answer, then
+//       AICompanion.Style), "prose" an answer the model writes alone, whatever AICompanion.Answer says.
 //   .aicompanion reset <character>
 // Usable from the worldserver console and over SOAP.
 
@@ -110,8 +112,9 @@ public:
         sConfigMgr->Reload();
         AICompanion::LoadConfig();
         AICompanion::Config const config = AICompanion::GetConfig();
-        handler->PSendSysMessage("AI companion settings reloaded: style \"{}\", temperature {}, thinking {}, model {}.",
-            config.style, config.temperature, config.thinking ? "on" : "off", config.model);
+        handler->PSendSysMessage("AI companion settings reloaded: answer \"{}\", style \"{}\", temperature {}, "
+            "thinking {}, model {}, EvalAlsoModel {}.", config.answerByModel ? "model" : "rows", config.style,
+            config.temperature, config.thinking ? "on" : "off", config.model, config.evalAlsoModel ? "on" : "off");
         return true;
     }
 

@@ -69,6 +69,9 @@ std::vector<std::string> ToolSchemaProblems(nlohmann::json const& definitions);
 inline constexpr std::string_view RowTag = " || handle ";
 // How a line with a conclusion of the server begins in a lookup result.
 inline constexpr std::string_view VerdictPrefix = "Verdict (worked out by the server)";
+// What a lookup writes on an entry's line, in front of its row tag, when the server concluded something about
+// that one entry: the mark, then the conclusion as words that follow the entry's name ("has the highest gain").
+inline constexpr std::string_view PickMark = " ^pick:";
 
 // Put into the stream of the model's text where a round that went on to lookups ends (a line of
 // its own). Never shown.
@@ -325,6 +328,12 @@ void NoteWholeLists(std::string_view result, RowBook& rows);
 std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked = true,
     std::size_t total = 0, bool countable = true);
 
+// A lookup result as a model reads it that writes the whole answer itself (a style without rows): the lookup's
+// own text, without what only means something beside rows. The row codes go. What the server concluded about
+// one entry stays on that entry's line, said in words. A verdict that says no loses the note that the server
+// shows it. Of the note under a list KeepTopRows cut, only how many entries the text does not hold is left.
+std::string CodelessView(std::string_view result);
+
 // Puts the rows in place of the handles in a piece of the model's answer (complete lines).
 // "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
 // "R3, R5", becomes the row or rows. A handle inside a sentence becomes the row's link. A line
@@ -354,14 +363,6 @@ std::vector<std::string> Facts(std::string_view linked);
 // Whether a sentence states nothing that a row does not: it holds facts and every one of them is in the row.
 // No words are compared, so a sentence without facts is never called a repeat.
 bool RepeatsRow(std::string_view sentence, std::string_view row);
-
-// The three-letter slices of a name, each once and sorted: lower case, apostrophes dropped, anything else that
-// is no letter or digit a word break, every word with its two edges marked ("^he", "hea" ... "on$").
-std::vector<std::uint32_t> NameSlices(std::string_view name);
-
-// How close two names are by their slices, from 0 to 1: twice what they share over what both have. "health
-// potion" stands at 0.72 to "Healing Potion" and at 0.55 to "Mana Potion". No word is looked up in a list.
-float SliceScore(std::vector<std::uint32_t> const& name, std::vector<std::uint32_t> const& query);
 
 // Whether a sentence links one thing twice ("[Sanuye Runetotem] is [Sanuye Runetotem], 41 yards west": the model
 // wrote a row's code and the name beside it, and both became the link). A place counts by where it is, a styled

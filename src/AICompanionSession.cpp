@@ -80,6 +80,26 @@ constexpr std::size_t MinMemberLinkBytes = 5;
 constexpr std::size_t MaxLinkNamesKept = 2000; // CollectLinkNames stops at 3000
 constexpr std::size_t MaxToolResultBytes = 64000;
 
+// AICompanion.EvalAlsoModel: the second answer of a test question, which the model writes alone, as the worker
+// hands it over.
+struct ModelAnswer
+{
+    std::string Raw;   // as the model wrote it
+    std::string Error; // why there is none, or what went wrong with it; empty when it worked
+    double      Seconds = 0.0;
+    uint32      PromptTokens = 0;
+    uint32      CachedTokens = 0;
+    uint32      CompletionTokens = 0;
+};
+
+// One lookup result as that answer reads it.
+struct CodelessResult
+{
+    std::size_t Message = 0;   // which of the job's messages holds the result
+    std::size_t ViewBytes = 0; // how much of that message is the result; behind it stand the server's notes
+    std::string Text;          // the result without row codes
+};
+
 struct Job
 {
     std::string    Id;
@@ -152,6 +172,20 @@ struct Job
     nlohmann::json PromptParts;
     uint32      CompletionTokens = 0;
     uint32      ReasoningBytes = 0;
+
+    // AICompanion.EvalAlsoModel: a question asked from the console and answered with rows gets a second answer,
+    // written by the model alone from the same lookups, for its evaluation record only. AlsoModel, ModelSystem,
+    // ModelReminder and Asked are fixed when the job is created. Results and SelfAnswered are the worker's, and
+    // so is Model until the worker sets ModelDone (guarded by Sink.Mutex). RowsDone is the world thread's.
+    bool                        AlsoModel = false;
+    std::string                 ModelSystem;   // the system part with the instructions of the model-only style
+    std::string                 ModelReminder; // that style's reminder
+    std::size_t                 Asked = 0;     // how many of Messages lead up to the question, itself included
+    std::vector<CodelessResult> Results;
+    bool                        SelfAnswered = false; // the server wrote the answer itself: nothing was found
+    ModelAnswer                 Model;
+    bool                        ModelDone = false;
+    Clock::time_point           RowsDone{};    // when the row answer was complete: its time stops there
 };
 
 struct ChatTurn
@@ -247,6 +281,12 @@ std::string_view NextField(std::string_view& rest)
     return field;
 }
 
+// A style's instructions as they stand at the end of the system part.
+std::string AnswerRules(std::string const& styleRules)
+{
+    return styleRules.empty() ? std::string() : "\n\nHow to write your answer:\n" + styleRules;
+}
+
 nlohmann::json BuildMessages(Config const& config, Session const& session, std::string const& snapshot,
     std::string const& question, std::string const& styleRules)
 {
@@ -259,8 +299,7 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
                                                  : "\n\nQuestions and the lookup that answers each (the pattern only: "
                                                    "use the names and numbers of the present question and the "
                                                    "character state):\n" + examples)
-                                          + (styleRules.empty() ? std::string()
-                                                 : "\n\nHow to write your answer:\n" + styleRules) } });
+                                          + AnswerRules(styleRules) } });
     for (ChatTurn const& turn : session.History)
     {
         messages.push_back({ { "role", "user" }, { "content", turn.Question } });
@@ -285,6 +324,32 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
                                                  "with the one thing changed.\n")
                                       + "\nQuestion: " + question } });
     return messages;
+}
+
+// The style of an answer the model writes alone (AICompanion.Answer = "model"): its file in AICompanion.StylesDir,
+// and without that file the built-in style, which has no rows either.
+constexpr char const* ModelStyle = "prose";
+
+// The style of a question that names none: what AICompanion.Answer says, then AICompanion.Style.
+std::string DefaultStyle(Config const& config)
+{
+    return config.answerByModel ? ModelStyle : config.style;
+}
+
+// AICompanion.EvalAlsoModel: whether this job gets a second answer, written by the model alone, and the system part
+// that answer is written under: the job's own with the instructions of the model-only style in place of its
+// style's. Only for a question asked from the console that is recorded and answered with rows. World thread only.
+void PrepareModelAnswer(Config const& config, Job& job)
+{
+    job.AlsoModel = job.Eval && config.evalAlsoModel && job.Style.Rows && !config.evalFile.empty();
+    if (!job.AlsoModel)
+        return;
+
+    AnswerStyle const alone = LoadStyle(config.stylesDir, ModelStyle);
+    std::string const& system = job.Messages[0]["content"].get_ref<std::string const&>();
+    job.ModelSystem = system.substr(0, system.size() - AnswerRules(job.Style.Rules).size()) + AnswerRules(alone.Rules);
+    job.ModelReminder = alone.Reminder;
+    job.Asked = job.Messages.size();
 }
 
 void Submit(Player* player, Session& session, Config const& config, std::string const& id,
@@ -315,6 +380,7 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
         if (member.Name.size() >= MinMemberLinkBytes)
             session.Links.emplace(member.Name, "member:" + member.Name);
     job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
+    PrepareModelAnswer(config, *job);
     if (eval)
     {
         std::size_t history = 0;
@@ -414,7 +480,7 @@ void HandleRequest(Player* player, Session& session, Config const& config, std::
         return;
     }
 
-    Submit(player, session, config, std::string(id), config.style, false);
+    Submit(player, session, config, std::string(id), DefaultStyle(config), false);
 }
 
 void Finish(Job& job, std::string error)
@@ -907,8 +973,14 @@ void RunJob(Job& job)
             break;
 
         for (ToolCall const& call : result.ToolCalls)
+        {
             job.Messages.push_back({ { "role", "tool" }, { "tool_call_id", call.Id },
                                      { "content", call.View.empty() ? call.Result : call.View } });
+            // The second answer of a test question reads the same result without its row codes.
+            if (job.AlsoModel)
+                job.Results.push_back({ job.Messages.size() - 1,
+                    (call.View.empty() ? call.Result : call.View).size(), CodelessView(call.Result) });
+        }
 
         // A lookup that could not be carried out (unknown name, bad arguments) is no evidence. While
         // none has worked, the next text stays held back and is checked like an answer from memory.
@@ -926,6 +998,7 @@ void RunJob(Job& job)
             Note(job, config, "nothing was found in " + std::to_string(missedRounds)
                 + " rounds of lookups; the server answered that itself");
             ReleaseHeld(job, false);
+            job.SelfAnswered = true;
             std::lock_guard<std::mutex> guard(job.Sink.Mutex);
             job.Sink.Pending += "I can't find \"" + missedName + "\" in this server's data. It may be spelled "
                                 "differently, or it does not exist on this server.";
@@ -967,6 +1040,99 @@ void RunJob(Job& job)
     Finish(job, sawContent || job.Sink.Cancel.load() ? std::string() : std::string("The model returned no answer."));
 }
 
+// The messages of the one call that writes the second answer of a test question (see WriteModelAnswer): what the
+// row answer sent, up to its last lookup result or, without a lookup, up to the question (what the model wrote
+// after that was the row answer). The system part is the model-only style's, every lookup result stands without
+// its row codes, and that style's reminder stands under the newest result in place of the row style's. What the
+// server noted behind a result stays.
+nlohmann::json ModelMessages(nlohmann::json const& sent, std::size_t asked, std::vector<CodelessResult> const& results,
+    std::string const& system, std::string const& rowReminder, std::string const& modelReminder)
+{
+    std::size_t const end = results.empty() ? asked : results.back().Message + 1;
+    nlohmann::json messages = nlohmann::json::array();
+    for (std::size_t i = 0; i < end && i < sent.size(); ++i)
+        messages.push_back(sent[i]);
+
+    messages[0]["content"] = system;
+    std::string const reminder = rowReminder.empty() ? std::string() : "\n\n" + rowReminder;
+    for (CodelessResult const& result : results)
+    {
+        std::string const& whole = sent.at(result.Message).at("content").get_ref<std::string const&>();
+        std::string notes = whole.substr(result.ViewBytes);
+        if (!reminder.empty() && notes.size() >= reminder.size()
+            && notes.compare(notes.size() - reminder.size(), reminder.size(), reminder) == 0)
+            notes.resize(notes.size() - reminder.size());
+
+        messages[result.Message]["content"] = result.Text + notes;
+    }
+
+    if (!results.empty() && !modelReminder.empty())
+        messages.back()["content"] = messages.back()["content"].get<std::string>() + "\n\n" + modelReminder;
+
+    return messages;
+}
+
+// AICompanion.EvalAlsoModel: the second answer of a test question, written by the model alone, after the row
+// answer is complete. One call, which is what a style without rows would have sent once the lookups were done:
+// the same question, state and lookup calls, each result without its row codes, and that style's instructions
+// and reminder in place of the row style's. No lookups are offered. Nothing of the row answer is changed.
+ModelAnswer WriteModelAnswer(Job& job)
+{
+    ModelAnswer answer;
+    bool failed = false;
+    {
+        std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+        failed = !job.Sink.Error.empty();
+        // What this call writes is for the record only: it is kept out of the text that goes to the player.
+        job.Sink.Hold = true;
+    }
+
+    if (failed || job.SelfAnswered || job.Sink.Cancel.load())
+    {
+        answer.Error = failed ? "not asked for: the row answer ended with an error"
+            : job.SelfAnswered ? "not asked for: nothing was found and the server said so itself, as it does for "
+                                 "every style"
+            : "not asked for: the question was cancelled";
+        return answer;
+    }
+
+    Config const config = GetConfig();
+    nlohmann::json body = {
+        { "model", config.model },
+        { "messages", ModelMessages(job.Messages, job.Asked, job.Results, job.ModelSystem, job.Style.Reminder,
+                                    job.ModelReminder) },
+        { "stream", true },
+        { "max_tokens", config.maxTokens + (config.thinking ? config.thinkingTokens : 0) },
+        { "temperature", config.temperature }
+    };
+
+    // Reasoning as RunJob switches it on: with ThinkingFirstCallOnly only when no lookup came before this call.
+    if (config.thinking && (!config.thinkingFirstCallOnly || job.Results.empty()))
+        body["chat_template_kwargs"] = { { "enable_thinking", true } };
+
+    Clock::time_point const began = Clock::now();
+    StreamResult result = StreamChat(config, body, job.Sink, std::min(config.timeoutSeconds, config.deadlineSeconds),
+        config.deadlineSeconds);
+    answer.Seconds = std::chrono::duration<double>(Clock::now() - began).count();
+    DiscardHeld(job);
+    answer.Raw = std::move(result.Content);
+    answer.PromptTokens = result.PromptTokens;
+    answer.CachedTokens = result.CachedTokens;
+    answer.CompletionTokens = result.CompletionTokens;
+    if (!result.Error.empty())
+        answer.Error = std::move(result.Error);
+    else if (result.TimedOut)
+        answer.Error = Acore::StringFormat("stopped after {} s (AICompanion.RequestDeadlineSeconds)",
+            config.deadlineSeconds);
+    else if (result.Truncated)
+        answer.Error = "cut off by the token limit (AICompanion.MaxTokens)";
+    else if (answer.Raw.empty())
+        answer.Error = result.ToolCalls.empty() ? "the model returned no answer"
+            : "the model asked for a lookup, and none is offered in this call";
+
+    return answer;
+}
+
 void WorkerLoop()
 {
     for (;;)
@@ -992,6 +1158,25 @@ void WorkerLoop()
         catch (std::exception const& e)
         {
             Finish(*job, std::string("internal error: ") + e.what());
+        }
+
+        // The row answer is complete and on its way. Whatever happens to the second answer of a test question
+        // ends up in that answer's own fields; the record waits until ModelDone is set.
+        if (job->AlsoModel)
+        {
+            ModelAnswer answer;
+            try
+            {
+                answer = WriteModelAnswer(*job);
+            }
+            catch (std::exception const& e)
+            {
+                answer.Error = std::string("internal error: ") + e.what();
+            }
+
+            std::lock_guard<std::mutex> guard(job->Sink.Mutex);
+            job->Model = std::move(answer);
+            job->ModelDone = true;
         }
     }
 }
@@ -1068,8 +1253,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
     if (found == job.Recorded.size())
     {
         // Lookups about the world need no character, so they are simply run.
-        std::string const live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable,
-            job.Style.Rows ? &job.Rows : nullptr);
+        std::string const live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable, &job.Rows);
         if (live.find("reads a character") == std::string::npos)
             return live;
 
@@ -1138,20 +1322,16 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             Clock::time_point const began = Clock::now();
             // The rows registered from here on are the rows of this lookup: the row book keeps what they are
             // (kind, list, lookup) as data, for the composer and for the evaluation record.
-            if (job.Style.Rows)
-                job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
-
-            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable,
-                job.Style.Rows ? &job.Rows : nullptr);
+            // Whatever the style: one without rows reads the same result, cut the same way, without the codes, so
+            // a question recorded under either kind of style can be asked again under the other.
+            job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
+            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable, &job.Rows);
             if (call.Usable && job.LookupNote.size() < 600)
                 job.LookupNote += (job.LookupNote.empty() ? "" : "; ") + call.Name + " " + call.Arguments;
 
-            if (job.Style.Rows)
-            {
-                job.Rows.NotePinned(call.Result);
-                job.Rows.NoteLeads(call.Result, LookupKind(call.Name, call.Arguments));
-                call.Result = job.Rows.EndLookup(std::move(call.Result), call.Usable);
-            }
+            job.Rows.NotePinned(call.Result);
+            job.Rows.NoteLeads(call.Result, LookupKind(call.Name, call.Arguments));
+            call.Result = job.Rows.EndLookup(std::move(call.Result), call.Usable);
 
             lookupMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
             if (lookupMs > SlowLookupMs)
@@ -1167,6 +1347,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         call.Result = CutAtLine(std::move(call.Result), MaxToolResultBytes);
 
         // The model reads each entry as the row the player would get, plus the entry's other facts.
+        // With a style without rows it writes the whole answer itself, and reads the lookup's own text.
         if (job.Style.Rows)
         {
             uint32 level = player ? player->GetLevel() : 0;
@@ -1181,6 +1362,8 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             job.ServerVerdict = job.ServerVerdict || call.View.find("Verdict (worked out by the server)") != std::string::npos
                 || call.View.find("Explain (the server's data on this one ") != std::string::npos;
         }
+        else
+            call.View = CodelessView(call.Result);
 
         if (job.Eval)
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
@@ -1271,6 +1454,31 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
     return offset;
 }
 
+// A complete answer the model wrote alone, as a player is shown it: what Flush does piece by piece with the text
+// of a style without rows (links for the names and ids the lookups gave, the line rules, the count of entries
+// the backstop left out), done on the whole text at once. World thread only: links are checked against the game.
+std::string ModelShown(std::string text, LinkNames const& links)
+{
+    if (std::size_t const stray = text.rfind("</think>"); stray != std::string::npos)
+        text.erase(0, stray + 8);
+
+    LineTidier tidy;
+    std::size_t linked = 0;
+    std::string shown = CollapseEcho(Linkify(text, links, true, linked, &tidy));
+    AddUnderEntries(shown, tidy.Finish());
+    while (!shown.empty() && shown.back() == '\n')
+        shown.pop_back();
+
+    return shown;
+}
+
+// When a job's answer was complete: now, or for a test question that waited for its second answer, when its row
+// answer was.
+Clock::time_point AnsweredAt(Job const& job)
+{
+    return job.AlsoModel ? job.RowsDone : Clock::now();
+}
+
 // One line of JSON per console question, for comparing answer styles afterwards.
 void WriteEvalRecord(Config const& config, Job const& job, Session const& session, std::string const& error)
 {
@@ -1279,7 +1487,7 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
 
     // What the player would see: the reply with every known name turned into a link marker.
     std::string const& shown = session.Shown;
-    nlohmann::json const record = {
+    nlohmann::json record = {
         { "character", job.Character },
         { "replay", job.Replay },
         { "snapshot", job.Snapshot },
@@ -1298,9 +1506,21 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "reply_raw", session.Reply },
         { "reply_shown", shown },
         { "reply_final", PlainAnswer(shown) },
-        { "seconds", std::chrono::duration<double>(Clock::now() - job.Started).count() },
+        { "seconds", std::chrono::duration<double>(AnsweredAt(job) - job.Started).count() },
         { "error", error }
     };
+
+    // AICompanion.EvalAlsoModel: the second answer beside the row answer, as written and as a player would see it.
+    if (job.AlsoModel)
+    {
+        record["reply_model_raw"] = job.Model.Raw;
+        record["reply_model"] = ModelShown(job.Model.Raw, session.Links);
+        record["model_seconds"] = job.Model.Seconds;
+        record["model_usage"] = { { "prompt_tokens", job.Model.PromptTokens },
+                                  { "completion_tokens", job.Model.CompletionTokens },
+                                  { "cached_tokens", job.Model.CachedTokens } };
+        record["model_error"] = job.Model.Error;
+    }
 
     std::ofstream file(config.evalFile, std::ios::app);
     file << record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
@@ -1717,6 +1937,18 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (!done || !session.Outbox.empty())
         return true;
 
+    // A test question that also gets an answer written by the model alone (AICompanion.EvalAlsoModel): the row
+    // answer is complete and sent, and its time stops here. Its record waits for the worker's second answer.
+    if (job.AlsoModel)
+    {
+        if (job.RowsDone == Clock::time_point{})
+            job.RowsDone = Clock::now();
+
+        std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+        if (!job.ModelDone)
+            return true;
+    }
+
     if (job.Eval)
         WriteEvalRecord(config, job, session, error);
 
@@ -1748,7 +1980,13 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             LOG_INFO("module.aicompanion", "mod-ai-companion: usage for {}: {} model call(s), {} prompt tokens "
                 "({} cached), {} completion tokens, {} bytes of reasoning, {:.1f} s", job.Character,
                 job.ModelCalls, job.PromptTokens, job.CachedTokens, job.CompletionTokens, job.ReasoningBytes,
-                std::chrono::duration<double>(Clock::now() - job.Started).count());
+                std::chrono::duration<double>(AnsweredAt(job) - job.Started).count());
+
+        if (config.debug && job.AlsoModel)
+            LOG_INFO("module.aicompanion", "mod-ai-companion: model-written answer for {} as well: {} prompt tokens "
+                "({} cached), {} completion tokens, {:.1f} s{}{}", job.Character, job.Model.PromptTokens,
+                job.Model.CachedTokens, job.Model.CompletionTokens, job.Model.Seconds,
+                job.Model.Error.empty() ? "" : "; ", job.Model.Error);
 
         if (config.historyTurns)
         {
@@ -2046,8 +2284,8 @@ std::string AskFromConsole(Player* player, std::string const& style, std::string
     static uint32 counter = 0;
     ClearPartial(session);
     session.PartialText = question;
-    Submit(player, session, config, "e" + std::to_string(++counter % 100000), style == "default" ? config.style : style,
-        true);
+    Submit(player, session, config, "e" + std::to_string(++counter % 100000),
+        style == "default" ? DefaultStyle(config) : style, true);
     return session.Active ? "Queued." : "The request queue is full.";
 }
 
@@ -2092,7 +2330,7 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
     static uint32 counter = 0;
     job->Id = "r" + std::to_string(++counter % 100000);
     job->UserText = record.value("question", std::string());
-    job->Style = LoadStyle(config.stylesDir, style == "default" ? config.style : style);
+    job->Style = LoadStyle(config.stylesDir, style == "default" ? DefaultStyle(config) : style);
     job->Eval = true;
     job->Replay = true;
     job->Started = Clock::now();
@@ -2127,6 +2365,7 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
     CollectLinkNames(job->Snapshot, session.Links);
     CollectDungeonNames(session.Links);
     job->Messages = BuildMessages(config, session, job->Snapshot, job->UserText, job->Style.Rules);
+    PrepareModelAnswer(config, *job);
 
     {
         std::lock_guard<std::mutex> queueGuard(QueueMutex);
