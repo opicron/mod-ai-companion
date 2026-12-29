@@ -100,6 +100,17 @@ struct CodelessResult
     std::string Text;          // the result without row codes
 };
 
+// One call to the model as the evaluation record keeps it: how long it took in all and up to its first piece
+// of output (StreamResult::FirstTokenMs), and the tokens the server counted for it.
+struct CallTiming
+{
+    double Ms = 0.0;
+    double FirstTokenMs = 0.0;
+    uint32 PromptTokens = 0;
+    uint32 CachedTokens = 0;
+    uint32 CompletionTokens = 0;
+};
+
 struct Job
 {
     std::string    Id;
@@ -128,6 +139,12 @@ struct Job
     // Lookups of this request that could not be carried out, as name + arguments. World thread only.
     std::unordered_set<std::string> FailedLookups;
     uint32 LookupCount = 0;
+
+    // The model called general_knowledge, and no later round of lookups found anything: the answer comes from what
+    // the model knows, and the server says so under the model's words when it is complete (Flush). LinesBelowWords:
+    // how many lines of a composed answer stand under the model's last line of its own. World thread only.
+    bool        GeneralKnowledge = false;
+    std::size_t LinesBelowWords = 0;
 
     // The line rules' memory for the answer being streamed. World thread only.
     LineTidier Tidy;
@@ -172,6 +189,14 @@ struct Job
     nlohmann::json PromptParts;
     uint32      CompletionTokens = 0;
     uint32      ReasoningBytes = 0;
+
+    // Where the time of the question went, for its evaluation record: when a worker took it off the queue, what
+    // the request that primes the model server's cache cost and why it failed when it did, and every model call
+    // on its own. The worker's, like the counters above.
+    Clock::time_point       Dequeued{};
+    double                  PrimerMs = 0.0;
+    std::string             PrimerError;
+    std::vector<CallTiming> Timings;
 
     // AICompanion.EvalAlsoModel: a question asked from the console and answered with rows gets a second answer,
     // written by the model alone from the same lookups, for its evaluation record only. AlsoModel, ModelSystem,
@@ -739,6 +764,7 @@ void RunJob(Job& job)
     bool retriedEmpty = false;
     bool continued = false;
     bool grown = false;
+    bool declared = false;    // the round before was only the model's word that it answers from what it knows
     // A model that reasons first spends reply tokens on it, so it gets more of them.
     uint32 maxTokens = config.maxTokens + (config.thinking ? config.thinkingTokens : 0);
     Clock::time_point const deadline = Clock::now() + std::chrono::seconds(config.deadlineSeconds);
@@ -767,10 +793,13 @@ void RunJob(Job& job)
         unseen.Hold = true;
         Clock::time_point const began = Clock::now();
         StreamResult const primed = StreamChat(config, primer, unseen, std::min<uint32>(config.timeoutSeconds, 15), 15);
+        // Kept for the record of a test question, with or without the debug log: the answer waits for this
+        // request, and one that fails primes nothing.
+        job.PrimerMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+        job.PrimerError = primed.Error;
         if (config.debug)
             LOG_INFO("module", "mod-ai-companion: primed the model server's cache for {} in {:.2f} s{}", job.Character,
-                std::chrono::duration<double>(Clock::now() - began).count(),
-                primed.Error.empty() ? "" : " (failed: " + primed.Error + ")");
+                job.PrimerMs / 1000.0, primed.Error.empty() ? "" : " (failed: " + primed.Error + ")");
     }
 
     for (uint32 round = 0; round < MaxRounds; ++round)
@@ -789,7 +818,9 @@ void RunJob(Job& job)
         // With ThinkingFirstCallOnly only before the first call: that is where the model decides what to look up,
         // or answers a question no lookup covers. Measured over three rounds, reasoning cut wrong answers from
         // about 18% to 12% (endgame questions most of all) and cost two seconds an answer on every call.
-        if (config.thinking && (!config.thinkingFirstCallOnly || round == 0))
+        // The call after the model's word that it answers from what it knows writes that answer: it reasons too,
+        // as the first call did when it wrote such an answer itself.
+        if (config.thinking && (!config.thinkingFirstCallOnly || round == 0 || declared))
             body["chat_template_kwargs"] = { { "enable_thinking", true } };
 
         // The last round gets no tools, so the model has to answer with what it has.
@@ -830,7 +861,12 @@ void RunJob(Job& job)
                 break;
             }
 
+            Clock::time_point const began = Clock::now();
             result = StreamChat(config, body, job.Sink, std::min(config.timeoutSeconds, left), left);
+            // Each call on its own for the record: the sums below hide which call was the slow one, and the time
+            // to its first output tells the server reading the prompt from the server writing the reply.
+            job.Timings.push_back({ std::chrono::duration<double, std::milli>(Clock::now() - began).count(),
+                result.FirstTokenMs, result.PromptTokens, result.CachedTokens, result.CompletionTokens });
             ++job.ModelCalls;
             job.PromptTokens += result.PromptTokens;
             job.CachedTokens += result.CachedTokens;
@@ -1004,19 +1040,23 @@ void RunJob(Job& job)
         // A lookup that could not be carried out (unknown name, bad arguments) is no evidence. While
         // none has worked, the next text stays held back and is checked like an answer from memory.
         bool const anyUsable = std::any_of(result.ToolCalls.begin(), result.ToolCalls.end(),
-            [](ToolCall const& call) { return call.Usable; });
+            [](ToolCall const& call) { return call.Usable && call.Name != GeneralKnowledgeTool; });
         verified = verified || anyUsable;
         // A miss that names the closest names, or the other kinds that carry the name, is no evidence either, but
         // it gave the model something to look up: its round is not one that found nothing.
         bool const offered = std::any_of(result.ToolCalls.begin(), result.ToolCalls.end(),
             [](ToolCall const& call) { return call.Offers; });
+        // The model's word that it answers from what it knows (general_knowledge) is no evidence and no miss: the
+        // answer that follows it stays held back and is checked like any answer from memory.
+        declared = std::all_of(result.ToolCalls.begin(), result.ToolCalls.end(),
+            [](ToolCall const& call) { return call.Name == GeneralKnowledgeTool; });
 
         // Nothing has been found in two rounds of lookups for a named thing. Left to itself the
         // model now tends to fill the gap from memory, so the server says what is true and stops.
         if (!verified && missedName.empty())
             missedName = NamedTarget(result.ToolCalls);
 
-        if (!verified && !offered && ++missedRounds >= MaxMissedRounds && !missedName.empty())
+        if (!verified && !offered && !declared && ++missedRounds >= MaxMissedRounds && !missedName.empty())
         {
             Note(job, config, "nothing was found in " + std::to_string(missedRounds)
                 + " rounds of lookups; the server answered that itself");
@@ -1039,7 +1079,7 @@ void RunJob(Job& job)
                   "is meant, tell the player plainly what could not be found. Do not answer from memory and do not "
                   "link an id that no lookup returned.)";
         }
-        else if (!verified)
+        else if (!verified && !declared)
         {
             Note(job, config, "no lookup has returned anything usable yet");
             job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>()
@@ -1181,6 +1221,7 @@ void WorkerLoop()
             Queue.pop_front();
         }
 
+        job->Dequeued = Clock::now();
         if (job->Sink.Cancel.load())
             continue;
 
@@ -1214,6 +1255,11 @@ void WorkerLoop()
     }
 }
 
+// What the server writes under an answer the model declared to come from what it knows (a general_knowledge call,
+// see Job::GeneralKnowledge): the same words every time and the server's own, so the player can tell such an
+// answer from one read from the game's data.
+constexpr char const* GeneralKnowledgeLine = "This is [[warn:general knowledge]], not this server's data.";
+
 // An answer as it goes into the conversation history: links kept, styled parts and money as plain
 // words, a waypoint as its distance, the "(N more not shown)" line left out.
 std::string HistoryText(std::string const& shown)
@@ -1238,12 +1284,18 @@ std::string HistoryText(std::string const& shown)
 
     std::string out;
     std::string const plain = PlainStyles(text);
+    // The server's line under an answer from general knowledge is not the model's: read as its own earlier answer,
+    // the model would start to write that line itself.
+    std::string const marked = PlainStyles(GeneralKnowledgeLine);
     for (std::size_t start = 0; start < plain.size();)
     {
         std::size_t const end = std::min(plain.find('\n', start), plain.size());
         std::string_view const line = std::string_view(plain).substr(start, end - start);
         start = end + 1;
         if (line.size() > 2 && line.front() == '(' && line.find(" more not shown)") != std::string_view::npos)
+            continue;
+
+        if (line == marked)
             continue;
 
         out.append(line);
@@ -1303,6 +1355,12 @@ std::string RecordedResult(Job& job, ToolCall& call)
     job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
     job.Rows.NotePinned(result);
     job.Rows.NoteLeads(result, LookupKind(call.Name, call.Arguments));
+    // The row the recording names as the one thing its lookup explained is that again.
+    nlohmann::json const& recorded = job.Recorded[found];
+    if (auto const subject = recorded.find("subject"); subject != recorded.end() && subject->is_number_unsigned())
+        if (std::string const* row = job.Rows.Find(subject->get<std::size_t>()))
+            job.Rows.NoteSubject(*row);
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
@@ -1443,8 +1501,20 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 
         if (job.Eval)
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
-                                    { "usable", call.Usable }, { "ms", lookupMs }, { "result", call.Result } });
+                                    { "usable", call.Usable }, { "ms", lookupMs }, { "result", call.Result },
+                                    // The row of the one thing it explained, for a replay (see RecordedResult).
+                                    { "subject", job.Rows.Lookups().size() > lookupsBefore
+                                                     ? job.Rows.Lookups().back().Subject : std::size_t(0) } });
     }
+
+    // The model says its answer comes from what it knows (general_knowledge). That holds until a later round of
+    // lookups finds something, which is then what the answer rests on. The calls of one round are asked together
+    // and their order says nothing: a round that holds the model's word keeps it, whatever else it looked up.
+    if (std::any_of(calls.begin(), calls.end(),
+            [](ToolCall const& call) { return call.Name == GeneralKnowledgeTool; }))
+        job.GeneralKnowledge = true;
+    else if (std::any_of(calls.begin(), calls.end(), [](ToolCall const& call) { return call.Usable; }))
+        job.GeneralKnowledge = false;
 
     // A list the lookups call whole is given whole by a model that writes alone, too: the backstop on entry
     // lines lets that many through, as it does for a row answer.
@@ -1631,6 +1701,21 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         record["model_error"] = model.Error;
     }
 
+    // Where the time of "seconds" went, which the sums of "usage" cannot tell: from the question's arrival to a
+    // worker taking it up, the request that primes the model server's cache (with why it failed, when it did),
+    // and every model call on its own, with the time to its first output.
+    nlohmann::json calls = nlohmann::json::array();
+    for (CallTiming const& call : job.Timings)
+        calls.push_back({ { "ms", call.Ms }, { "first_token_ms", call.FirstTokenMs },
+                          { "prompt", call.PromptTokens }, { "cached", call.CachedTokens },
+                          { "completion", call.CompletionTokens } });
+
+    record["queue_ms"] = job.Dequeued == Clock::time_point{} ? 0.0
+        : std::chrono::duration<double, std::milli>(job.Dequeued - job.Started).count();
+    record["primer_ms"] = job.PrimerMs;
+    record["primer_error"] = job.PrimerError;
+    record["calls"] = std::move(calls);
+
     std::ofstream file(config.evalFile, std::ios::app);
     file << record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     if (!file)
@@ -1655,6 +1740,26 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
     ShownAnswer answer = ComposeShown(text, job.Rows, hooks, job.Lead);
     for (std::string& note : answer.Notes)
         Note(job, config, std::move(note));
+
+    // The rows and counts under the model's last line of its own: what the server says of the model's words (see
+    // GeneralKnowledgeLine) goes above them.
+    std::size_t below = 0;
+    bool words = false;
+    for (AnswerLine const& line : answer.Lines)
+    {
+        bool const own = line.Kind == AnswerLine::Type::Own || line.Kind == AnswerLine::Type::Sentence;
+        words = words || own;
+        below = own ? 0 : below + 1;
+    }
+
+    job.LinesBelowWords = words ? below : 0;
+    // An answer with no line of the model's own is rows alone, and those are this server's data: under them the
+    // line would call the rows general knowledge.
+    if (job.GeneralKnowledge && !words)
+    {
+        Note(job, config, "the model called general_knowledge, but the answer has no words of its own: not marked");
+        job.GeneralKnowledge = false;
+    }
 
     job.Listed = std::move(answer.Listed);
     job.Finished = true;
@@ -1812,6 +1917,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         done = job.Sink.Done;
         error = job.Sink.Error;
     }
+
+    // This call completes the answer: what the server adds once under a complete answer is added in it.
+    bool const closing = done && !job.Finished;
 
     // Links and the line rules (duplicate entries, repeated names) work on whole lines, so the answer
     // goes out line by line: everything up to the last line break, and the rest once it is complete.
@@ -2189,6 +2297,25 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         while (!session.Shown.empty() && session.Shown.back() == '\n')
             session.Shown.pop_back();
+    }
+
+    // An answer from what the model knows (Job::GeneralKnowledge) says so in a line of the server's. That call
+    // decides it, never the words of the answer. Not where the server answered itself or gave an error.
+    if (closing && job.GeneralKnowledge && !job.SelfAnswered && error.empty() && !session.Shown.empty())
+    {
+        Note(job, config, "the model called general_knowledge: the answer is marked as general knowledge");
+        // Directly under the model's own words: under the rows that stand below them it read as said of the rows.
+        auto const under = [&job](std::string& text, std::string const& line)
+        {
+            std::size_t at = text.size();
+            for (std::size_t rows = 0; rows < job.LinesBelowWords && at != std::string::npos && at > 0; ++rows)
+                at = text.rfind('\n', at - 1);
+
+            text.insert(at == std::string::npos ? text.size() : at, "\n" + line);
+        };
+
+        under(session.Shown, GeneralKnowledgeLine);
+        under(session.Outbox, session.Styled ? GeneralKnowledgeLine : PlainStyles(GeneralKnowledgeLine));
     }
 
     if (player)

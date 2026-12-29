@@ -1099,6 +1099,48 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             answer.Lines.push_back(std::move(own));
         }
 
+        // Words alone about the one thing a lookup explained (RowBook::Lookup::Subject: a spell, an item, an NPC):
+        // that thing's own row stands under them, with the link to hover and the facts the words left out ("Mind
+        // Flay is a Priest spell learned at level 20" stood there with no link). Only when every lookup that gave
+        // rows explained one thing: after a list, words alone are the model's choice to show none of it. Not for a
+        // thing the words link themselves. The row is no pick from a list: answer.Lists holds nothing for it.
+        std::vector<std::size_t> subjects;
+        for (RowBook::Lookup const& lookup : rows.Lookups())
+        {
+            if (lookup.Rows.empty())
+                continue;
+
+            if (!lookup.Subject || !rows.Find(lookup.Subject))
+            {
+                subjects.clear();
+                break;
+            }
+
+            subjects.push_back(lookup.Subject);
+        }
+
+        for (std::size_t const row : subjects)
+        {
+            std::string const& text = *rows.Find(row);
+            // The link the row opens with is the thing itself: words that hold it link the thing already.
+            std::size_t const close = text.compare(0, 2, "[[") == 0 ? text.find("]]") : std::string::npos;
+            bool const linked = close != std::string::npos && tidy.find(text.substr(0, close + 2)) != std::string::npos;
+            std::string shown = CollapseEcho(linkRow(text));
+            bool const standing = std::any_of(answer.Lines.begin(), answer.Lines.end(),
+                [&shown](AnswerLine const& other) { return other.Text == shown; });
+            if (linked || standing || Trimmed(shown).empty())
+                continue;
+
+            AnswerLine line;
+            line.Kind = AnswerLine::Type::Row;
+            line.Handle = row;
+            line.List = rows.ListOf(row);
+            line.Text = std::move(shown);
+            answer.Lines.push_back(std::move(line));
+            answer.Notes.emplace_back("the model named no row: the row of the one thing its lookup explained stands "
+                                      "under its words");
+        }
+
         return answer;
     }
 
@@ -1969,6 +2011,30 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             && answer.Lines[1].Text == "Bring the wand to [[npc:6546]], west of [[npc:6546]]'s Farm.",
             "the words a row writes its own place in (the name its waypoint carries) are not linked by name; a row "
             "without that waypoint is linked as before");
+    }
+
+    // Words alone about the one thing a lookup explained.
+    {
+        RowBook spell;
+        spell.BeginLookup("explain spell", "{}");
+        spell.NoteSubject("[[spell:");
+        std::string ranks = Entry(spell, "Verdict (worked out by the server): spell:15407 Mind Flay.",
+            "[[spell:15407]] ([[dim:channeled]]): Assault the target's mind.");
+        ranks += Entry(spell, "- rank 2", "[[spell:17311]]: Priest spell, level 28.");
+        spell.EndLookup(ranks, true);
+        RowBook restored;
+        restored.Load(spell.All());
+        restored.LoadMeta(nlohmann::json::parse(spell.Meta().dump()));
+        expect(spell.Lookups().front().Subject == 1 && restored.Lookups().front().Subject == 1
+            && brief("It is a Priest spell.\nIts first rank comes at level 20.\n", spell) == "own own R1"
+            && brief("[[spell:15407]] comes at level 20.\n", spell) == "own" && brief("R2\n", spell) == "R1 R2",
+            "words alone about the one thing a lookup explained get that thing's row under them, unless they link "
+            "it; a row the model lists is shown as before");
+
+        spell.BeginLookup("find items", "{}");
+        spell.EndLookup(Entry(spell, "- a", "[[item:1]]"), true);
+        expect(brief("It is a Priest spell.\n", spell) == "own",
+            "beside a lookup that gave a list, words alone show no row");
     }
 
     // From the model's text of every round to the shown text.

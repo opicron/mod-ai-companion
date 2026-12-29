@@ -211,6 +211,7 @@ public:
         bool                     Usable = true;
         bool                     OwnLists = false; // it opened its lists itself (BeginList)
         std::vector<std::size_t> Rows;          // its rows that can be used, in handle order
+        std::size_t              Subject = 0;   // the row of the one thing it explains (NoteSubject); 0: none
         Adoption                 Adopted;
     };
 
@@ -237,6 +238,11 @@ public:
     // Opens a list of the lookup that is running: the Plain rows registered from here on are its entries, a
     // Header row is its head, a Verdict or No row stands over it. Returns the list's number, counted from 1.
     std::uint16_t BeginList(ListSpec spec);
+    // The lookup that is running explains one thing, and `link` is how that thing's own row opens ("[[item:17744]]",
+    // or "[[spell:" where every row is of the one spell). When the lookup is over, the first of its rows that
+    // opens so is its Lookup::Subject: an answer that names no row at all shows it with its sentence (see
+    // ComposeAnswer). An empty link takes the word back.
+    void NoteSubject(std::string link);
 
     RowKind KindOf(std::size_t row) const;
     // Whether the kind of a row was read from marker text, not registered by its lookup.
@@ -302,6 +308,7 @@ private:
     std::uint16_t _openLookup = 0;          // the lookup that is running, counted from 1; 0: none
     std::uint16_t _openList = 0;            // the list its rows go to; 0: none
     std::vector<std::size_t> _openCuts;     // positions in _cuts of the cuts noted while it ran
+    std::string _openSubject;               // how the row of the one thing it explains opens (NoteSubject)
 };
 
 // The most entries of a pinned group that are shown; the rest is counted as "more not shown".

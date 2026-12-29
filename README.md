@@ -190,7 +190,7 @@ Then type `/ai hello` in game. That is all.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (26 read-only tools)</summary>
+<summary><b>What it can look up</b> (27 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
@@ -219,6 +219,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
 | `lookup_name` | A name with nothing that says what it is: every kind of thing that carries it (a quest, an item, an NPC, a place), or the closest names when it is misspelled. |
+| `general_knowledge` | No data: the model calls it when an answer comes from its own knowledge of the game, and the server then marks the answer as general knowledge, not this server's data. |
 | `read_guide` | Opens one of your own guide files. |
 
 </details>

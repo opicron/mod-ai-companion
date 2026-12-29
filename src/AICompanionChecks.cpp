@@ -2116,6 +2116,7 @@ std::uint16_t RowBook::BeginLookup(std::string kind, std::string arguments)
     _openLookup = static_cast<std::uint16_t>(_lookups.size());
     _openList = 0;
     _openCuts.clear();
+    _openSubject.clear();
     return _openLookup;
 }
 
@@ -2132,6 +2133,13 @@ std::uint16_t RowBook::BeginList(ListSpec spec)
     _lookups[_openLookup - 1].OwnLists = true;
     _openList = static_cast<std::uint16_t>(_lists.size());
     return _openList;
+}
+
+void RowBook::NoteSubject(std::string link)
+{
+    // Kept as the words the row opens with, not as a number: a lookup may still put its rows in another order.
+    if (_openLookup)
+        _openSubject = std::move(link);
 }
 
 std::string RowBook::EndLookup(std::string result, bool usable)
@@ -2176,9 +2184,19 @@ void RowBook::CloseLookup()
         if (_lookupOf[row - 1] == _openLookup && !_rows[row - 1].empty())
             lookup.Rows.push_back(row);
 
+    // The row of the one thing the lookup explains: the first that opens the way the lookup said (NoteSubject).
+    if (!_openSubject.empty())
+        for (std::size_t const row : lookup.Rows)
+            if (_rows[row - 1].compare(0, _openSubject.size(), _openSubject) == 0)
+            {
+                lookup.Subject = row;
+                break;
+            }
+
     _openLookup = 0;
     _openList = 0;
     _openCuts.clear();
+    _openSubject.clear();
 }
 
 std::size_t RowBook::AdoptMarkers(std::string_view result)
@@ -2599,7 +2617,7 @@ nlohmann::json RowBook::Meta() const
     nlohmann::json lookups = nlohmann::json::array();
     for (Lookup const& lookup : _lookups)
         lookups.push_back({ { "kind", lookup.Kind }, { "arguments", lookup.Arguments }, { "usable", lookup.Usable },
-            { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows },
+            { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows }, { "subject", lookup.Subject },
             { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
 
@@ -2717,6 +2735,9 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             lookup.Usable = flag(entry, "usable", true);
             lookup.OwnLists = flag(entry, "own_lists", false);
             lookup.Rows = rowsOf(field(entry, "rows"));
+            if (std::size_t const subject = number(entry, "subject"); subject <= _rows.size())
+                lookup.Subject = subject;
+
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {
                 lookup.Adopted.Verdicts = number(*counts, "verdicts");
@@ -2806,6 +2827,7 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
     _openLookup = 0;
     _openList = 0;
     _openCuts.clear();
+    _openSubject.clear();
 }
 
 // ---------------------------------------------------------------------------------------------

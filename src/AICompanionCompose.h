@@ -91,6 +91,9 @@ struct ComposedAnswer
 // 6. A row is shown once, and so is a text two rows share; two different rows about one thing both stay.
 // 7. The names in a row become links (the Link hook), but for the words the row writes its own place in: the name
 //    its waypoint carries is the name of that place, whatever else is called so.
+// 8. Words alone: when the answer has no row at all and every lookup that gave rows explained one thing
+//    (RowBook::Lookup::Subject), that thing's own row stands under the model's words, unless they link the thing.
+//    It is no pick from a list: ComposedAnswer::Lists holds nothing for it.
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
     ComposeHooks const& hooks);
 

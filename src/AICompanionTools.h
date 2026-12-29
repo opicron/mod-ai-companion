@@ -79,6 +79,10 @@ std::string ToolInstructionsFor();
 // The lookup a call runs as: a compact tool's call as the lookup underneath it, anything else as it is.
 std::string ClassicToolName(std::string const& name, std::string const& argumentsJson);
 
+// The one tool that looks nothing up: the model calls it to say that it answers from what it knows, where no
+// lookup holds the answer. The session then marks that answer as general knowledge in the server's own words.
+inline constexpr std::string_view GeneralKnowledgeTool = "general_knowledge";
+
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
 // With `rows`, list lookups register a finished line for each entry there and tag the entry with its
@@ -90,8 +94,9 @@ std::string ExecuteTool(Player* player, std::string const& name, std::string con
 // the nearest that deals with `player`; empty when the data does not say. World thread only.
 std::string QuestTurnIn(Player* player, uint32_t questId);
 
-// "Holidays running now: ... Next to start: ..." for the character sheet.
-std::string WorldEventsLine();
+// "Holidays running now: ..." for the head of the character sheet. `coming` gets "Holidays next to start: ...",
+// a line for the end of the sheet (it counts down by the day); it is left as it was when no holiday is near.
+std::string WorldEventsLine(std::string& coming);
 std::string DurabilityLine(Player* player);
 std::string ProficiencyLine(Player* player);
 

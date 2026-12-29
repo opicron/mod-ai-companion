@@ -164,7 +164,10 @@ private:
 
         for (char const* const field : { "reasoning", "reasoning_content" })
             if (auto const reasoning = delta->find(field); reasoning != delta->end() && reasoning->is_string())
+            {
+                NoteOutput(!reasoning->get_ref<std::string const&>().empty());
                 _reasoningBytes += static_cast<uint32_t>(reasoning->get_ref<std::string const&>().size());
+            }
 
         auto const content = delta->find("content");
         if (content == delta->end() || !content->is_string())
@@ -172,7 +175,16 @@ private:
 
         // Only "content" is read: reasoning a server sends in a field of its own never gets here.
         // Reasoning written into the content itself is taken out by the filter.
+        NoteOutput(!content->get_ref<std::string const&>().empty());
         Emit(_reasoning.Feed(content->get_ref<std::string const&>()));
+    }
+
+    // Remembers when the first piece the model generated arrived. A server may open the stream with an
+    // empty piece that names the role alone: that is no output yet.
+    void NoteOutput(bool any)
+    {
+        if (any && _firstOutput == std::chrono::steady_clock::time_point{})
+            _firstOutput = std::chrono::steady_clock::now();
     }
 
     void Emit(std::string const& text)
@@ -194,6 +206,13 @@ public:
     uint32_t CompletionTokens() const { return _completionTokens; }
     uint32_t ReasoningBytes() const { return _reasoningBytes; }
 
+    // Milliseconds from `since` to the first piece the model generated; zero when none arrived.
+    double FirstOutputMs(std::chrono::steady_clock::time_point since) const
+    {
+        return _firstOutput == std::chrono::steady_clock::time_point{} ? 0.0
+            : std::chrono::duration<double, std::milli>(_firstOutput - since).count();
+    }
+
 private:
 
     // A call arrives as fragments sharing an index: id and name once, arguments piecewise.
@@ -202,6 +221,7 @@ private:
         if (!call.is_object())
             return;
 
+        NoteOutput(true);
         std::size_t const index = call.value("index", std::size_t(0));
         if (index >= MaxToolCalls)
             return;
@@ -237,6 +257,7 @@ private:
     uint32_t    _cachedTokens = 0;
     uint32_t    _completionTokens = 0;
     uint32_t    _reasoningBytes = 0;
+    std::chrono::steady_clock::time_point _firstOutput{};
     ReasoningFilter _reasoning;
     std::string _content;
     std::vector<ToolCall> _toolCalls;
@@ -299,7 +320,8 @@ void Apply(Corrections const& corrections, nlohmann::json& body)
 StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
     uint32_t totalSeconds)
 {
-    auto const stopAt = std::chrono::steady_clock::now() + std::chrono::seconds(totalSeconds);
+    auto const began = std::chrono::steady_clock::now();
+    auto const stopAt = began + std::chrono::seconds(totalSeconds);
     StreamResult out;
     ParsedUrl const url = ParseHttpUrl(config.url);
     if (!url.Valid)
@@ -368,6 +390,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
             out.CachedTokens = reader.CachedTokens();
             out.CompletionTokens = reader.CompletionTokens();
             out.ReasoningBytes = reader.ReasoningBytes();
+            out.FirstTokenMs = reader.FirstOutputMs(began);
             return out;
         }
 
@@ -402,6 +425,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
         out.CachedTokens = reader.CachedTokens();
         out.CompletionTokens = reader.CompletionTokens();
         out.ReasoningBytes = reader.ReasoningBytes();
+        out.FirstTokenMs = reader.FirstOutputMs(began);
         for (ToolCall& call : reader.ToolCalls())
             if (!call.Name.empty())
                 out.ToolCalls.push_back(std::move(call));

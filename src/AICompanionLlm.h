@@ -66,6 +66,11 @@ struct StreamResult
     // How much reasoning the model sent in a field of its own, in bytes. It is not kept or shown;
     // the number tells whether the model reasoned at all.
     uint32_t ReasoningBytes = 0;
+
+    // Milliseconds from the start of the call to the first piece the model generated (reasoning, text
+    // or a lookup request): what the server spent on the prompt, apart from writing the reply. Zero
+    // when nothing arrived.
+    double FirstTokenMs = 0.0;
 };
 
 // Sends `body` (an OpenAI chat-completions request with "stream": true) and

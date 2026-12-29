@@ -393,7 +393,11 @@ std::string BuildSnapshot(Player* player)
         TalentTreeName(cls, 0), points[0], TalentTreeName(cls, 1), points[1],
         TalentTreeName(cls, 2), points[2], player->GetFreeTalentPoints());
 
-    out += WorldEventsLine();
+    // The holidays that run stand up here. The ones about to start count down by the day: they open the part
+    // that changes, where the day they change costs the model server the least.
+    std::string comingEvents;
+    out += WorldEventsLine(comingEvents);
+    tail += comingEvents;
 
     // Not Player::GetGuildName(): it dereferences a null guild for a character that has none.
     if (Guild const* guild = sGuildMgr->GetGuildById(player->GetGuildId()))
