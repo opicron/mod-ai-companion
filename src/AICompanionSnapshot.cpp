@@ -460,7 +460,9 @@ std::string BuildSnapshot(Player* player)
     }
 
     // Every quest says how it stands, and the heading says how many are finished: left to infer
-    // "not finished" from a missing note, the model looks each quest up instead.
+    // "not finished" from a missing note, the model looks each quest up instead. Who takes a finished quest and
+    // where is left to the quest lookups, and the heading says so: with the taker on each line "which of my
+    // quests can I hand in" was answered from this list, with lines the model wrote and no entry of the server.
     std::string quests;
     uint32 questCount = 0;
     uint32 readyCount = 0;
@@ -479,8 +481,7 @@ std::string BuildSnapshot(Player* player)
         if (status == QUEST_STATUS_COMPLETE)
         {
             ++readyCount;
-            std::string const taker = QuestTurnIn(player, questId);
-            state = "ready to turn in" + (taker.empty() ? std::string() : " to " + taker);
+            state = "ready to turn in";
         }
         else if (status == QUEST_STATUS_FAILED)
             state = "failed";
@@ -491,7 +492,8 @@ std::string BuildSnapshot(Player* player)
     }
 
     tail += quests.empty() ? "Quest log: empty\n"
-        : Acore::StringFormat("Quest log ({} quests, {} ready to turn in):\n", questCount,
+        : Acore::StringFormat("Quest log ({} quests, {} ready to turn in; who takes a quest and where, and what one "
+              "still needs, is not in this list: that takes a lookup):\n", questCount,
               readyCount ? std::to_string(readyCount) : std::string("none")) + quests;
 
     std::string professions;

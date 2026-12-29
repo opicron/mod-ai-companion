@@ -179,3 +179,15 @@ how do i get to scarlet monastery, the way to blackrock depths or dire maul (a d
 fastest way home, how do i get back to my inn, quickest way to where my hearthstone is set (home: the place the character's state says the hearthstone is set to) => flight_paths {"to":"Thunder Bluff"}
 show all my reputations, list every faction i have a standing with (the whole list, not the first few) => reputation {"all":true}
 show all the flight points i am missing, list every flight point here (the whole list, not the first few) => flight_paths {"all":true}
+is there a portal to stormwind, where is the portal to shattrath, which portal leads to the blasted lands (a portal to a place: the place it leads to) => flight_paths {"to":"Stormwind","portals":true}
+how many sockets does this item have, what is its socket bonus, what stats does this gem give, what does this meta gem need to work => lookup_item {"query":"Relentless Earthsiege Diamond"}
+is this a group, elite or dungeon quest, is it timed, what skill or reputation do i need to take it, why can't i take this quest, can i do this daily again today => lookup_quest {"query":"Drag and Drop"}
+how much xp or experience does this quest give, which faction does it raise and by how much, what do i get for it besides items => lookup_quest {"query":"Seek Redemption!"}
+what does a level 40 horde mage learn, which portals does an alliance mage get at 40 (the spells of another class, and a side is named) => class_spells {"class":"mage","min_level":40,"max_level":40,"for_faction":"horde"}
+where are the horde flight points in ashenvale, which flight points does the alliance have in the barrens (the flight points of a side the question names: the zone and the side) => flight_paths {"zone":"Ashenvale","for_faction":"horde"}
+what can a level 70 rogue buy with honor, arena gear for a horde warrior (honor or arena points for a class, level or side that is not mine) => find_items {"currency":"honor points","for_class":"rogue","for_level":70}
+what is in this lockbox, clam, crate or gift, what do i get when i open it (what an item holds) => lookup_item {"query":"Heavy Bronze Lockbox"}
+what can i pickpocket from this creature, what does skinning it give (what is taken from a creature besides its drops) => loot_table {"npc":"Defias Pillager"}
+how much health does this creature have, what does it cast, what abilities does it use, does it stun => lookup_npc {"query":"Mor'Ladim"}
+what is the biggest bag a vendor sells, who sells a bigger bag near me => find_nearby {"sells_kind":"bag"}
+which bag has the most slots, what is the biggest bag i can get => find_items {"category":"container"}
