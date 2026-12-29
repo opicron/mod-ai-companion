@@ -297,9 +297,9 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
-| `AICompanion.Answer` | `rows` | Who writes the answer. `rows`: the server writes the lines and the model adds one sentence. `model`: the model writes the whole answer from the lookup results, in the style `prose`; the server still makes the links and checks them. |
+| `AICompanion.Answer` | `rows` | Who writes the answer. `rows`: the server writes the lines and the model adds one sentence. `model`: the model writes the whole answer from the lookup results, in the style `prose`; the server still makes the links (every name the lookups' rows link, the longest name first) and checks them. |
 | `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 25. Leave one out to offer its lookups separately; empty offers the full list. |
-| `AICompanion.Compose` | `0` | How a complete answer is put together. `0`: by the earlier steps. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
+| `AICompanion.Compose` | `1` | How a complete answer is put together. `0`: by the earlier steps, kept for comparison. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.EvalAlsoModel` | `0` | For tests: a console question answered with rows also gets a model-written answer from the same lookups, kept beside it in the record. Never for a player's own question. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |

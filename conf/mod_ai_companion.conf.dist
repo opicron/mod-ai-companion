@@ -228,15 +228,16 @@ AICompanion.CompactTools = "me,route,nearby,find,explain"
 
 # AICompanion.Compose
 #     Description: How a complete answer of a style that works with rows is
-#                  put together. 0: by the steps in Flush, as before. 1: by
-#                  the composer (AICompanionCompose): the rows by what the
-#                  lookups registered them as, one "(N more not shown)" line
-#                  directly under each list that was cut, the model's
-#                  sentence above the rows or as the closing line under a
-#                  verdict of the server. The evaluation record holds
-#                  "row_meta" (what each row is) with either setting.
-#     Default:     0
-AICompanion.Compose = 0
+#                  put together. 1: by the composer (AICompanionCompose):
+#                  the rows by what the lookups registered them as, one
+#                  "(N more not shown)" line directly under each list that
+#                  was cut, the model's sentence above the rows or as the
+#                  closing line under a verdict of the server. 0: by the
+#                  earlier steps in Flush, kept for comparison. The
+#                  evaluation record holds "row_meta" (what each row is)
+#                  with either setting.
+#     Default:     1
+AICompanion.Compose = 1
 
 # AICompanion.EvalFile
 #     Description: File that questions asked with the console command

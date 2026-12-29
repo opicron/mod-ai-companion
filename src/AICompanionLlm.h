@@ -36,7 +36,9 @@ struct ToolCall
     std::string Arguments; // JSON text as the model produced it
     std::string Result;    // filled in by the world thread
     std::string View;      // the result as the model reads it, when it differs (see ModelView)
+    std::string Alone;     // the result as the model reads it that writes a test question's second answer alone
     bool        Usable = true; // false when the lookup could not be carried out (unknown name, bad arguments)
+    bool        Offers = false; // it missed and still registered rows: the names it offers in place of the one asked
 };
 
 struct StreamResult

@@ -19,6 +19,7 @@ constexpr std::size_t MaxNoteWords = 6; // of the model's own words behind a row
 constexpr std::size_t MinQuoteBytes = 12; // a verdict row's first part shorter than this is no quote of it
 constexpr std::size_t MaxLeadWords = 25; // a longer line in front of the list is the model thinking aloud
 constexpr std::size_t Top = 0;          // the mention of a row the server shows first, before any line of the model
+constexpr char PlaceStandIn = '\x02';   // stands where a row's place words stood while its names are made links
 constexpr std::string_view ReasoningEnd = "</think>";
 
 std::string_view Trimmed(std::string_view text)
@@ -161,6 +162,93 @@ bool Leads(RowKind kind)
     return kind == RowKind::Verdict || kind == RowKind::No;
 }
 
+// The names the waypoints of a row carry ("[[loc:15:46.1:57.1:>994 yd SE;Tabetha's Farm]]" has "Tabetha's Farm"). A
+// waypoint is not drawn, so a row writes the name of its place out again as plain words.
+std::vector<std::string_view> WaypointLabels(std::string_view row)
+{
+    std::vector<std::string_view> labels;
+    for (std::size_t at = row.find("[[loc:"); at != std::string_view::npos; at = row.find("[[loc:", at + 2))
+    {
+        std::size_t const close = row.find("]]", at);
+        if (close == std::string_view::npos)
+            break;
+
+        std::string_view const body = row.substr(at, close - at);
+        std::size_t const way = body.find(":>");
+        std::size_t const name = way == std::string_view::npos ? way : body.find(';', way);
+        if (name != std::string_view::npos && name + 1 < body.size())
+            labels.push_back(body.substr(name + 1));
+    }
+
+    return labels;
+}
+
+// A row with its names made links by `link`, but for the words it writes its own place in. Those name the place of
+// its waypoint and no other thing: linked by name they read "takes the quest in [Tabetha]'s Farm" and "[Razorfen
+// Kraul]: ..., entrance in [Razorfen Kraul]". While the links are made a stand-in that no name matches holds
+// their place.
+std::string LinkRow(std::string const& row, std::function<std::string(std::string const&)> const& link)
+{
+    if (!link)
+        return row;
+
+    std::vector<std::string_view> const places = WaypointLabels(row);
+    auto const inWord = [](char c)
+    {
+        return std::isalnum(static_cast<unsigned char>(c)) || static_cast<unsigned char>(c) >= 0x80;
+    };
+
+    std::string masked;
+    std::vector<std::string_view> taken; // the place words taken out, in the order they stood
+    for (std::size_t i = 0; i < row.size() && !places.empty();)
+    {
+        if (row.compare(i, 2, "[[") == 0)
+        {
+            std::size_t const close = row.find("]]", i);
+            std::size_t const end = close == std::string::npos ? row.size() : close + 2;
+            masked.append(row, i, end - i);
+            i = end;
+            continue;
+        }
+
+        std::string_view place;
+        if (i == 0 || !inWord(row[i - 1]))
+            for (std::string_view const label : places)
+                if (label.size() > place.size() && row.compare(i, label.size(), label) == 0
+                    && (i + label.size() == row.size() || !inWord(row[i + label.size()])))
+                    place = label;
+
+        if (place.empty())
+        {
+            masked += row[i++];
+            continue;
+        }
+
+        taken.push_back(place);
+        masked += PlaceStandIn;
+        i += place.size();
+    }
+
+    if (taken.empty())
+        return link(row);
+
+    // A stand-in is neither a name nor a marker, so the linking passes it on; were one lost all the same, the row
+    // is linked as it is.
+    std::string const linked = link(masked);
+    if (static_cast<std::size_t>(std::count(linked.begin(), linked.end(), PlaceStandIn)) != taken.size())
+        return link(row);
+
+    std::string out;
+    std::size_t next = 0;
+    for (char const c : linked)
+        if (c == PlaceStandIn)
+            out.append(taken[next++]);
+        else
+            out += c;
+
+    return out;
+}
+
 // A line of the model's own.
 struct OwnText
 {
@@ -207,6 +295,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         return answer;
 
     auto const link = [&hooks](std::string const& line) { return hooks.Link ? hooks.Link(line) : line; };
+    auto const linkRow = [&hooks](std::string const& row) { return LinkRow(row, hooks.Link); };
     auto const plain = [&hooks](std::string const& linked)
     {
         return hooks.Plain ? hooks.Plain(linked) : StyledAsWords(linked);
@@ -553,7 +642,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         if (found == wordsOf.end())
         {
             std::string const& text = *rows.Find(row);
-            found = wordsOf.emplace(row, Leads(rows.KindOf(row)) ? plain(link(text)) : text).first;
+            found = wordsOf.emplace(row, Leads(rows.KindOf(row)) ? plain(linkRow(text)) : text).first;
         }
 
         return found->second;
@@ -648,11 +737,12 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             [&blocks](BlockKey const& key) { return blocks[key].Rows.empty(); }), order.end());
     }
 
-    // A header is shown with its list: when enough of the list is, or when the model wrote its code.
+    // A header is shown with its list: when enough of the list is, or when the model wrote its code. (The head of
+    // a list read from marker text is a verdict row: it is placed with the verdicts below.)
     for (std::size_t i = 0; i < rows.Lists().size(); ++i)
     {
         RowBook::List const& list = rows.Lists()[i];
-        if (!list.Head || !rows.Find(list.Head) || onTop(list.Head))
+        if (!list.Head || rows.KindOf(list.Head) != RowKind::Header || !rows.Find(list.Head) || onTop(list.Head))
             continue;
 
         std::size_t const shown = static_cast<std::size_t>(std::count_if(list.Members.begin(), list.Members.end(),
@@ -737,6 +827,31 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         }
     }
 
+    // A verdict that only says what the entries under it are (the head of its list: "[npc] drops these.") promises
+    // entries. With none of them shown it is left out, and another verdict of that list ("its loot is for later")
+    // stands without it. Where it is the only row the answer has, it stays: the answer would have no row at all.
+    {
+        auto const heads = [&rows](std::size_t row)
+        {
+            std::uint16_t const list = rows.ListOf(row);
+            return list && rows.Lists()[list - 1].Head == row;
+        };
+        bool const others = !top.empty() || !body.empty()
+            || std::any_of(alone.begin(), alone.end(), [&heads](auto const& lone) { return !heads(lone.second); });
+        for (auto lone = alone.begin(); others && lone != alone.end();)
+        {
+            if (!heads(lone->second))
+            {
+                ++lone;
+                continue;
+            }
+
+            answer.Notes.emplace_back("the heading of a list the answer shows no entry of: left out");
+            wanted.erase(lone->second);
+            lone = alone.erase(lone);
+        }
+    }
+
     std::vector<std::size_t> sequence = top;
     {
         std::sort(alone.begin(), alone.end());
@@ -809,7 +924,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
                 text += "  " + (said.find("[[") == std::string::npos ? "[[dim:" + CleanPart(said) + "]]" : said);
         }
 
-        text = CollapseEcho(link(text));
+        text = CollapseEcho(linkRow(text));
         if (Trimmed(text).empty())
         {
             answer.Notes.emplace_back("a row came out empty when its links were made: left out");
@@ -996,7 +1111,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         if (auto const shown = shownText.find(row); shown != shownText.end())
             return shown->second;
 
-        return inAnswer.count(row) ? CollapseEcho(link(*rows.Find(row))) : std::string();
+        return inAnswer.count(row) ? CollapseEcho(linkRow(*rows.Find(row))) : std::string();
     };
 
     struct Kept
@@ -1634,6 +1749,24 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         whole.EndLookup({}, true);
         expect(whole.Certain() == std::vector<std::size_t>{ 1 } && brief("Some words.\n", whole) == "R1 S",
             "a verdict registered for the whole of the only lookup opens the answer whatever the model writes");
+
+        RowBook loot;
+        loot.BeginLookup("explain npc", "{}");
+        std::string drops = Entry(loot, "npc:9 Hero, level 80", "[[npc:9]] is level 80.");
+        drops += "What it drops:\n";
+        drops += Entry(loot, "Verdict (worked out by the server): the entries are Hero's loot; show this entry first.",
+            "[[npc:9]] (level 80) drops these.");
+        drops += Entry(loot, "Verdict (worked out by the server): its loot is for later; say that first.",
+            "[[warn:level 80, 34 above you]]  [[dim:its loot is for later]]");
+        drops += Entry(loot, "  - item:1", "[[item:1]]  [[dim:1%]]");
+        drops += Entry(loot, "  - item:2", "[[item:2]]  [[dim:2%]]");
+        loot.EndLookup(drops, true);
+        ComposedAnswer const bare = ComposeAnswer("R1\nR3\nR2\n", loot, {}, hooks);
+        expect(loot.KindOf(2) == RowKind::Verdict && loot.Lists()[1].Head == 2 && Brief(bare) == "R1 R3"
+            && bare.Notes.size() == 1 && brief("R2\nR5\n", loot) == "R2 R3 R5"
+            && brief("R4\nR5\n", loot) == "R2 R3 R4 R5" && brief("R2\n", loot) == "R2",
+            "the head of a list read from marker text is left out when the answer shows no entry of the list, and a "
+            "verdict of that list stands without it; with an entry it is shown, and so when it is the only row");
     }
 
     // What the model writes itself.
@@ -1767,6 +1900,48 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(restored.Meta() == book.Meta() && brief("R4\nR2\n", restored) == brief("R4\nR2\n", book)
             && restored.KindOf(1) == RowKind::No && restored.Lookups().size() == 2,
             "a row book written as row_meta and loaded again is the same book");
+    }
+
+    // The words a row writes its own place in.
+    {
+        // As Linkify does it: a known name outside the markers becomes its link.
+        ComposeHooks naming;
+        naming.Link = [](std::string const& line)
+        {
+            constexpr std::string_view name = "Tabetha";
+            std::string out;
+            for (std::size_t i = 0; i < line.size();)
+            {
+                if (line.compare(i, 2, "[[") == 0)
+                {
+                    std::size_t const end = std::min(line.find("]]", i), line.size() - 2) + 2;
+                    out.append(line, i, end - i);
+                    i = end;
+                }
+                else if (line.compare(i, name.size(), name) == 0)
+                {
+                    out += "[[npc:6546]]";
+                    i += name.size();
+                }
+                else
+                    out += line[i++];
+            }
+
+            return out;
+        };
+
+        RowBook book;
+        book.BeginLookup("explain quest", "{}");
+        std::string const taker =
+            "[[npc:6546]] [[loc:15:46.1:57.1:>994 yd SE;Tabetha's Farm]]takes the quest in Tabetha's Farm.";
+        std::string result = Entry(book, "- taker", taker);
+        result += Entry(book, "- text", "Bring the wand to Tabetha, west of Tabetha's Farm.");
+        book.EndLookup(result, true);
+        ComposedAnswer const answer = ComposeAnswer("R1\nR2\n", book, {}, naming);
+        expect(answer.Lines.size() == 2 && answer.Lines[0].Text == taker
+            && answer.Lines[1].Text == "Bring the wand to [[npc:6546]], west of [[npc:6546]]'s Farm.",
+            "the words a row writes its own place in (the name its waypoint carries) are not linked by name; a row "
+            "without that waypoint is linked as before");
     }
 
     // From the model's text of every round to the shown text.

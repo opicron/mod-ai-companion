@@ -70,7 +70,7 @@ void LoadConfig()
     std::string const answer = sConfigMgr->GetOption<std::string>("AICompanion.Answer", "rows");
     c.answerByModel   = answer == "model";
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
-    c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", false);
+    c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", true);
     c.evalFile        = sConfigMgr->GetOption<std::string>("AICompanion.EvalFile", "");
     c.evalAlsoModel   = sConfigMgr->GetOption<bool>("AICompanion.EvalAlsoModel", false);
     c.travelEnabled   = sConfigMgr->GetOption<bool>("AICompanion.Travel.Enable", false);

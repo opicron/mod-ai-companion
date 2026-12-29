@@ -2204,6 +2204,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
     {
         std::vector<std::size_t> Leads;
         std::vector<std::size_t> Others;
+        std::size_t              Head = 0; // the verdict row marked as the head of its entries
         bool                     Headed = false;
     };
     std::vector<Section> sections(1);
@@ -2263,6 +2264,9 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
             case RowKind::Verdict:
                 sections.back().Leads.push_back(row);
                 plainBefore[row] = all.size();
+                if (line.find(HeadMark) != std::string_view::npos)
+                    sections.back().Head = row;
+
                 break;
             case RowKind::Header:
                 break;
@@ -2282,6 +2286,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
 
             List list;
             list.Lookup = number;
+            list.Head = section.Head;
             list.Members = section.Others;
             std::sort(list.Members.begin(), list.Members.end());
             _lists.push_back(std::move(list));
@@ -3348,15 +3353,210 @@ std::string WrapBareIds(std::string const& text)
     return out;
 }
 
-std::string CodelessView(std::string_view result)
+namespace
 {
+// A place marker's parts: "loc:<zone>:<x>:<y>", and behind that the name a row gives the place. A waypoint
+// ("loc:440:51.0:29.3:>2706 yd S;Gadgetzan") says how far the place is, then the name of the area.
+struct PlaceMarker
+{
+    std::string_view Spot;  // "loc:440:51.0:29.3"
+    std::string_view Label; // the name; empty when the marker gives none
+    bool Labelled = false;  // something stands behind the coordinates
+    bool Waypoint = false;
+    bool OnMap = false;     // inside a dungeon a waypoint has no place on a zone map: 0, 0
+};
+
+bool ReadPlace(std::string_view body, PlaceMarker& place)
+{
+    place = PlaceMarker();
+    if (!StartsWith(body, "loc:"))
+        return false;
+
+    std::size_t const zoneEnd = body.find(':', 4);
+    std::size_t const xEnd = zoneEnd == std::string_view::npos ? zoneEnd : body.find(':', zoneEnd + 1);
+    if (xEnd == std::string_view::npos)
+        return false;
+
+    std::size_t const yEnd = body.find(':', xEnd + 1);
+    std::string_view const x = body.substr(zoneEnd + 1, xEnd - zoneEnd - 1);
+    std::string_view const y = body.substr(xEnd + 1, yEnd == std::string_view::npos ? yEnd : yEnd - xEnd - 1);
+    auto const number = [](std::string_view text)
+    {
+        return !text.empty() && text.find_first_not_of("0123456789.") == std::string_view::npos;
+    };
+
+    if (!IsNumber(body.substr(4, zoneEnd - 4)) || !number(x) || !number(y))
+        return false;
+
+    place.Spot = body.substr(0, yEnd);
+    place.OnMap = x.find_first_of("123456789") != std::string_view::npos
+        || y.find_first_of("123456789") != std::string_view::npos;
+    if (yEnd == std::string_view::npos)
+        return true;
+
+    place.Labelled = true;
+    place.Label = Trimmed(body.substr(yEnd + 1));
+    if (StartsWith(place.Label, ">"))
+    {
+        place.Waypoint = true;
+        std::size_t const area = place.Label.find(';');
+        place.Label = area == std::string_view::npos ? std::string_view() : Trimmed(place.Label.substr(area + 1));
+    }
+
+    return true;
+}
+
+// A row for a reader that sees no links: a place the row labels stands in it by its name, in the square
+// brackets a row's plain words put around a link ("[[loc:15:42.9:72.4:Mudsprocket]]" reads "[Mudsprocket]").
+// A waypoint is what a click on the row's own link does and stays for `plain` to drop; in a row that links
+// no such thing it is the place itself.
+std::string NamedPlaces(std::string const& row)
+{
+    bool linksThing = false;
+    for (char const* thing : { "[[npc:", "[[object:", "[[dungeon:", "[[quest:" })
+        linksThing = linksThing || row.find(thing) != std::string::npos;
+
     std::string out;
+    for (std::size_t i = 0; i < row.size();)
+    {
+        std::size_t const close = row.compare(i, 6, "[[loc:") == 0 ? MarkerEnd(row, i) : std::string::npos;
+        if (close == std::string::npos)
+        {
+            out += row[i++];
+            continue;
+        }
+
+        PlaceMarker place;
+        if (ReadPlace(std::string_view(row).substr(i + 2, close - i - 2), place) && !place.Label.empty()
+            && !(place.Waypoint && (linksThing || !place.OnMap)))
+        {
+            // A waypoint is written right behind the word before it.
+            if (place.Waypoint && !out.empty() && out.back() != ' ')
+                out += ' ';
+
+            out += "[" + std::string(place.Label) + "]";
+        }
+        else
+            out.append(row, i, close + 2 - i);
+
+        i = close + 2;
+    }
+
+    return out;
+}
+
+// The note KeepTopRows writes under a list it cut, for a reader that sees no codes: the server's count of the
+// entries. `picked` is how many entries of the result have a row, and so open with the row's words. `counted` is
+// how many more the server counts behind those, the number a row answer shows as "(N more not shown)": a lookup
+// that wrote only the first of its entries counts more of them than its text has lines. 0 when the server kept
+// no count: the lines are counted then.
+std::string CountNote(std::string const& note, std::size_t picked, std::size_t counted)
+{
+    auto const numberBefore = [&note](std::size_t end)
+    {
+        std::size_t number = 0;
+        std::size_t digits = end;
+        while (digits && IsDigit(note[digits - 1]))
+            --digits;
+
+        for (; digits < end; ++digits)
+            number = number * 10 + static_cast<std::size_t>(note[digits] - '0');
+
+        return number;
+    };
+
+    std::size_t const plainLines = numberBefore(note.find(CutNote));
+    std::size_t const unlisted = note.find(UnlistedNote) == std::string::npos ? 0
+                                                                              : numberBefore(note.find(UnlistedNote));
+    std::size_t const more = counted ? counted : plainLines + unlisted;
+    // A plain line past the count is an entry of another kind, which a lookup lists behind the ones it counts.
+    std::size_t const above = std::min(plainLines, more);
+    return "(Counted by the server: " + std::to_string(picked + more) + " entries in all; "
+        + std::to_string(picked) + " of them open with the server's line for the player, " + std::to_string(above)
+        + " more are plain lines" + (note.find("they rank lower") != std::string::npos ? ", which rank lower" : "")
+        + (more > above ? ", and " + std::to_string(more - above) + " are not listed here" : std::string()) + ".)";
+}
+
+// The row of an entry in front of the entry's own line: "<the row in plain words>. Also: <the line>". The
+// line keeps its indent and its bullet, a verdict line its opening words up to the colon.
+std::string WithRowWords(std::string const& line, std::string const& shows)
+{
+    std::size_t text = std::min(line.find_first_not_of(' '), line.size());
+    std::string out;
+    if (IsVerdictLine(line))
+    {
+        std::size_t const colon = line.find(':', text + VerdictPrefix.size());
+        text = colon == std::string::npos ? line.size() : colon + 1;
+        out = line.substr(0, text) + (colon == std::string::npos ? ": " : " ");
+    }
+    else
+    {
+        if (line.compare(text, 2, "- ") == 0)
+            text += 2;
+
+        out = line.substr(0, text);
+    }
+
+    out += shows;
+    if (std::string_view(".!?:").find(shows.back()) == std::string_view::npos)
+        out += '.';
+
+    std::string_view const own = Trimmed(std::string_view(line).substr(text));
+    return own.empty() ? out : out + " Also: " + std::string(own);
+}
+}
+
+std::string CodelessView(std::string_view result, RowBook const* rows,
+    std::function<std::string(std::string const& row)> const& plain)
+{
+    // The row an entry's line carries the code of: as the readers before it, the last code on the line.
+    auto const rowOf = [rows](std::string_view line, std::size_t& number) -> std::string const*
+    {
+        std::size_t const tag = line.rfind(RowTag);
+        std::size_t length = 0;
+        return rows && tag != std::string_view::npos && ReadHandle(line.substr(tag + RowTag.size()), number, length)
+            ? rows->Find(number) : nullptr;
+    };
+
+    std::string out;
+    std::vector<std::size_t> picked; // the entries with a row above the present line, since the last count
     for (std::size_t start = 0; start < result.size();)
     {
         std::size_t const end = std::min(result.find('\n', start), result.size());
         std::string line(result.substr(start, end - start));
         bool const lineBreak = end < result.size();
         start = end + 1;
+
+        // Beside the rows' words the note stays, as the server's count: the model then need not count entries.
+        if (rows && line.find(CutNote) != std::string::npos)
+        {
+            // What the server itself counted behind those entries, where it kept a count of their lists.
+            std::size_t counted = 0;
+            for (RowBook::Cut const& cut : rows->Cuts())
+                if (std::find_first_of(cut.Kept.begin(), cut.Kept.end(), picked.begin(), picked.end())
+                    != cut.Kept.end())
+                    counted += cut.Hidden;
+
+            out += CountNote(line, picked.size(), counted);
+            picked.clear();
+            if (lineBreak)
+                out += '\n';
+
+            continue;
+        }
+
+        // The row as the player reads it, its parts set apart.
+        std::string shows;
+        std::size_t number = 0;
+        if (std::string const* row = rowOf(line, number))
+        {
+            if (!IsVerdictLine(line))
+                picked.push_back(number);
+
+            shows = plain ? std::string(Trimmed(plain(NamedPlaces(*row)))) : std::string();
+            for (std::size_t at = shows.find("  "); at != std::string::npos; at = shows.find("  ", at + 3))
+                shows.replace(at, 2, " | ");
+        }
 
         // The note under a cut list speaks of codes. What it says beside that is how many entries the text
         // does not hold; when it holds them all, nothing.
@@ -3397,6 +3597,9 @@ std::string CodelessView(std::string_view result)
         if (std::size_t const no = line.find(SaysNoMark); no != std::string::npos)
             line.erase(no, SaysNoMark.size() + (line.compare(no + SaysNoMark.size(), 1, " ") == 0 ? 1 : 0));
 
+        if (!shows.empty())
+            line = WithRowWords(line, shows);
+
         out += line;
         if (lineBreak)
             out += '\n';
@@ -3424,6 +3627,518 @@ std::string CutAtLine(std::string text, std::size_t maxBytes)
 
     text.resize(cut);
     return text;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The link list of a question: an answer the model wrote alone is run through it
+// ---------------------------------------------------------------------------------------------
+
+namespace
+{
+constexpr std::size_t MaxTargetsBytes = 400;  // the things kept under one name of a link list: about twenty
+constexpr std::size_t MinPlaceNameBytes = 4;  // a shorter label of a place is too likely an ordinary word
+constexpr std::size_t MaxLabelBytes = 38;     // of a place link: with zone and coordinates it has to fit in a marker
+constexpr std::uint64_t MaxCopper = 0x7FFFFFFF;
+constexpr std::array<std::string_view, 6> ThingKinds = { "item", "quest", "npc", "dungeon", "object", "spell" };
+
+// How long the kind and id of a thing are that start at `at` ("object:176404"); 0 when none does.
+std::size_t ThingIdLength(std::string_view text, std::size_t at)
+{
+    for (std::string_view const kind : ThingKinds)
+    {
+        if (text.compare(at, kind.size(), kind) != 0 || at + kind.size() >= text.size()
+            || text[at + kind.size()] != ':')
+            continue;
+
+        std::size_t end = at + kind.size() + 1;
+        while (end < text.size() && IsDigit(text[end]))
+            ++end;
+
+        return end > at + kind.size() + 1 ? end - at : 0;
+    }
+
+    return 0;
+}
+
+// Whether the things of one name ("quest:2768|item:8548") include `target`.
+bool HoldsTarget(std::string_view targets, std::string_view target)
+{
+    for (std::size_t start = 0; start <= targets.size();)
+    {
+        std::size_t const stop = std::min(targets.find('|', start), targets.size());
+        if (targets.substr(start, stop - start) == target)
+            return true;
+
+        start = stop + 1;
+    }
+
+    return false;
+}
+
+// The longest name of the list that stands at `at` as whole words, and how much of the text it takes: one
+// letter more for a plural "s" the name lacks, except for a quest, a place and a character, which are matched
+// as written. With `own`, only a name of that thing counts.
+std::map<std::string, std::string>::const_iterator ListedNameAt(std::string_view text, std::size_t at,
+    std::map<std::string, std::string> const& names, std::size_t& length, std::string_view own = {})
+{
+    auto best = names.end();
+    length = 0;
+    if (at >= text.size())
+        return best;
+
+    // The names that open with this letter stand together in the list.
+    for (auto name = names.lower_bound(std::string(1, text[at])); name != names.end() && name->first[0] == text[at];
+         ++name)
+    {
+        if (!own.empty() && !HoldsTarget(name->second, own))
+            continue;
+
+        bool const plural = !StartsWith(name->second, "quest:") && !StartsWith(name->second, "member:")
+            && !StartsWith(name->second, "loc:");
+        std::size_t const matched = NameLengthAt(text, at, name->first, plural);
+        if (matched > length)
+        {
+            best = name;
+            length = matched;
+        }
+    }
+
+    return best;
+}
+
+// How much of a listed name that stands in the text the link of `target` shows. A thing is listed under its name,
+// and under a label with a bracket as well where several share the name ("Fireball (Rank 3)" beside "Fireball"),
+// so that the rank that is written is the rank linked. The link shows the name alone: the bracket stays in the
+// text, as a row has it, or two ranks of one spell read the same.
+std::size_t LinkedLength(std::map<std::string, std::string>::const_iterator name, std::size_t length,
+    std::map<std::string, std::string> const& names, std::string_view target)
+{
+    std::size_t const open = name->first.rfind(" (");
+    if (open == std::string::npos || name->first.back() != ')')
+        return length;
+
+    auto const alone = names.find(name->first.substr(0, open));
+    return alone != names.end() && HoldsTarget(alone->second, target) ? open : length;
+}
+
+// A thing's own name behind its id ("object:176404 Mailbox", also "- Mailbox", ": Mailbox", "(Mailbox)" and in
+// quotes): where the text goes on behind it, or npos when its name does not stand there. `plain` is set when
+// the name opens a bracket or quotes that say more ("(Mailbox, 40 yards north)"): it is that thing's name all
+// the same, and is not linked as another thing of the same name.
+std::size_t PastOwnName(std::string_view text, std::size_t from, std::string_view target,
+    std::map<std::string, std::string> const& names, bool& plain)
+{
+    plain = false;
+    std::size_t at = std::min(text.find_first_not_of(' ', from), text.size());
+    char const opener = at < text.size() && std::string_view("(\"-:").find(text[at]) != std::string_view::npos
+        ? text[at] : '\0';
+    if (opener)
+        at = std::min(text.find_first_not_of(' ', at + 1), text.size());
+
+    std::size_t length = 0;
+    auto const name = ListedNameAt(text, at, names, length, target);
+    if (name == names.end())
+        return std::string_view::npos;
+
+    if (opener != '(' && opener != '"')
+        return at + LinkedLength(name, length, names, target);
+
+    std::size_t const end = at + length;
+    if (end < text.size() && text[end] == (opener == '(' ? ')' : '"'))
+        return end + 1;
+
+    plain = true;
+    return end;
+}
+
+// Where the text goes on behind a place marker without a name ("[[loc:440:51.0:29.3]]") that follows `from`
+// after spaces only; npos when none stands there. `spot` receives what the marker holds.
+std::size_t PastBarePlace(std::string_view text, std::size_t from, std::string_view& spot)
+{
+    std::size_t const at = text.find_first_not_of(' ', from);
+    if (at == std::string_view::npos || text.compare(at, 6, "[[loc:") != 0)
+        return std::string_view::npos;
+
+    std::size_t const close = MarkerEnd(text, at);
+    PlaceMarker place;
+    if (close == std::string_view::npos || !ReadPlace(text.substr(at + 2, close - at - 2), place) || place.Labelled)
+        return std::string_view::npos;
+
+    spot = place.Spot;
+    return close + 2;
+}
+
+// How long an amount of money written coin by coin is that starts at `at` ("0g 12s 60c", "2g 40s", "12s 60c"),
+// and what it comes to in copper. 0 when none starts there, for nothing at all ("0g 0s 0c"), and for one coin
+// alone: "30s" may be seconds.
+std::size_t MoneyLength(std::string_view text, std::size_t at, std::uint64_t& copper)
+{
+    constexpr std::string_view coins = "gsc";
+    constexpr std::array<std::uint64_t, 3> worth = { 10000, 100, 1 };
+    copper = 0;
+    std::size_t parts = 0;
+    std::size_t end = at;
+    for (std::size_t from = at, next = 0; next < coins.size();)
+    {
+        std::size_t digits = from;
+        std::uint64_t amount = 0;
+        while (digits < text.size() && IsDigit(text[digits]) && digits - from < 7)
+            amount = amount * 10 + static_cast<std::uint64_t>(text[digits++] - '0');
+
+        // The coin's letter ends its word, and the coins stand in their order.
+        std::size_t const coin = digits > from && digits < text.size() ? coins.find(text[digits], next)
+                                                                       : std::string_view::npos;
+        if (coin == std::string_view::npos || (digits + 1 < text.size() && IsWord(text[digits + 1])))
+            break;
+
+        copper += amount * worth[coin];
+        ++parts;
+        end = digits + 1;
+        next = coin + 1;
+        if (end >= text.size() || text[end] != ' ')
+            break;
+
+        from = end + 1;
+    }
+
+    return parts >= 2 && copper && copper <= MaxCopper ? end - at : 0;
+}
+}
+
+void AddLinkName(std::map<std::string, std::string>& names, std::string const& name, std::string_view target)
+{
+    if (name.empty() || target.empty())
+        return;
+
+    auto const [known, added] = names.emplace(name, target);
+    if (!added && known->second.size() < MaxTargetsBytes && !HoldsTarget(known->second, target))
+        known->second += "|" + std::string(target);
+}
+
+void MergeLinkNames(std::map<std::string, std::string>& names, std::map<std::string, std::string> const& more)
+{
+    for (auto const& [name, targets] : more)
+        for (std::size_t start = 0; start <= targets.size();)
+        {
+            std::size_t const stop = std::min(targets.find('|', start), targets.size());
+            AddLinkName(names, name, std::string_view(targets).substr(start, stop - start));
+            start = stop + 1;
+        }
+}
+
+void CollectLinkTargets(std::string_view text, LinkNameOf const& nameOf, std::map<std::string, std::string>& names,
+    std::size_t max)
+{
+    auto const add = [&names, max](std::string const& name, std::string_view target)
+    {
+        // A "|" would be read as the end of the thing, a bracket as the end of its marker.
+        if (name.find_first_of("[]|\n") == std::string::npos && (names.size() < max || names.count(name)))
+            AddLinkName(names, name, target);
+    };
+
+    // Kind by kind, as CollectLinkNames reads a text: the thing a name stands for first is the same for both.
+    for (std::string_view const kind : ThingKinds)
+        for (std::size_t at = text.find(kind); at != std::string_view::npos; at = text.find(kind, at + 1))
+            if (std::size_t const length = at && IsWord(text[at - 1]) ? 0 : ThingIdLength(text, at))
+                add(nameOf(text.substr(at, length)), text.substr(at, length));
+
+    // The places a row labels. A place called "Zone (Sub-zone)" is found under the sub-zone's name as well.
+    for (std::size_t at = text.find("[[loc:"); at != std::string_view::npos; at = text.find("[[loc:", at + 2))
+    {
+        std::size_t const close = MarkerEnd(text, at);
+        PlaceMarker place;
+        if (close == std::string_view::npos || !ReadPlace(text.substr(at + 2, close - at - 2), place)
+            || !place.OnMap || place.Label.size() < MinPlaceNameBytes)
+            continue;
+
+        std::string const label(place.Label);
+        add(label, std::string(place.Spot) + ":" + label);
+        if (std::size_t const open = label.find(" ("); open != std::string::npos && label.back() == ')'
+            && label.size() - open - 3 >= MinPlaceNameBytes)
+        {
+            std::string const inner = label.substr(open + 2, label.size() - open - 3);
+            add(inner, std::string(place.Spot) + ":" + inner);
+        }
+    }
+}
+
+void CollectRowLinks(std::string_view result, RowBook const& rows, LinkNameOf const& nameOf,
+    std::map<std::string, std::string>& names, std::size_t max)
+{
+    for (std::size_t tag = result.find(RowTag); tag != std::string_view::npos; tag = result.find(RowTag, tag + 1))
+    {
+        std::size_t number = 0;
+        std::size_t length = 0;
+        if (!ReadHandle(result.substr(tag + RowTag.size()), number, length))
+            continue;
+
+        if (std::string const* row = rows.Find(number))
+            CollectLinkTargets(*row, nameOf, names, max);
+    }
+}
+
+std::size_t LongestNameWords(std::map<std::string, std::string> const& names)
+{
+    std::size_t longest = 0;
+    for (auto const& entry : names)
+        longest = std::max(longest,
+            static_cast<std::size_t>(std::count(entry.first.begin(), entry.first.end(), ' ')) + 1);
+
+    return longest;
+}
+
+std::string LinkListed(std::string_view text, std::map<std::string, std::string> const& names)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        bool const wordStart = i == 0 || !IsWord(text[i - 1]);
+
+        // The kind and id of a thing, in a marker or bare: with the thing's own name behind it the two are
+        // one link.
+        std::string_view id;
+        std::size_t idEnd = 0;
+        if (text.compare(i, 2, "[[") == 0)
+        {
+            std::size_t const close = MarkerEnd(text, i);
+            std::string_view const body = close == std::string_view::npos ? std::string_view()
+                                                                          : text.substr(i + 2, close - i - 2);
+            if (body.empty() || ThingIdLength(body, 0) != body.size())
+            {
+                // Any other marker is copied as it stands; brackets that do not close are just text.
+                std::size_t const end = close == std::string_view::npos ? i + 2 : close + 2;
+                out.append(text.substr(i, end - i));
+                i = end;
+                continue;
+            }
+
+            id = body;
+            idEnd = close + 2;
+        }
+        else if (wordStart && !(i >= 2 && text.compare(i - 2, 2, "[[") == 0))
+        {
+            id = text.substr(i, ThingIdLength(text, i));
+            idEnd = i + id.size();
+        }
+
+        if (!id.empty())
+        {
+            bool plain = false;
+            std::size_t const past = PastOwnName(text, idEnd, id, names, plain);
+            if (past != std::string_view::npos && !plain)
+            {
+                out += "[[" + std::string(id) + "]]";
+                i = past;
+                continue;
+            }
+
+            // "(Mailbox, 4105 yards north)": the link shows the name, the bracket keeps what it says beyond it.
+            // Left in, the name goes later as a repeat of its link and takes the "(" with it: a ")" alone is left.
+            if (plain && text[text.find_first_not_of(' ', idEnd)] == '(')
+            {
+                out += "[[" + std::string(id) + "]] (";
+                i = std::min(text.find_first_not_of(", ", past), text.size());
+                continue;
+            }
+
+            std::size_t const end = past == std::string_view::npos ? idEnd : past;
+            out.append(text.substr(i, end - i));
+            i = end;
+            continue;
+        }
+
+        // "1,200g 5s": the digits behind a comma or a point are the end of a number, not an amount of their own.
+        if (wordStart && IsDigit(text[i])
+            && !(i >= 2 && (text[i - 1] == ',' || text[i - 1] == '.') && IsDigit(text[i - 2])))
+        {
+            std::uint64_t copper = 0;
+            if (std::size_t const length = MoneyLength(text, i, copper))
+            {
+                out += "[[money:" + std::to_string(copper) + "]]";
+                i += length;
+                continue;
+            }
+        }
+
+        std::size_t length = 0;
+        auto const name = wordStart ? ListedNameAt(text, i, names, length) : names.end();
+
+        // A name that is only the tail of a longer one the model wrote is not that thing.
+        if (name == names.end() || IsTailOfLongerName(text, i))
+        {
+            out += text[i++];
+            continue;
+        }
+
+        // "Tanaris (Gadgetzan) [[loc:440:51.0:29.3]]" is how a lookup writes a place: the name in the bracket in
+        // front of a marker belongs to the name of that marker's place and stays as written. So does a name with
+        // a bracket of its own that ends such a bracket: as a marker it would be taken for the place's name.
+        std::size_t end = i + length;
+        std::string_view spot;
+        if (end < text.size() && text[end] == ')'
+            && ((i && text[i - 1] == '(') || name->first.find(" (") != std::string::npos)
+            && PastBarePlace(text, end + 1, spot) != std::string_view::npos)
+        {
+            out.append(text.substr(i, length));
+            i = end;
+            continue;
+        }
+
+        // Which of the things of that name is meant. Of a label with a bracket ("Fireball (Rank 3)") the link
+        // shows the name alone: the bracket stays.
+        std::string link(ChooseLinkTarget(text, i, end, name->second));
+        length = LinkedLength(name, length, names, link);
+        end = i + length;
+
+        // "[Bows]", as a row's plain words write a link: the brackets go. A single "[" in front goes without its
+        // partner too: it would run into the brackets of the marker.
+        bool const opened = i && text[i - 1] == '[' && !(i >= 2 && text[i - 2] == '[');
+        bool const bracketed = opened && end < text.size() && text[end] == ']'
+            && !(end + 1 < text.size() && text[end + 1] == ']');
+        std::size_t const behind = end + (bracketed ? 1 : 0);
+
+        // "[Fireball] (Rank 3)", as a row's plain words write it: of the things of the name, the first one that
+        // is listed under that label.
+        if (std::size_t const close = text.compare(behind, 2, " (") == 0 ? text.find_first_of(")\n", behind)
+                                                                         : std::string_view::npos;
+            close != std::string_view::npos && text[close] == ')')
+        {
+            auto const labelled = names.find(name->first + std::string(text.substr(behind, close + 1 - behind)));
+            std::string_view const first = labelled == names.end() ? std::string_view()
+                : std::string_view(labelled->second).substr(0, labelled->second.find('|'));
+            if (!first.empty() && HoldsTarget(name->second, first))
+                link = std::string(first);
+        }
+
+        // A place's name in front of a capitalised word only begins a longer name: "Orgrimmar Grunt" is no
+        // mention of the city.
+        if (StartsWith(link, "loc:") && end + 2 < text.size() && text[end] == ' '
+            && std::isupper(static_cast<unsigned char>(text[end + 1]))
+            && std::islower(static_cast<unsigned char>(text[end + 2])))
+        {
+            out.append(text.substr(i, length));
+            i = end;
+            continue;
+        }
+
+        std::size_t next = behind;
+        if (StartsWith(link, "loc:"))
+        {
+            // A place's name in front of a marker, with or without a bracket of its own behind it ("Tanaris
+            // (Gadgetzan)"): the marker's place, under the name as it is written.
+            std::size_t labelEnd = end;
+            if (!bracketed && text.compare(end, 2, " (") == 0)
+                if (std::size_t const close = text.find_first_of(")[\n", end); close != std::string_view::npos
+                    && text[close] == ')')
+                    labelEnd = close + 1;
+
+            std::size_t past = PastBarePlace(text, labelEnd == end ? behind : labelEnd, spot);
+            if (past == std::string_view::npos && labelEnd != end)
+            {
+                labelEnd = end;
+                past = PastBarePlace(text, behind, spot);
+            }
+
+            if (past != std::string_view::npos)
+            {
+                link = std::string(spot) + ":";
+                for (char const c : text.substr(i, std::min(labelEnd - i, MaxLabelBytes)))
+                    if (c != ':' && c != '[' && c != ']' && c != '^' && c != '|')
+                        link += c;
+
+                next = past;
+            }
+        }
+
+        if (opened && !out.empty() && out.back() == '[')
+            out.pop_back();
+
+        out += "[[" + link + "]]";
+        i = next;
+    }
+
+    return out;
+}
+
+std::size_t OpenMarkerStart(std::string_view text)
+{
+    for (std::size_t at = text.find("[["); at != std::string_view::npos;)
+    {
+        std::size_t const close = MarkerEnd(text, at);
+        if (close != std::string_view::npos)
+        {
+            at = text.find("[[", close + 2);
+            continue;
+        }
+
+        // Not closed: it still may be, unless its line is over or it is longer than a marker can be.
+        if (text.find('\n', at) == std::string_view::npos && text.size() - at <= MaxMarkerBytes)
+            return at;
+
+        at = text.find("[[", at + 2);
+    }
+
+    return !text.empty() && text.back() == '[' ? text.size() - 1 : text.size();
+}
+
+std::size_t SettledLength(std::string_view line, std::size_t words, std::vector<std::string> const& longNames)
+{
+    // A name with more words than are held back, begun at the end of the line: all that follows its beginning is
+    // one word that is still being written, together with the word the name begins in.
+    if (std::size_t const begun = UnfinishedNameStart(line, longNames); begun < line.size())
+        return SettledLength(std::string(line.substr(0, begun)) + "x", words);
+
+    // Where each word starts. A marker belongs to the word it stands in, the spaces inside it included, and so
+    // does what stands in round brackets: "Icecrown Citadel (Putricide's Laboratory of Alchemical Horrors and
+    // Fun) [[loc:...]]" is a place and its marker, however many words the bracket holds.
+    std::vector<std::size_t> starts;
+    bool finished = true; // the last word has a space behind it
+    std::size_t open = 0; // round brackets that are open
+    for (std::size_t at = 0; at < line.size();)
+    {
+        if ((line[at] == ' ' && !open) || line[at] == '\n')
+        {
+            finished = true;
+            open = 0;
+            ++at;
+            continue;
+        }
+
+        if (finished)
+            starts.push_back(at);
+
+        finished = false;
+        std::size_t const close = line.compare(at, 2, "[[") == 0 ? MarkerEnd(line, at) : std::string_view::npos;
+        if (close == std::string_view::npos && line[at] == '(')
+            ++open;
+        else if (close == std::string_view::npos && line[at] == ')' && open)
+            --open;
+
+        at = close == std::string_view::npos ? at + 1 : close + 2;
+    }
+
+    // The word still being written is held with the finished ones in front of it.
+    std::size_t const held = words + (finished ? 0 : 1);
+    return starts.size() > held ? starts[starts.size() - held] : 0;
+}
+
+std::size_t UnfinishedNameStart(std::string_view line, std::vector<std::string> const& names)
+{
+    std::size_t start = line.size();
+    for (std::string const& name : names)
+        for (std::size_t length = std::min(line.size(), name.empty() ? 0 : name.size() - 1); length; --length)
+        {
+            // The longest beginning of the name that the line ends in. What stands in front of it is not asked:
+            // in the line with its links made a word may stand there that was a marker when the name was matched.
+            std::size_t const at = line.size() - length;
+            if (line.compare(at, length, name, 0, length) != 0)
+                continue;
+
+            start = std::min(start, at);
+            break;
+        }
+
+    return start;
 }
 
 std::string LineTidier::Apply(std::string_view text)
@@ -3500,6 +4215,54 @@ std::string LineTidier::Finish(std::size_t more)
     std::size_t const dropped = _dropped + more;
     _dropped = 0;
     return dropped ? "(" + std::to_string(dropped) + " more not shown)\n" : std::string();
+}
+
+LineTidier::Start LineTidier::Starts(std::string_view begun) const
+{
+    std::string_view trimmed = Trimmed(begun);
+    if (trimmed.empty() || trimmed == "-" || trimmed == "*" || trimmed == "[")
+        return Start::Open;
+
+    // A bullet goes when a link follows it.
+    if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' ')
+    {
+        std::string_view const rest = Trimmed(trimmed.substr(2));
+        if (rest == "[")
+            return Start::Open;
+
+        if (StartsWith(rest, "[["))
+            trimmed = rest;
+    }
+
+    if (StartsWith(trimmed, "[["))
+    {
+        std::size_t const close = MarkerEnd(trimmed, 0);
+        if (close == std::string_view::npos && trimmed.size() <= MaxMarkerBytes)
+            return Start::Open;
+
+        // What stands behind the first link says whether the line is an entry (see Apply).
+        std::string_view const after = close == std::string_view::npos ? trimmed : Trimmed(trimmed.substr(close + 2));
+        if (after.empty() || after == "[")
+            return Start::Open;
+
+        if (close != std::string_view::npos && (after.front() == '-' || StartsWith(after, "[[")))
+        {
+            // An entry that opens with a place is known by its whole line.
+            if (StartsWith(trimmed, "[[loc:"))
+                return Start::Open;
+
+            if (std::find(_seen.begin(), _seen.end(), std::string(trimmed.substr(0, close + 2))) != _seen.end()
+                || _entries >= _max)
+                return Start::Dropped;
+        }
+    }
+
+    // The same line as the one before it is said once: open while this one may still become that line. And
+    // after an entry a sentence is set apart by a blank line, a row is not: which it is, the whole line says.
+    if ((!_lastLine.empty() && StartsWith(_lastLine, trimmed)) || (_lastRow && _blank == 0))
+        return Start::Open;
+
+    return Start::Shown;
 }
 
 std::vector<std::string> RunSelfTests(std::size_t& passed)
@@ -4026,6 +4789,285 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(UnlabelPlaces("[[npc:1]]  [[loc:440:58.9:53.0:The Noxious Lair]]  x [[loc:1:2.0:3.0]]")
         == "[[npc:1]]  [[dim:The Noxious Lair]]  [[loc:440:58.9:53.0]]  x [[loc:1:2.0:3.0]]",
         "a labelled place becomes a name and a plain place link for an older addon");
+
+    // The link list of a question, and an answer the model wrote alone run through it.
+    {
+        auto const nameOf = [](std::string_view target)
+        {
+            static constexpr std::array<std::pair<std::string_view, std::string_view>, 13> shown = { {
+                { "spell:264", "Bows" }, { "spell:1180", "Daggers" }, { "spell:15590", "Fist Weapons" },
+                { "spell:196", "One-Handed Axes" }, { "spell:2567", "Thrown" }, { "spell:197", "Two-Handed Axes" },
+                { "spell:1", "Axes" }, { "object:142117", "Mailbox" }, { "object:176404", "Mailbox" },
+                { "object:195219", "Mailbox" }, { "item:6289", "Raw Longjaw Mud Snapper" },
+                { "item:1", "Mud Snapper" }, { "npc:2535", "Maury \"Club Foot\" Wilkins" } } };
+            for (auto const& [link, name] : shown)
+                if (link == target)
+                    return std::string(name);
+
+            return std::string();
+        };
+
+        // The rows of two recorded questions ("where is the nearest mailbox", "what can sayoc teach me"), and
+        // some more: the spells and the places stand in no lookup text.
+        RowBook rows;
+        std::string result = "The mailboxes nearest to the player (3 listed, closest first):\n";
+        result += "- object:142117 Mailbox, 3483 yards west, Ashenvale (Astranaar) [[loc:331:36.3:50.2]]"
+            + rows.Add("[[object:142117]] [[loc:331:36.3:50.2:>3483 yd W;Astranaar]]is in Astranaar.") + "\n";
+        result += "- object:176404 Mailbox, 4105 yards north, Winterspring (Everlook) [[loc:618:61.3:38.6]]"
+            + rows.Add("[[object:176404]] [[loc:618:61.3:38.6:>4105 yd N;Everlook]]is in Everlook.") + "\n";
+        result += "- object:195219 Mailbox, 5319 yards north\n";
+        for (char const* spell : { "264", "1180", "15590", "196", "2567", "197", "1" })
+            result += "- level 0: a weapon skill - 0g 10s 0c"
+                + rows.Add("[[spell:" + std::string(spell) + "]] costs [[money:1000]].") + "\n";
+
+        result += "- item:6289 Raw Longjaw Mud Snapper and item:1 Mud Snapper, from npc:2535 Maury \"Club Foot\" "
+                  "Wilkins"
+            + rows.Add("[[item:6289]] drops from [[npc:2535]] in [[loc:33:35.2:51.3:Stranglethorn Vale (Ruins of "
+                       "Jubuwal)]].") + "\n";
+        result += "- the cell"
+            + rows.Add("[[dungeon:34]] [[loc:717:0.0:0.0:>80 yd N;The Stockade]]is this way.") + "\n";
+
+        std::map<std::string, std::string> list;
+        CollectLinkTargets(result, nameOf, list, 100);
+        CollectRowLinks(result, rows, nameOf, list, 100);
+        auto const linkOf = [&list](char const* name)
+        {
+            auto const found = list.find(name);
+            return found == list.end() ? std::string() : found->second;
+        };
+
+        expect(linkOf("Bows") == "spell:264" && linkOf("Two-Handed Axes") == "spell:197" && linkOf("Axes") == "spell:1"
+            && linkOf("Astranaar") == "loc:331:36.3:50.2:Astranaar"
+            && linkOf("Everlook") == "loc:618:61.3:38.6:Everlook",
+            "the link list holds what the rows link: a spell and a place stand in no lookup text");
+        expect(linkOf("Mailbox") == "object:142117|object:176404|object:195219",
+            "every thing of one name is listed, the first seen first");
+        expect(linkOf("Stranglethorn Vale (Ruins of Jubuwal)")
+                == "loc:33:35.2:51.3:Stranglethorn Vale (Ruins of Jubuwal)"
+            && linkOf("Ruins of Jubuwal") == "loc:33:35.2:51.3:Ruins of Jubuwal" && linkOf("The Stockade").empty()
+            && list.size() == 15,
+            "a place is listed under its label and its sub-zone; a waypoint off the map and a nameless thing are not");
+        expect(LongestNameWords(list) == 5, "the longest name of the list is counted in words");
+        {
+            std::map<std::string, std::string> full = { { "Bows", "spell:264" } };
+            CollectLinkTargets("item:6289 and object:176404", nameOf, full, 1);
+            std::map<std::string, std::string> known = { { "Mailbox", "object:999" } };
+            MergeLinkNames(known, list);
+            expect(full.size() == 1 && known["Mailbox"] == "object:999|object:142117|object:176404|object:195219"
+                && known.size() == list.size(),
+                "a full list takes no new name; merged lists keep the thing a name stood for first");
+        }
+
+        expect(LinkListed("You catch Raw Longjaw Mud Snapper and a Mud Snapper here.", list)
+            == "You catch [[item:6289]] and a [[item:1]] here.",
+            "the longest name wins: Raw Longjaw Mud Snapper before Mud Snapper");
+        expect(LinkListed("He teaches Two-Handed Axes, Axes and Bows; Bowstrings and Elbows are no skills.", list)
+            == "He teaches [[spell:197]], [[spell:1]] and [[spell:264]]; Bowstrings and Elbows are no skills.",
+            "Two-Handed Axes before Axes, and only whole words are names");
+        expect(LinkListed("- Bows\n- Daggers\n- Fist Weapons\n- One-Handed Axes\n- Thrown\n- Two-Handed Axes", list)
+            == "- [[spell:264]]\n- [[spell:1180]]\n- [[spell:15590]]\n- [[spell:196]]\n- [[spell:2567]]\n"
+               "- [[spell:197]]",
+            "the six weapon skills a trainer's rows link become links");
+        expect(LinkListed("- object:176404 Mailbox in Winterspring", list) == "- [[object:176404]] in Winterspring"
+            && LinkListed("[[object:176404]] - Mailbox, object:195219 (Mailbox)", list)
+                == "[[object:176404]], [[object:195219]]",
+            "a name behind its own kind and id is one link, not a link and the name again");
+        expect(LinkListed("The Mailbox is near; object:176404 (Mailbox, 4105 yards north) is not.", list)
+            == "The [[object:142117]] is near; [[object:176404]] (4105 yards north) is not."
+            && LinkListed("[[object:176404]] (Mailbox near the inn), object:195219 \"Mailbox there\"", list)
+                == "[[object:176404]] (near the inn), object:195219 \"Mailbox there\"",
+            "a name alone is the first thing seen under it; in a bracket that says more it is its id's link");
+        expect(LinkListed("[[dim:Bows only]] at [[loc:1:2.0:3.0:Mud Snapper Cove]], [[Item: 5]]", list)
+            == "[[dim:Bows only]] at [[loc:1:2.0:3.0:Mud Snapper Cove]], [[Item: 5]]",
+            "nothing inside a marker is touched");
+        expect(LinkListed("[Bows] costs 10s, [Maury \"Club Foot\" Wilkins] has it, [Thrown and more.", list)
+            == "[[spell:264]] costs 10s, [[npc:2535]] has it, [[spell:2567]] and more.",
+            "a name in the square brackets of a row's plain words is the link alone");
+        {
+            // The ranks of a spell share its name; each is listed under its label with the rank as well. Two
+            // classes may have a spell of one name and rank ("Dual Wield Specialization (Rank 2)").
+            std::map<std::string, std::string> ranks;
+            for (char const* spell : { "spell:133", "spell:143", "spell:999" })
+                AddLinkName(ranks, "Fireball", spell);
+
+            AddLinkName(ranks, "Fireball (Rank 2)", "spell:143");
+            AddLinkName(ranks, "Fireball (Rank 2)", "spell:999");
+            expect(LinkListed("Fireball (Rank 2) costs 1s, [Fireball] (Rank 2) too; Fireball alone, Fireball (Rank 9).",
+                       ranks)
+                == "[[spell:143]] (Rank 2) costs 1s, [[spell:143]] (Rank 2) too; [[spell:133]] alone, [[spell:133]] "
+                   "(Rank 9)."
+                && LinkListed("- spell:999 Fireball (Rank 2) - a trainer spell, level 12", ranks)
+                    == "- [[spell:999]] (Rank 2) - a trainer spell, level 12",
+                "a spell written with its rank is the link of that rank, and the rank stays in the text");
+        }
+        expect(LinkListed("It is in Astranaar [[loc:331:36.3:50.2]], not at Ruins of Jubuwal.", list)
+            == "It is in [[loc:331:36.3:50.2:Astranaar]], not at [[loc:33:35.2:51.3:Ruins of Jubuwal]]."
+            && LinkListed("in Ashenvale (Astranaar) [[loc:331:36.3:50.2]]", list)
+                == "in Ashenvale (Astranaar) [[loc:331:36.3:50.2]]"
+            && LinkListed("Stranglethorn Vale (Ruins of Jubuwal) [[loc:33:40.0:58.2]]", list)
+                == "[[loc:33:40.0:58.2:Stranglethorn Vale (Ruins of Jubuwal)]]",
+            "a place's name is its link; in front of a marker it is that marker's label");
+        expect(LinkListed("An Astranaar Sentinel guards Astranaar.", list)
+            == "An Astranaar Sentinel guards [[loc:331:36.3:50.2:Astranaar]].",
+            "a place's name that only begins a longer name is no mention of the place");
+        expect(LinkListed("2 flights, about 0g 12s 60c, or 0g 10s 0c each; 5s, a 30s wait, 0g 0s 0c and 1,200g 5s "
+                          "stay.", list)
+            == "2 flights, about [[money:1260]], or [[money:1000]] each; 5s, a 30s wait, 0g 0s 0c and 1,200g 5s stay.",
+            "money written coin by coin is shown as a row shows money; one coin alone is left as written");
+
+        // What is held back while a line is still being written.
+        expect(SettledLength("You catch Raw Longjaw Mud", 4) == 0
+            && SettledLength("You catch Raw Longjaw Mud Snapper here", 4) == std::string("You catch ").size()
+            && SettledLength("one two three ", 1) == std::string("one two ").size(),
+            "as many finished words as the longest name has stay back, and the word being written");
+        expect(SettledLength("see [[loc:1:2.0:3.0:The Noxious Lair]] and go on now", 2)
+                == std::string("see [[loc:1:2.0:3.0:The Noxious Lair]] and ").size()
+            && SettledLength("see [[loc:1:2.0:3.0:The Noxious Lair]] now", 2) == 0,
+            "a marker counts with the word it stands in and is never cut");
+        expect(SettledLength("boss at Icecrown Citadel (Putricide's Laboratory of Alchemical Horrors and", 2)
+                == std::string("boss at ").size()
+            && SettledLength("boss at Icecrown Citadel (Putricide's Laboratory) and", 2)
+                == std::string("boss at Icecrown ").size(),
+            "what stands in round brackets counts with the word it opens in: a place's name stays with its marker");
+        expect(OpenMarkerStart("go to [[loc:440:38") == 6 && OpenMarkerStart("go to [") == 6
+            && OpenMarkerStart("go to [[loc:440:38.7:19.5]] now") == 31 && OpenMarkerStart("a [[ b\nBuy") == 10,
+            "a marker that is not closed yet is held back, one that never closes is text");
+        expect(UnfinishedNameStart("then The Culling of", { "The Culling of Stratholme" }) == 5
+            && UnfinishedNameStart("then The Culling of Stratholme is", { "The Culling of Stratholme" }) == 33
+            && UnfinishedNameStart("then the culling", { "The Culling of Stratholme" }) == 16
+            && SettledLength("go there and then The Culling of", 1, { "The Culling of Stratholme" })
+                == std::string("go there and ").size()
+            && SettledLength("* The Culling of", 1, { "The Culling of Stratholme" }) == 0
+            && SettledLength("the Mailbox[The Culling of Strat", 1, { "The Culling of Stratholme" }) == 0,
+            "a line that ends in the beginning of a long name stays back from the word that name begins in");
+        {
+            LineTidier lines;
+            lines.Apply("[[item:1]] - 35%\nIt is north.\n");
+            expect(lines.Starts("[[item:1]] - 35") == LineTidier::Start::Dropped
+                && lines.Starts("[[item:2]] - 20") == LineTidier::Start::Shown
+                && lines.Starts("- [[item:1]] is the best of") == LineTidier::Start::Shown
+                && lines.Starts("[[item:2]]") == LineTidier::Start::Open
+                && lines.Starts("- ") == LineTidier::Start::Open
+                && lines.Starts("[[loc:1:2.0:3.0:Booty Bay]] - 5 items") == LineTidier::Start::Open,
+                "a line that is still being written: an entry listed before is left out, one not settled yet waits");
+            expect(lines.Starts("It is nor") == LineTidier::Start::Open
+                && lines.Starts("It is south") == LineTidier::Start::Shown,
+                "a line that may become the line before it waits for its end");
+
+            std::string eight;
+            for (int i = 2; i <= 8; ++i)
+                eight += "[[item:" + std::to_string(i) + "]] - x\n";
+
+            lines.Apply(eight);
+            bool const cut = lines.Starts("[[item:9]] - x") == LineTidier::Start::Dropped;
+            lines.Allow(12);
+            expect(cut && lines.Starts("[[item:9]] - x") == LineTidier::Start::Shown,
+                "an entry past the backstop is left out; a list the lookup calls whole is let through");
+            // What Starts lets through of a line that is being written is what Apply shows of the whole line.
+            bool agree = true;
+            std::size_t let = 0;
+            for (char const* whole : { "[[item:1]] - again", "[[item:20]] - 20%", "- [[item:3]] is the best of these",
+                     "It is north.", "It is north of here.", "  indented text", "* [[item:4]]", "- plain bullet text",
+                     "[[loc:1:2.0:3.0:Booty Bay]] - 5 items", "[[item:50]]  [[dim:35%]]" })
+            {
+                std::string const text = whole;
+                std::string const shown = LineTidier().Apply(text + "\n");
+                for (std::size_t length = 1; length <= text.size(); ++length)
+                {
+                    std::string begun = LineTidier().Apply(text.substr(0, length) + "\n");
+                    while (!begun.empty() && begun.back() == '\n')
+                        begun.pop_back();
+
+                    if (lines.Starts(begun) != LineTidier::Start::Shown)
+                        continue;
+
+                    ++let;
+                    LineTidier later = lines;
+                    agree = agree && later.Apply(text + "\n") == shown && StartsWith(shown, begun);
+                }
+            }
+
+            expect(agree && let > 40,
+                "a line that went on while it was being written is shown as it stands when it is whole");
+            lines.Apply("[[npc:1]]\n");
+            expect(lines.Starts("He is the closest") == LineTidier::Start::Open,
+                "after a row the next line waits: a sentence gets a blank line in front of it");
+        }
+
+        // A lookup result as the model reads it that writes the whole answer: the rows' words without codes.
+        auto const plain = [](std::string const& row)
+        {
+            std::string out;
+            for (std::size_t i = 0; i < row.size();)
+            {
+                std::size_t const close = row.compare(i, 2, "[[") == 0 ? row.find("]]", i) : std::string::npos;
+                if (close == std::string::npos)
+                    out += row[i++];
+                else
+                {
+                    // As PlainAnswer: a link in single brackets, a waypoint not at all.
+                    std::string const body = row.substr(i + 2, close - i - 2);
+                    out += body.find(":>") == std::string::npos ? "[" + body + "]" : std::string();
+                    i = close + 2;
+                }
+            }
+
+            return out;
+        };
+
+        RowBook route;
+        std::string way = "These entries are the whole answer: show all of them, in this order.\n";
+        way += "- fly to Mudsprocket (2 flights, about 0g 12s 60c)"
+            + route.Add("Fly to [[loc:15:42.9:72.4:Mudsprocket]]: 2 flights, [[money:1260]].") + "\n";
+        way += "  - then on foot to Gadgetzan: 2706 yards south"
+            + route.Add("[[warn:not discovered]]: then on foot to[[loc:440:51.0:29.3:>2706 yd S;Gadgetzan]]") + "\n";
+        way += "Verdict (worked out by the server): (this says no; the server shows it first) npc:11868 will not "
+               "teach it."
+            + route.Add("[[npc:11868]] [[loc:1637:81.7:19.5:>1139 yd SE;Orgrimmar]]will not train you") + "\n";
+        way += "- a line without a row\n";
+        expect(CodelessView(way, &route, plain)
+            == "These entries are the whole answer: show all of them, in this order.\n"
+               "- Fly to [Mudsprocket]: 2 flights, [money:1260]. Also: fly to Mudsprocket (2 flights, about 0g 12s "
+               "60c)\n"
+               "  - [warn:not discovered]: then on foot to [Gadgetzan]. Also: then on foot to Gadgetzan: 2706 yards "
+               "south\n"
+               "Verdict (worked out by the server): [npc:11868] will not train you. Also: npc:11868 will not teach "
+               "it.\n"
+               "- a line without a row\n",
+            "the model that writes alone reads each entry as the row in plain words, then the entry's own line");
+        {
+            RowBook cut;
+            std::string many;
+            for (int i = 1; i <= 40; ++i)
+                many += "- item:" + std::to_string(i) + cut.Add("[[item:" + std::to_string(i) + "]]") + "\n";
+
+            std::string const read = CodelessView(KeepTopRows(many, 6, cut), &cut, plain);
+            expect(read.find("- [item:6]. Also: item:6\n- item:7\n") != std::string::npos
+                && read.find("(Counted by the server: 40 entries in all; 6 of them open with the server's line for the "
+                             "player, 30 more are plain lines, which rank lower, and 4 are not listed here.)\n")
+                    != std::string::npos && read.find("handle") == std::string::npos,
+                "beside the rows' words the count under a cut list stays, as the server's count");
+
+            // Twelve lines of a list the lookup says has `total` entries: the first twelve of 93 recipes, or
+            // eleven flight points to find and one of another kind behind them.
+            auto const countOf = [&plain](std::size_t total)
+            {
+                RowBook first;
+                std::string listed;
+                for (int i = 1; i <= 12; ++i)
+                    listed += "- item:" + std::to_string(i) + first.Add("[[item:" + std::to_string(i) + "]]") + "\n";
+
+                return CodelessView(KeepTopRows(listed, 6, first, true, total), &first, plain);
+            };
+            expect(countOf(93).find("(Counted by the server: 93 entries in all; 6 of them open with the server's line "
+                                    "for the player, 6 more are plain lines, which rank lower, and 81 are not listed "
+                                    "here.)\n") != std::string::npos
+                && countOf(11).find("(Counted by the server: 11 entries in all; 6 of them open with the server's line "
+                                    "for the player, 5 more are plain lines, which rank lower.)\n")
+                    != std::string::npos,
+                "the count is the one the server kept for the list, not the number of lines its text holds");
+        }
+    }
 
     // What the model says before its answer is dropped, and remembered.
     {

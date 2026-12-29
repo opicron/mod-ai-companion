@@ -110,6 +110,12 @@ void CollectLinkNames(std::string_view text, LinkNames& names);
 // lookup has given the model its id (an item source says "Zul'Farrak", not "dungeon:24").
 void CollectDungeonNames(LinkNames& names);
 
+// For an answer the model writes alone: adds what a lookup result links to the link list of its question, each
+// thing under the name its link shows. That is every id the text names and everything the rows link that the
+// result gives a code: spells and places among them, which stand in no text. Every thing of a name is kept,
+// the first seen first (see LinkListed in AICompanionChecks.h). A row answer is never linked from this list.
+void CollectAnswerLinks(std::string_view result, RowBook const& rows, LinkNames& names);
+
 // Prepares streamed model text for sending: plain mentions of known names become
 // [[kind:id]] markers and a link written next to its own name is reduced to one
 // link. Unless `final`, stops at the last line or sentence end; `consumed` is how

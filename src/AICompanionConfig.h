@@ -35,7 +35,7 @@ struct Config
     std::string style;
     bool        answerByModel = false; // AICompanion.Answer "model": the model writes the whole answer (style "prose")
     std::string compactTools; // experiment: compact tools that stand in for several lookups ("me,route")
-    bool        compose = false; // a complete rows answer is put together by the composer (AICompanionCompose.h)
+    bool        compose = true; // a complete rows answer is put together by the composer (AICompanionCompose.h)
     std::string evalFile;
     bool        evalAlsoModel = false; // a console question answered with rows gets a model-written answer as well
     bool        travelEnabled = false;

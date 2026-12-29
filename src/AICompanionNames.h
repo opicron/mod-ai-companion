@@ -244,9 +244,9 @@ struct NameAny
     std::size_t Total = 0;          // how many names of all kinds answer, and
     std::array<std::size_t, 4> InTier{};    // how many of them in each tier
     bool        Clear = false;      // the first hit is the one name meant: the only kind with the exact name, the
-                                    // only Prefix name (or, with none, the only Words name) of all kinds, or a
-                                    // Close name at 0.5 or more that stands 0.1 or more above the next name of
-                                    // any kind
+                                    // only name of all kinds that matches as written (Prefix or Words, as Find
+                                    // reads it within a kind), or a Close name at 0.5 or more that stands 0.1 or
+                                    // more above the next name of any kind
 };
 
 // Searches every kind for a name whose kind is not known.

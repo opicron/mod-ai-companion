@@ -998,7 +998,10 @@ NameAny FindAny(std::span<NameIndex const* const> kinds, std::string_view text, 
                 break;
             case NameTier::Prefix:
             case NameTier::Words:
-                any.Clear = any.InTier[static_cast<std::size_t>(first.Tier)] == 1;
+                // As Find reads it within a kind, counted over all kinds together: the one name that matches as
+                // written. A name that starts with the query is not taken while a name of any kind holds its words.
+                any.Clear = any.InTier[static_cast<std::size_t>(NameTier::Prefix)]
+                    + any.InTier[static_cast<std::size_t>(NameTier::Words)] == 1;
                 break;
             case NameTier::Close:
                 any.Clear = ClearlyAhead(first, any.Hits.size() > 1 ? &any.Hits[1].Hit : nullptr, slices);
@@ -1414,6 +1417,29 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
             && both.Hits.size() == 2 && both.Hits[0].Kind == 1 && both.Hits[1].Kind == 3
             && single.Hits.size() == 1 && !single.Clear && FindAny(kinds, "heeling potion", 1).Clear,
             "over all kinds a name that starts with the query is taken only when no other does, whatever is asked for");
+        // Rule 3 as Find reads it, counted over all kinds together: the only name that starts with the query is
+        // not taken while another name holds it as a word, be it of the same kind ("river") or of another ("hog":
+        // Hogger the creature, and the quest Wanted: "Hogger"). "river's" matches one name of all kinds as written.
+        NameAny const rivers = FindAny(kinds, "river", 8);
+        NameAny const hogs = FindAny(kinds, "hog", 8);
+        NameAny const hearts = FindAny(kinds, "river's", 8);
+        expect(!rivers.Clear && rivers.InTier[1] == 1 && rivers.InTier[2] == 1 && rivers.Hits.size() >= 2
+            && rivers.Hits[0].Kind == 1 && rivers.Hits[0].Hit.Tier == NameTier::Prefix
+            && rivers.Hits[1].Kind == 1 && rivers.Hits[1].Hit.Tier == NameTier::Words
+            && !hogs.Clear && hogs.InTier[1] == 1 && hogs.InTier[2] == 1 && hogs.Hits.size() == 2
+            && hogs.Hits[0].Kind == 2 && hogs.Hits[0].Hit.Tier == NameTier::Prefix
+            && hogs.Hits[1].Kind == 3 && hogs.Hits[1].Hit.Tier == NameTier::Words
+            && hearts.Clear && hearts.InTier[1] + hearts.InTier[2] == 1 && hearts.Hits[0].Kind == 1,
+            "over all kinds the only name that starts with the query is not taken while a name of any kind holds it "
+            "as a word");
+        // The plural of one name starts another, as within a kind: the one name of all kinds that matches as
+        // written is taken, and the name one letter off stands behind it at the higher score.
+        NameAny const plurals = FindAny(kinds, "ebon knights", 8);
+        expect(plurals.Clear && plurals.InTier[1] + plurals.InTier[2] == 1 && plurals.Hits.size() >= 2
+            && plurals.Hits[0].Kind == 2 && plurals.Hits[0].Hit.Tier == NameTier::Prefix
+            && plurals.Hits[1].Kind == 2 && plurals.Hits[1].Hit.Tier == NameTier::Close
+            && plurals.Hits[1].Hit.Score > plurals.Hits[0].Hit.Score,
+            "over all kinds the only name that matches as written is taken, also when a close name scores higher");
         // The kind that has the exact name also has a name that is merely close: both are in the list.
         NameAny const gloves = FindAny(kinds, "suncured gloves", 8);
         expect(gloves.Clear && gloves.Hits.size() == 2 && gloves.Total == 2 && gloves.InTier[0] == 1

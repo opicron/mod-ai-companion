@@ -126,7 +126,7 @@ best cloth chest for a level 60 mage, gear for another class or level than mine 
 what staff is good for a level 30 mage, mail shoulders for a level 45 shaman => find_items {"type":"staff","for_class":"mage","for_level":30}
 quests in Westfall for a level 15, my friend is a level 15 druid in Darkshore what quests are there => find_quests {"zone":"Darkshore","for_level":15,"for_class":"druid"}
 what if i was level 70, where should i quest; what zone should a level 25 go to => zone_info {"level":70}
-where does a horde priest train, where do alliance warriors train, where do night elves learn riding => find_nearby {"role":"class trainer","name":"priest","for_faction":"horde"}
+where does a horde priest train, where do alliance warriors train => find_nearby {"role":"class trainer","name":"priest","for_faction":"horde"}
 a level 20 rogue asks where to buy poison, food for a level 10 => find_nearby {"sells_kind":"food","for_level":10}
 what dungeon is good for a level 30 group, which dungeon for a level 60 party => lookup_dungeon {"level":30}
 how does a horde player get from orgrimmar to undercity, how does an alliance player get to ironforge => flight_paths {"to":"Undercity","from":"Orgrimmar","for_faction":"horde"}
@@ -158,3 +158,12 @@ can i fish in azshara with 150 fishing, what can i mine at 175 in badlands, whic
 where should a level 20 horde character level, alliance zones for a level 35 (a side the question names) => zone_info {"level":20,"for_faction":"horde"}
 what do i need for heroic nexus, what item level for heroic violet hold, the heroic version of a dungeon or raid the question names => lookup_dungeon {"name":"The Nexus","only":"heroics"}
 what is Agmar's Hammer, i am stuck on Agmar's Hammer, a name with nothing that tells whether it is a quest, an item, an NPC or a place => lookup_name {"query":"Agmar's Hammer"}
+what does the bear pve build take next, show me the cat pve build, all the picks of one premade build (a build the question or an earlier talents answer names) => talents {"build":"bear pve"}
+is my chest ok, are my rings good, do i need a better weapon, is this slot behind (one gear slot is named) => find_items {"upgrades":true,"slot":"chest"}
+what talents should a level 40 rogue take, best levelling spec for a rogue, talents for a class or level that is not mine => talents {"for_class":"rogue","for_level":40}
+show me the combat build for a rogue, which talents does that premade build take (one build of the list is named) => talents {"for_class":"rogue","build":"combat pve"}
+which dungeon for a level 25 horde group, first dungeon for alliance at 15, what does a horde character need for pit of saron (a side is named) => lookup_dungeon {"level":25,"for_faction":"horde"}
+can a level 15 do warsong gulch, can i join arathi basin at 19 (one battleground and a level) => lookup_dungeon {"name":"Warsong Gulch","level":15}
+where do night elves learn riding, where is the draenei riding trainer (a race is named: the race in the singular) => find_nearby {"role":"riding trainer","race":"night elf"}
+which rares in stranglethorn are good for level 40, what can a level 30 grind in desolace (a level that is not mine) => zone_creatures {"zone":"Stranglethorn Vale","rare":true,"for_level":40}
+which glyphs can a level 80 paladin use, what glyphs are there for a rogue => find_items {"category":"glyph","for_class":"paladin","for_level":80}

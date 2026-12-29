@@ -71,7 +71,9 @@ struct ComposedAnswer
 //
 // 1. Rows: those the model listed by code; a row a sentence points at that no link can name; every list its
 //    lookup calls whole, completed (at most MaxPinnedEntries of it) once one of its codes is written; a verdict
-//    for each shown row it stands over; three entries of its list under a header the model wrote alone.
+//    for each shown row it stands over; three entries of its list under a header the model wrote alone. A verdict
+//    that is the head of its list (RowBook::List::Head: it only says what the entries are) is left out when the
+//    answer shows other rows and no entry of that list.
 // 2. What opens: the "no" rows that still stand and the verdicts registered for the whole of the only lookup
 //    (RowBook::Certain). With no verdict row shown the model's sentence opens the answer; under one it is the
 //    closing line, without the parts that restate two or more numbers of the verdict rows.
@@ -86,6 +88,8 @@ struct ComposedAnswer
 //    the lookup kept of it, three or more, or the verdict that stands over it, and for any list the budget cut.
 //    Rows cut from a list the answer shows nothing of are counted under the last row.
 // 6. A row is shown once, and so is a text two rows share; two different rows about one thing both stay.
+// 7. The names in a row become links (the Link hook), but for the words the row writes its own place in: the name
+//    its waypoint carries is the name of that place, whatever else is called so.
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
     ComposeHooks const& hooks);
 

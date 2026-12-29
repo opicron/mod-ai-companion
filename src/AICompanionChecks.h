@@ -72,6 +72,9 @@ inline constexpr std::string_view VerdictPrefix = "Verdict (worked out by the se
 // What a lookup writes on an entry's line, in front of its row tag, when the server concluded something about
 // that one entry: the mark, then the conclusion as words that follow the entry's name ("has the highest gain").
 inline constexpr std::string_view PickMark = " ^pick:";
+// What a lookup writes on the verdict line of a row that only says what the entries under it are ("[npc] drops
+// these."): AdoptMarkers makes that row the head of its list (RowBook::List::Head).
+inline constexpr std::string_view HeadMark = "show this entry first";
 
 // Put into the stream of the model's text where a round that went on to lookups ends (a line of
 // its own). Never shown.
@@ -215,7 +218,9 @@ public:
     {
         ListSpec                 Spec;
         std::uint16_t            Lookup = 0;      // the lookup it is of, counted from 1
-        std::size_t              Head = 0;        // its Header row; 0 when it has none
+        // The row that says what its entries are: its Header row, or for a list read from marker text the verdict
+        // row marked as its head ("[npc] drops these."); 0 when it has none.
+        std::size_t              Head = 0;
         std::vector<std::size_t> Members;         // the entries that kept their handle, in handle order
         std::size_t              Hidden = 0;      // entries beyond those, which the lookup held back
         // What an answer leaves out of it is said as a number, and its entries share the answer's budget: a
@@ -260,9 +265,10 @@ public:
 
     // The one place that still reads marker text. For a lookup that does not say what its rows are: a row
     // on a line that begins with VerdictPrefix becomes a Verdict (a No with the "says no" mark), lines that
-    // end in a colon divide the rows into lists, "show every one" and its like make the lists whole. Only
-    // rows still Plain are adopted, and lists only for a lookup that opened none itself. Returns how many
-    // things it had to adopt; the lookup's Adoption keeps the count by kind.
+    // end in a colon divide the rows into lists, "show every one" and its like make the lists whole, a
+    // verdict line with HeadMark gives its list its head. Only rows still Plain are adopted, and lists only
+    // for a lookup that opened none itself. Returns how many things it had to adopt; the lookup's Adoption
+    // keeps the count by kind.
     std::size_t AdoptMarkers(std::string_view result);
 
     // Everything above as JSON, for the evaluation record ("row_meta"), and back. With the rows themselves
@@ -332,7 +338,12 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // own text, without what only means something beside rows. The row codes go. What the server concluded about
 // one entry stays on that entry's line, said in words. A verdict that says no loses the note that the server
 // shows it. Of the note under a list KeepTopRows cut, only how many entries the text does not hold is left.
-std::string CodelessView(std::string_view result);
+// With `rows` the model also reads what the rows hold: an entry that has a row reads "<the row in plain words>.
+// Also: <the entry's own line>" (`plain` gives a row as the player reads it; a place the row labels stands in
+// it by its name), a verdict line keeps its opening words in front, and the note under a cut list becomes the
+// server's count of the entries, so that the model need not count them.
+std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
+    std::function<std::string(std::string const& row)> const& plain = {});
 
 // Puts the rows in place of the handles in a piece of the model's answer (complete lines).
 // "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
@@ -491,6 +502,12 @@ public:
     // Lets more entries through than the usual backstop (a list the server said to show whole).
     void Allow(std::size_t entries) { _max = std::max(_max, entries); }
 
+    // What Apply will do with a line that is still being written, of which `begun` has arrived: show it as it
+    // stands (Shown), leave it out (Dropped: an entry listed before, or one past the backstop), or that is not
+    // settled yet (Open: it depends on what follows, or on the whole line). Nothing is remembered.
+    enum class Start : std::uint8_t { Open, Shown, Dropped };
+    Start Starts(std::string_view begun) const;
+
 private:
     std::vector<std::string> _seen;
     std::string _lastLine; // the last line let through, to drop one written twice
@@ -546,6 +563,61 @@ std::string WrapBareIds(std::string const& text);
 // At most `maxBytes` of `text`, ending at a line break when there is one, so nothing is cut in the
 // middle of a line (or of a handle, or of a UTF-8 sequence).
 std::string CutAtLine(std::string text, std::size_t maxBytes);
+
+// ---------------------------------------------------------------------------------------------
+// The link list of a question: an answer the model wrote alone is run through it
+// ---------------------------------------------------------------------------------------------
+
+// Adds a thing to a link list: `name` as it may stand in an answer, `target` the link it becomes ("item:17744",
+// "loc:440:51.0:29.3:Gadgetzan"). Several things of one name are kept as "a|b", the first seen first.
+void AddLinkName(std::map<std::string, std::string>& names, std::string const& name, std::string_view target);
+
+// Adds every thing of `more` behind what `names` holds: the thing a name stood for first stays its first.
+void MergeLinkNames(std::map<std::string, std::string>& names, std::map<std::string, std::string> const& more);
+
+// The name a link shows ("item:17744" gives "Heart of Noxxion"); empty for a thing that is not to be listed.
+using LinkNameOf = std::function<std::string(std::string_view target)>;
+
+// Adds what `text` links (a registered row, or the text of a lookup result): every item:N, quest:N, npc:N,
+// dungeon:N, object:N and spell:N under the name `nameOf` gives it, and every place a row labels
+// ("[[loc:440:51.0:29.3:>2706 yd S;Gadgetzan]]") under that label. Beyond `max` names no new one is taken.
+void CollectLinkTargets(std::string_view text, LinkNameOf const& nameOf, std::map<std::string, std::string>& names,
+    std::size_t max);
+
+// The same for every row a lookup result gives a code ("... || handle R3").
+void CollectRowLinks(std::string_view result, RowBook const& rows, LinkNameOf const& nameOf,
+    std::map<std::string, std::string>& names, std::size_t max);
+
+// How many words the longest name of a link list has.
+std::size_t LongestNameWords(std::map<std::string, std::string> const& names);
+
+// The text of an answer the model wrote alone, with the names of the link list as links. A name is matched on
+// whole words, and the longest one that stands at a place wins ("Two-Handed Axes" before "Axes"); nothing
+// inside a [[...]] marker is touched. A name right behind its own kind and id ("object:176404 Mailbox") is one
+// link, a name in the square brackets a row's plain words put around a link ("[Bows]") is that link, and a
+// place's name in front of a [[loc:...]] marker is that marker's label; in front of a capitalised word it only
+// begins a longer name ("Orgrimmar Grunt") and is left alone. Of several things of one name the one whose id
+// stands behind the name is meant, else the first seen (ChooseLinkTarget); a thing that is also listed under a
+// label with a bracket ("Fireball (Rank 3)" beside "Fireball") is the one of the label that is written, and the
+// bracket stays in the text. Money written coin by coin ("0g 12s 60c") becomes [[money:1260]], which is shown
+// the way a row shows money.
+std::string LinkListed(std::string_view text, std::map<std::string, std::string> const& names);
+
+// Where a piece of the model's text that is still arriving has to stop for now: in front of a marker that is
+// not closed yet ("... [[loc:440:38"), or of a single "[" at its very end, which may open one.
+std::size_t OpenMarkerStart(std::string_view text);
+
+// How much of a line the model is still writing can go on to the player, links made: all of it but its last
+// `words` finished words and the word being written. With as many words as the longest name of the link list
+// has, a name is whole, and matched before any shorter one, when its first word is passed on. A marker counts
+// with the word it stands in, and so does what stands in round brackets. `longNames`: the names of the list that
+// have more words than that; where the line ends in the beginning of one, it stays back from the word that
+// name begins in, however many words have come since.
+std::size_t SettledLength(std::string_view line, std::size_t words, std::vector<std::string> const& longNames = {});
+
+// Where the beginning of one of `names` starts that a line still being written ends in ("... then The Culling
+// of" for "The Culling of Stratholme"). The length of the line when it ends in the beginning of none.
+std::size_t UnfinishedNameStart(std::string_view line, std::vector<std::string> const& names);
 
 // Runs the built-in checks of the functions above. Returns one line per failure; `passed` receives
 // the number of checks that held.
