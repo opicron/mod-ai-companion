@@ -284,6 +284,19 @@ struct Block
     std::size_t              Low = 0; // its lowest handle
     std::vector<std::size_t> Rows;
 };
+
+// How many entries of a list shown whole an answer shows. More when the player asked for the list whole: the
+// lookup of `row` was then called with "all", which the row book keeps among that lookup's arguments.
+std::size_t WholeCap(RowBook const& rows, std::size_t row)
+{
+    std::uint16_t const lookup = rows.LookupOf(row);
+    if (!lookup || lookup > rows.Lookups().size())
+        return MaxPinnedEntries;
+
+    nlohmann::json const call = nlohmann::json::parse(rows.Lookups()[lookup - 1].Arguments, nullptr, false);
+    bool const asked = call.is_object() && call.contains("all") && call["all"].is_boolean() && call["all"].get<bool>();
+    return asked ? MaxAskedEntries : MaxPinnedEntries;
+}
 }
 
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
@@ -526,9 +539,10 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             continue;
 
         // Each list of the group is whole up to MaxPinnedEntries of it ("list every one" over four herbs, three
-        // kinds of ore and nine fish is three lists, none of them long). A row that stands on top is one of
-        // them and stays. The rows of the group that are in no list (a result line with several codes gives
-        // only its last one to the list) are few and all come.
+        // kinds of ore and nine fish is three lists, none of them long), and further when the player asked for
+        // it whole (WholeCap). A row that stands on top is one of them and stays. The rows of the group that are
+        // in no list (a result line with several codes gives only its last one to the list) are few and all come.
+        std::size_t const cap = group.empty() ? MaxPinnedEntries : WholeCap(rows, group.front());
         std::map<std::uint16_t, std::size_t> shown;
         for (std::size_t const row : group)
             if (rows.Find(row) && onTop(row))
@@ -540,7 +554,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
                 continue;
 
             std::uint16_t const list = rows.ListOf(row);
-            if (!list || ++shown[list] <= MaxPinnedEntries)
+            if (!list || ++shown[list] <= cap)
                 want(row, mention).Whole = true;
             else
             {
@@ -1857,6 +1871,19 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             && whole.Lines.back().Kind == AnswerLine::Type::Count && whole.Lines.back().Hidden == 2
             && route.Lookups().front().Adopted.Wholes == 1,
             "one code of a whole list shows the list, up to fourteen rows, and counts the rest");
+
+        RowBook asked;
+        asked.BeginLookup("find quests", R"({"kind":"quests","all":true})");
+        std::string quests;
+        for (int i = 1; i <= 16; ++i)
+            quests += Entry(asked, "- quest", "quest " + std::to_string(i));
+
+        quests += "These entries are the whole list asked for: show all of them, in this order.\n";
+        asked.EndLookup(quests, true);
+        ComposedAnswer const every = ComposeAnswer("R3\n", asked, {}, hooks);
+        expect(every.Lines.size() == 16 && every.Lines.back().Kind == AnswerLine::Type::Row
+            && every.Lines.back().Handle == 16,
+            "a whole list of a lookup called with all is shown past fourteen rows");
 
         RowBook phrase;
         phrase.BeginLookup("nearby", "{}");

@@ -306,6 +306,9 @@ private:
 
 // The most entries of a pinned group that are shown; the rest is counted as "more not shown".
 inline constexpr std::size_t MaxPinnedEntries = 14;
+// The same for a list the player asked for whole (a lookup called with "all"): as many as the longest lists the
+// lookups write. With fourteen, "show all" gave fourteen of twenty-six.
+inline constexpr std::size_t MaxAskedEntries = 40;
 
 // In the model's text (complete lines, handles not yet expanded): the first entry line of a pinned
 // group becomes every handle of the group, one a line, in order; later entry lines of that group

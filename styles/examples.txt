@@ -176,3 +176,6 @@ where can a level 20 horde rogue get green iron helm, where does an alliance pla
 what does vancleef drop for a level 20 warrior, is his loot good for a mage (loot for another class or level than mine) => loot_table {"npc":"Edwin VanCleef","for_level":20,"for_class":"warrior"}
 tell me about hogger for a level 8, is hogger too hard for a level 10 (an NPC judged for a level that is not mine) => lookup_npc {"query":"Hogger","for_level":8}
 how do i get to scarlet monastery, the way to blackrock depths or dire maul (a dungeon called by the name its wings share: that name as it is) => flight_paths {"to":"Scarlet Monastery"}
+fastest way home, how do i get back to my inn, quickest way to where my hearthstone is set (home: the place the character's state says the hearthstone is set to) => flight_paths {"to":"Thunder Bluff"}
+show all my reputations, list every faction i have a standing with (the whole list, not the first few) => reputation {"all":true}
+show all the flight points i am missing, list every flight point here (the whole list, not the first few) => flight_paths {"all":true}

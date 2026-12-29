@@ -73,7 +73,8 @@ struct ComposedAnswer
 //    lookup calls whole, completed (at most MaxPinnedEntries of it) once one of its codes is written; a verdict
 //    for each shown row it stands over; three entries of its list under a header the model wrote alone. A verdict
 //    that is the head of its list (RowBook::List::Head: it only says what the entries are) is left out when the
-//    answer shows other rows and no entry of that list.
+//    answer shows other rows and no entry of that list. A list the player asked for whole (its lookup was called
+//    with "all") is completed up to MaxAskedEntries.
 // 2. What opens: the "no" rows that still stand and the verdicts registered for the whole of the only lookup
 //    (RowBook::Certain). With no verdict row shown the model's sentence opens the answer; under one it is the
 //    closing line, without the parts that restate two or more numbers of the verdict rows.
