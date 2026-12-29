@@ -3608,6 +3608,83 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
     return out;
 }
 
+namespace
+{
+// How long the unit of a distance is that starts at `at`, right behind the number: " yards" as a lookup's text has
+// it, " yd" as a row has it, and " away" behind either where the distance is said that way. 0 when none starts there.
+std::size_t YardsLength(std::string_view text, std::size_t at)
+{
+    constexpr std::string_view away = " away";
+    for (std::string_view const unit : { std::string_view(" yards"), std::string_view(" yd") })
+    {
+        std::size_t end = at + unit.size();
+        if (text.compare(at, unit.size(), unit) != 0 || (end < text.size() && IsWord(text[end])))
+            continue;
+
+        if (text.compare(end, away.size(), away) == 0
+            && (end + away.size() >= text.size() || !IsWord(text[end + away.size()])))
+            end += away.size();
+
+        return end - at;
+    }
+
+    return 0;
+}
+}
+
+std::string WithoutDistances(std::string_view text)
+{
+    constexpr std::string_view about = "about ";
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        // A marker stays as it is: what a place link carries is for the player's click, not for the model's words.
+        if (std::size_t const close = text.compare(i, 2, "[[") == 0 ? MarkerEnd(text, i) : std::string_view::npos;
+            close != std::string_view::npos)
+        {
+            out.append(text, i, close + 2 - i);
+            i = close + 2;
+            continue;
+        }
+
+        // A number is taken whole, so that its later digits are never read as a number of their own.
+        std::size_t digits = i;
+        while (digits < text.size() && IsDigit(text[digits]))
+            ++digits;
+
+        bool const ownWord = i == 0 || (!IsWord(text[i - 1]) && text[i - 1] != '.');
+        std::size_t const unit = digits > i && ownWord ? YardsLength(text, digits) : 0;
+        if (!unit)
+        {
+            std::size_t const end = std::max(digits, i + 1);
+            out.append(text, i, end - i);
+            i = end;
+            continue;
+        }
+
+        if (out.size() >= about.size() && out.compare(out.size() - about.size(), about.size(), about) == 0
+            && (out.size() == about.size() || !IsWord(out[out.size() - about.size() - 1])))
+            out.resize(out.size() - about.size());
+
+        i = digits + unit;
+        // Words follow in the same clause ("957 yards north-west of X"): they stay, the direction among them.
+        if (i + 1 < text.size() && text[i] == ' ' && IsWord(text[i + 1]))
+        {
+            ++i;
+            continue;
+        }
+
+        // The distance ended its clause (", 2706 yards away; the rest is on foot"): what joined it on goes too.
+        while (!out.empty() && out.back() == ' ')
+            out.pop_back();
+
+        if (!out.empty() && out.back() == ',')
+            out.pop_back();
+    }
+
+    return out;
+}
+
 std::string CutAtLine(std::string text, std::size_t maxBytes)
 {
     if (text.size() <= maxBytes)
@@ -5068,6 +5145,29 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 "the count is the one the server kept for the list, not the number of lines its text holds");
         }
     }
+
+    // A route as the model reads it that writes alone: without its distances.
+    expect(WithoutDistances("The discovered point closest to it is Mudsprocket, Dustwallow Marsh, 2706 yards away; "
+               "the rest is on foot.\nVerdict (worked out by the server): No flight shortens the way: it is 18267 "
+               "yards south on foot.\n- then on foot to the door of dungeon:24 Zul'Farrak, entered at Tanaris "
+               "[[loc:440:38.7:19.5]], 957 yards north-west of that flight point.\n")
+        == "The discovered point closest to it is Mudsprocket, Dustwallow Marsh; the rest is on foot.\nVerdict "
+           "(worked out by the server): No flight shortens the way: it is south on foot.\n- then on foot to the door "
+           "of dungeon:24 Zul'Farrak, entered at Tanaris [[loc:440:38.7:19.5]], north-west of that flight point.\n",
+        "a route is read without its yards: the direction stays, a distance that ends its clause goes whole");
+    expect(WithoutDistances("Azshara itself begins about 600 yards north of where the character stands. Walk 300 "
+               "yards to the flight master at Grom'gol. (Without that it is 5000 yards east on foot.) The flight "
+               "master 80 yards away at Booty Bay is not discovered, 40 yards away. On foot, 118 yd west | 400 yd "
+               "to its flight master first")
+        == "Azshara itself begins north of where the character stands. Walk to the flight master at Grom'gol. "
+           "(Without that it is east on foot.) The flight master at Booty Bay is not discovered. On foot, west | to "
+           "its flight master first",
+        "a distance goes however the route says it: with \"about\", with \"away\", as a row's short form");
+    expect(WithoutDistances("[[loc:440:51.0:29.3:>18312 yd S;Gadgetzan]] 2 flights, 12s 60c, level 47-54, R12 yards, "
+               "3.5 yards, 30 yardsticks")
+        == "[[loc:440:51.0:29.3:>18312 yd S;Gadgetzan]] 2 flights, 12s 60c, level 47-54, R12 yards, 3.5 yards, 30 "
+           "yardsticks",
+        "a waypoint's label and a number that is no count of yards stay as they are");
 
     // What the model says before its answer is dropped, and remembered.
     {

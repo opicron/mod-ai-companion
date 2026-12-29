@@ -345,6 +345,14 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
     std::function<std::string(std::string const& row)> const& plain = {});
 
+// A route's text for that same reader, without the distances it states. An answer the model writes alone names
+// no distance (the place link leads there), and a way was still told by its yards: what the model does not read
+// it cannot write. The number goes with its unit and the direction stays ("957 yards north-west of X" reads
+// "north-west of X", a row's "118 yd west" reads "west"); a distance that ends its clause goes whole (", 2706
+// yards away"). Nothing inside a [[...]] marker is touched. Only for a text in which every count of yards is
+// such a distance: a spell's range is a fact of its own.
+std::string WithoutDistances(std::string_view text);
+
 // Puts the rows in place of the handles in a piece of the model's answer (complete lines).
 // "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
 // "R3, R5", becomes the row or rows. A handle inside a sentence becomes the row's link. A line

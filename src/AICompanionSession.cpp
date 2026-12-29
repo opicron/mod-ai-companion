@@ -1415,6 +1415,11 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             CollectAnswerLinks(call.Result, job.Rows, job.RowLinks);
             job.ListStale = true;
             call.Alone = ProseView(call.Result, job.Rows);
+            // A route says how far each of its steps is, and an answer written from it told the way by those
+            // yards, which such an answer is never to state (its place links lead there): it reads the route
+            // without them.
+            if (ClassicToolName(call.Name, call.Arguments) == "flight_paths")
+                call.Alone = WithoutDistances(call.Alone);
         }
 
         // The model reads each entry as the row the player would get, plus the entry's other facts.
@@ -1730,6 +1735,45 @@ std::string SettledLine(std::string_view raw, LinkNames const& list, LineTidier 
     return line.substr(0, SettledLength(line, words, longNames));
 }
 
+// A question asked from the console whose character goes before its answer is complete and sent (it logged out):
+// the question is dropped, and whoever waits for its record (a test runner, for minutes) would learn neither that
+// none will come nor why. The record says so at once. It holds what the world thread owns of the job; the answer
+// checks and the usage counters are the worker's, which may still be writing them, and are left out. Not where
+// KeepRowRecord kept the record of a complete row answer, and never for a question that is reset or cancelled: a
+// record written then would be taken for the answer to the question asked next.
+void WriteAbortRecord(Config const& config, Session const& session)
+{
+    if (!session.Active || !session.Active->Eval || config.evalFile.empty())
+        return;
+
+    Job const& job = *session.Active;
+    if (job.AlsoModel && job.RowsDone != Clock::time_point{})
+        return;
+
+    nlohmann::json const record = {
+        { "character", job.Character },
+        { "replay", job.Replay },
+        { "snapshot", job.Snapshot },
+        { "style", job.Style.Name },
+        { "question", job.UserText },
+        { "lookups", job.Lookups },
+        { "rounds", job.Rounds },
+        { "reply_raw", session.Reply },
+        { "reply_shown", session.Shown },
+        { "seconds", std::chrono::duration<double>(Clock::now() - job.Started).count() },
+        { "error", "aborted: the character logged out before the answer was complete" }
+    };
+
+    std::ofstream file(config.evalFile, std::ios::app);
+    file << record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
+    if (!file)
+        LOG_ERROR("module.aicompanion", "mod-ai-companion: cannot write AICompanion.EvalFile \"{}\"",
+            config.evalFile);
+
+    LOG_INFO("module.aicompanion", "mod-ai-companion: {} logged out before its answer was complete: the question "
+        "was dropped and recorded as aborted", job.Character);
+}
+
 // Sends what the worker produced since the last flush. Returns false when the session should be dropped.
 bool Flush(ObjectGuid guid, Session& session, Config const& config)
 {
@@ -1741,6 +1785,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (!player && !session.Active->Replay)
     {
         KeepRowRecord(config, session);
+        WriteAbortRecord(config, session);
         Abort(session);
         return false;
     }
@@ -2706,7 +2751,9 @@ void OnLogout(Player* player)
     if (found == Sessions.end())
         return;
 
-    KeepRowRecord(GetConfig(), found->second);
+    Config const config = GetConfig();
+    KeepRowRecord(config, found->second);
+    WriteAbortRecord(config, found->second);
     Abort(found->second);
     Sessions.erase(found);
 }

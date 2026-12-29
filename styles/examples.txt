@@ -167,3 +167,12 @@ can a level 15 do warsong gulch, can i join arathi basin at 19 (one battleground
 where do night elves learn riding, where is the draenei riding trainer (a race is named: the race in the singular) => find_nearby {"role":"riding trainer","race":"night elf"}
 which rares in stranglethorn are good for level 40, what can a level 30 grind in desolace (a level that is not mine) => zone_creatures {"zone":"Stranglethorn Vale","rare":true,"for_level":40}
 which glyphs can a level 80 paladin use, what glyphs are there for a rogue => find_items {"category":"glyph","for_class":"paladin","for_level":80}
+where can a horde player buy arrows, who sells food to the alliance (something to buy, and a side is named) => find_nearby {"sells_kind":"ammo","for_faction":"horde"}
+what should a 300 tailor craft to level, what gives skill points in mining at 425 (a skill level the question names) => profession_info {"profession":"Tailoring","skill":300,"show":"skillups"}
+where is tuurem in dun morogh, where is blackwind valley in durotar (the question itself says which zone the place is in) => zone_info {"zone":"Tuurem","in_zone":"Dun Morogh"}
+how do i get to tuurem in dun morogh, the way to brann's base-camp in dragonblight (a place and the zone the question puts it in) => flight_paths {"to":"Tuurem","in_zone":"Dun Morogh"}
+can a level 20 hunter wear ironforge chain, can a horde mage use this item (a class, a level or a side that is not mine) => lookup_item {"query":"Ironforge Chain","for_class":"hunter","for_level":20}
+where can a level 20 horde rogue get green iron helm, where does an alliance player get it (where someone else gets an item) => item_sources {"query":"Green Iron Helm","for_level":20,"for_faction":"horde"}
+what does vancleef drop for a level 20 warrior, is his loot good for a mage (loot for another class or level than mine) => loot_table {"npc":"Edwin VanCleef","for_level":20,"for_class":"warrior"}
+tell me about hogger for a level 8, is hogger too hard for a level 10 (an NPC judged for a level that is not mine) => lookup_npc {"query":"Hogger","for_level":8}
+how do i get to scarlet monastery, the way to blackrock depths or dire maul (a dungeon called by the name its wings share: that name as it is) => flight_paths {"to":"Scarlet Monastery"}
