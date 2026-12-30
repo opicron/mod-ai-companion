@@ -704,16 +704,27 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         from = to;
     }
 
+    // Whether a row says what a row seen before says, in words or as the same text: two lookups write "Your quest
+    // log is empty" once as a verdict and once as an entry, and those two are read differently above.
+    auto const seenBefore = [&](std::set<std::string>& seen, std::size_t row)
+    {
+        std::string const& text = *rows.Find(row);
+        bool const before = seen.count(words(row)) || seen.count(text);
+        seen.insert(words(row));
+        seen.insert(text);
+        return before;
+    };
+
     std::set<std::size_t> twice;
     auto const markRepeats = [&]
     {
         twice.clear();
         std::set<std::string> seenTexts;
         for (std::size_t const row : top)
-            seenTexts.insert(words(row));
+            seenBefore(seenTexts, row);
 
         for (std::size_t const row : body)
-            if (!seenTexts.insert(words(row)).second)
+            if (seenBefore(seenTexts, row))
                 twice.insert(row);
     };
 
@@ -928,7 +939,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         // Two verdicts that say the same are one line as well.
         std::set<std::string> seenTexts;
         for (std::size_t const row : sequence)
-            if (!twice.count(row) && !seenTexts.insert(words(row)).second)
+            if (!twice.count(row) && seenBefore(seenTexts, row))
                 twice.insert(row);
     }
 
@@ -1338,25 +1349,24 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     bool const closes = !verdictRows.empty() || !sent.empty() || gloss;
     if (!verdictRows.empty())
     {
-        // A sentence whose facts are all things the opening verdict row links, or two or more of its numbers,
-        // restates that row ("[Fyldren] is the nearest flight master, in Feathermoon Stronghold" under the row that
-        // says so; "it starts in 42 days and lasts 14 days" under "not running now (it starts in 42 days); it lasts
-        // 14 days"), when the places it links lie in the zones of the row's. One that mixes things and numbers is
-        // read part by part below: "needs no key" stood beside them.
+        // A sentence that links, counts and places nothing the shown rows do not restates them ("Your gear is fine
+        // for level 34; the only real upgrade is [Sickle Axe]" under the verdict and the axe's row; "The nearest
+        // anvil is in Stonard" under the anvil's row): every fact of it stands in the verdict or another shown row,
+        // and the places it links lie in their zones. One with no fact at all can only restate the verdict. One
+        // that adds a link, number or place stays, and is read part by part below.
         if (haveSentence)
         {
             std::set<std::string> placed;
             std::set<std::string> rowPlaced;
             std::string const bare = WithoutPlaces(sentence, placed);
-            std::string const opening = WithoutPlaces(asShown(verdictRows.front()), rowPlaced);
-            std::vector<std::string> const said = Facts(bare);
-            auto const things = std::count_if(said.begin(), said.end(),
-                [](std::string const& fact) { return fact.find(':') != std::string::npos; });
-            if ((static_cast<std::size_t>(things) == said.size() || (!things && said.size() >= 2))
-                && RepeatsRow(bare, opening) && std::includes(rowPlaced.begin(), rowPlaced.end(), placed.begin(),
-                    placed.end()))
+            std::string rowsShown;
+            for (std::size_t const row : shownRows)
+                rowsShown += WithoutPlaces(asShown(row), rowPlaced) + "\n";
+
+            if ((Facts(bare).empty() || RepeatsRow(bare, rowsShown))
+                && std::includes(rowPlaced.begin(), rowPlaced.end(), placed.begin(), placed.end()))
             {
-                answer.Notes.emplace_back("the model's sentence only restated the opening verdict row: left out");
+                answer.Notes.emplace_back("the model's sentence stated nothing the shown rows do not: left out");
                 sentence.clear();
                 haveSentence = false;
             }
@@ -1831,8 +1841,8 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(led.KindOf(1) == RowKind::Verdict && led.Adopted(1) && led.Lookups().front().Adopted.Verdicts == 1
             && brief("R3\nR2\n", led) == "R1 R2 R3" && brief("R1\nR2\n", led) == "R1 R2",
             "a verdict row goes with its lookup's rows and is not added again when the model showed it");
-        ComposedAnswer const again = ComposeAnswer("R1\nR2\nR1: fine, R2 is the pick.\n", led, {}, hooks);
-        expect(Brief(again) == "R1 R2 S" && SentenceOf(again) == "Fine, [[item:1]] is the pick.",
+        ComposedAnswer const again = ComposeAnswer("R1\nR2\nR1: fine, R3 is the pick.\n", led, {}, hooks);
+        expect(Brief(again) == "R1 R2 S" && SentenceOf(again) == "Fine, [[item:2]] is the pick.",
             "a verdict row written again with a note leaves the note as the closing sentence");
 
         RowBook skills;
@@ -1885,7 +1895,7 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         whole.BeginList({});
         whole.Add("[[loc:33:27.6:76.7:Booty Bay]]  [[dim:part of Stranglethorn Vale]]");
         whole.EndLookup({}, true);
-        expect(whole.Certain() == std::vector<std::size_t>{ 1 } && brief("Some words.\n", whole) == "R1 S",
+        expect(whole.Certain() == std::vector<std::size_t>{ 1 } && brief("It takes 3 more levels.\n", whole) == "R1 S",
             "a verdict registered for the whole of the only lookup opens the answer whatever the model writes");
 
         RowBook loot;
@@ -1953,6 +1963,17 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         twice += Entry(same, "- c", "minimum level 80  [[bad:too low]]");
         same.EndLookup(twice, true);
         expect(brief("R1\nR2\nR3\n", same) == "R1 R2", "a text two rows share is shown once");
+
+        RowBook log;
+        log.BeginLookup("find quests", "{}");
+        std::string offered = Entry(log, "- q", "[[quest:2]]");
+        offered += Entry(log, "- empty", "[[bad:Your quest log is empty]]: you have no quests.");
+        log.EndLookup(offered, true);
+        log.BeginLookup("find quests", R"({"in_log":true})");
+        log.Add("[[bad:Your quest log is empty]]: you have no quests.", RowKind::No);
+        log.EndLookup({}, true);
+        expect(brief("R1\nR2\n", log) == "R3 R1",
+            "a verdict and an entry of two lookups with the same text are shown once");
     }
 
     // The sentence under a verdict of the server.
@@ -1966,10 +1987,11 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
 
         ComposedAnswer const trimmed = ComposeAnswer(
             "R2\nAlso level 26 against 66 here.\n"
-            "[[dungeon:225]] needs no key, but at level 26 you are far below its level 66 minimum.\n",
+            "[[dungeon:225]] needs no key and drops [[item:9]], but at level 26 you are far below its level 66 "
+            "minimum.\n",
             book, {}, hooks);
-        expect(Brief(trimmed) == "R1 R2 S" && SentenceOf(trimmed) == "[[dungeon:225]] needs no key."
-            && trimmed.Notes.size() == 2,
+        expect(Brief(trimmed) == "R1 R2 S"
+            && SentenceOf(trimmed) == "[[dungeon:225]] needs no key and drops [[item:9]]." && trimmed.Notes.size() == 2,
             "under a verdict the sentence closes the answer without the part that restates two of its numbers; a "
             "line above it that only restates them goes");
 
@@ -1985,10 +2007,12 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         std::string found = Entry(near, "Verdict (worked out by the server): the nearest.",
             "[[npc:7]] [[loc:1:2.0:3.0:>49 yd W;Town]], Flight Master, stands nearest, in Town.");
         found += Entry(near, "- other", "[[npc:8]] stands in Village.");
+        found += Entry(near, "- third", "[[npc:9]] stands in Hamlet.");
         near.EndLookup(found, true);
         ComposedAnswer const restated = ComposeAnswer(
             "R2\n[[npc:7]] is the nearest, close by in [[loc:1:50.0:50.0:Zone]].\n", near, {}, hooks);
-        ComposedAnswer const more = ComposeAnswer("R2\n[[npc:7]] is nearer than [[npc:8]].\n", near, {}, hooks);
+        ComposedAnswer const listed = ComposeAnswer("R2\n[[npc:7]] is nearer than [[npc:8]].\n", near, {}, hooks);
+        ComposedAnswer const more = ComposeAnswer("R2\n[[npc:7]] is nearer than [[npc:9]].\n", near, {}, hooks);
         ComposedAnswer const away = ComposeAnswer("R2\n[[npc:7]] also visits [[loc:5:50.0:50.0:Coast]].\n", near, {},
             hooks);
 
@@ -2000,11 +2024,26 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         off.EndLookup(told, true);
         ComposedAnswer const again = ComposeAnswer(
             "R2\nLove is in the Air is not running; it starts in 42 days and lasts 14 days.\n", off, {}, hooks);
-        expect(Brief(restated) == "R1 R2" && restated.Notes.size() == 1
-            && SentenceOf(more) == "[[npc:7]] is nearer than [[npc:8]]." && Brief(away) == "R1 R2 S"
+        expect(Brief(restated) == "R1 R2" && restated.Notes.size() == 1 && Brief(listed) == "R1 R2"
+            && SentenceOf(more) == "[[npc:7]] is nearer than [[npc:9]]." && Brief(away) == "R1 R2 S"
             && Brief(again) == "R1 R2",
-            "a sentence that only names the things, or two or more numbers, of the opening verdict row goes; one "
-            "that names more, or a place in another zone, stays");
+            "a sentence that names only things, numbers and places of the shown rows goes; one that names a row "
+            "the answer does not show, or a place in another zone, stays");
+
+        RowBook gear;
+        gear.BeginLookup("me upgrades", "{}");
+        std::string judged = Entry(gear, "Verdict (worked out by the server): fine.",
+            "Your gear is [[good:fine]] for level 34.");
+        judged += Entry(gear, "- one-hand", "One-hand: [[item:1602]] ([[good:+10]]) drops from [[npc:2287]].");
+        gear.EndLookup(judged, true);
+        ComposedAnswer const upgrade = ComposeAnswer(
+            "R1\nR2\nYour gear is fine for level 34; the only real upgrade is R2, a rare drop.\n", gear, {}, hooks);
+        ComposedAnswer const words = ComposeAnswer("R1\nR2\nThe axe is the one to get.\n", gear, {}, hooks);
+        ComposedAnswer const added = ComposeAnswer("R1\nR2\nIt drops for 1 in 300 kills.\n", gear, {}, hooks);
+        expect(Brief(upgrade) == "R1 R2" && upgrade.Notes.size() == 1 && Brief(words) == "R1 R2"
+            && SentenceOf(added) == "It drops for 1 in 300 kills.",
+            "under a verdict a sentence whose facts stand in the verdict and another shown row goes, and so does one "
+            "with no link, number or place at all; one with a number of its own stays");
     }
 
     // A list its lookup calls whole.

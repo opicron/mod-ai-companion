@@ -238,6 +238,21 @@ AICompanion.Answer = "rows"
 #     Default:     "me,route,nearby,find,explain"
 AICompanion.CompactTools = "me,route,nearby,find,explain"
 
+# AICompanion.ShortDefinitions
+#     Description: Offer the lookups to the model with short descriptions:
+#                  the same lookups and compact tools, with the same
+#                  argument names, types and values, each description cut
+#                  to what choosing a lookup and filling its arguments
+#                  takes (no question examples, which the worked examples
+#                  give; a note that several kinds of a compact tool share
+#                  is written once). With the default AICompanion.CompactTools
+#                  the lookup definitions take about 25,800 bytes of every
+#                  request instead of 43,700. 0 sends every request as
+#                  before. A self-test at start names any lookup or
+#                  argument without a short description.
+#     Default:     0
+AICompanion.ShortDefinitions = 0
+
 # AICompanion.Compose
 #     Description: How a complete answer of a style that works with rows is
 #                  put together. 1: by the composer (AICompanionCompose):

@@ -233,6 +233,9 @@ struct Job
     std::vector<std::string> LongNames;
     std::string              Ahead;
     std::size_t              AheadDiffered = 0; // lines that read differently when whole than what had gone on
+
+    // When the addon last got a keepalive for this question (see Flush). World thread only.
+    Clock::time_point KeptAlive = Clock::now();
 };
 
 struct ChatTurn
@@ -262,6 +265,7 @@ struct Session
     std::string          Shown;  // what was sent: rows in place of handles, links made, lines tidied
     bool                 Styled = true; // the addon draws styled parts (protocol 2); false: plain words
     bool                 PlaceLabels = true; // the addon shows a place link's own label (protocol 3)
+    bool                 LinkLevels = true;  // the addon reads a node's skill and a dungeon's levels (protocol 4)
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
@@ -742,25 +746,18 @@ std::string LookupKind(std::string const& name, std::string const& argumentsJson
     return kind.empty() ? name : name + " " + kind;
 }
 
-// The name a failed lookup was looking for, from its arguments ("query", "name", "item", "npc"...);
-// empty when the lookups were not about a named thing.
+// The name a failed lookup found nothing under, as the lookup itself reports it (ToolCall::MissedName); empty when
+// none missed for that reason. The text of another argument (a filter such as "16 slot" that matched no bag) names
+// nothing that could be missing from the data.
 std::string NamedTarget(std::vector<ToolCall> const& calls)
 {
     for (ToolCall const& call : calls)
     {
-        nlohmann::json const arguments = nlohmann::json::parse(call.Arguments, nullptr, false);
-        if (!arguments.is_object())
-            continue;
-
-        for (char const* const key : { "query", "name", "item", "npc", "dungeon", "faction" })
-            if (auto const found = arguments.find(key); found != arguments.end() && found->is_string())
-            {
-                // An id is not a name anyone asked about.
-                std::string const& text = found->get_ref<std::string const&>();
-                if (text.size() >= 3 && text.size() <= 80 && text.find(':') == std::string::npos
-                    && text.find_first_not_of("0123456789 ") != std::string::npos)
-                    return text;
-            }
+        // An id is not a name anyone asked about.
+        std::string const& text = call.MissedName;
+        if (!call.Usable && text.size() >= 3 && text.size() <= 80 && text.find(':') == std::string::npos
+            && text.find_first_not_of("0123456789 ") != std::string::npos)
+            return text;
     }
 
     return {};
@@ -1387,6 +1384,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
     {
         // Lookups about the world need no character, so they are simply run.
         std::string const live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable, &job.Rows);
+        call.MissedName = LastMissedName();
         if (live.find("reads a character") == std::string::npos)
             return live;
 
@@ -1397,6 +1395,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
 
     job.RecordedUsed[found] = true;
     call.Usable = job.Recorded[found].value("usable", true);
+    call.MissedName = job.Recorded[found].value("missed_name", std::string());
     std::string const result = job.Recorded[found].value("result", std::string());
     job.Rows.ReleaseIn(result);
     // What the rows of this lookup are is kept as data. A recording says it in its text only: it is adopted.
@@ -1457,10 +1456,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
     ++job.Rounds;
     for (ToolCall& call : calls)
     {
+        // Under the lookup's own name ("find" with kind items is find_items): the addon's progress line is keyed by it.
         std::size_t offset = 0;
         if (player)
             Send(player, "T~" + job.Id + "~"
-                + TakeEscapedPiece(call.Name + " " + call.Arguments, offset, MaxReasonBytes, true));
+                + TakeEscapedPiece(ClassicToolName(call.Name, call.Arguments) + " " + call.Arguments, offset,
+                    MaxReasonBytes, true));
         double lookupMs = 0.0;
         std::size_t const lookupsBefore = job.Rows.Lookups().size();
 
@@ -1495,6 +1496,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             // a question recorded under either kind of style can be asked again under the other.
             job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
             call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable, &job.Rows);
+            call.MissedName = LastMissedName();
             if (call.Usable && job.LookupNote.size() < 600)
                 job.LookupNote += (job.LookupNote.empty() ? "" : "; ") + call.Name + " " + call.Arguments;
 
@@ -1552,7 +1554,8 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 
         if (job.Eval)
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
-                                    { "usable", call.Usable }, { "ms", lookupMs }, { "result", call.Result },
+                                    { "usable", call.Usable }, { "missed_name", call.MissedName }, { "ms", lookupMs },
+                                    { "result", call.Result },
                                     // The row of the one thing it explained, for a replay (see RecordedResult).
                                     { "subject", job.Rows.Lookups().size() > lookupsBefore
                                                      ? job.Rows.Lookups().back().Subject : std::size_t(0) },
@@ -1586,8 +1589,8 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 // Sends as much of `outbox` as fits in a few addon messages, turning [[kind:id]]
 // markers into link tokens. Returns how many bytes of `outbox` were consumed.
 // Text that may still become a marker or a complete UTF-8 sequence is held back
-// unless `final`.
-std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final)
+// unless `final`. `levels`: the addon reads the levels some links carry (protocol 4, see ResolveLink).
+std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels)
 {
     std::string_view const text = outbox;
     std::size_t offset = 0;
@@ -1634,7 +1637,7 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
             break;
 
         std::string const link = close != std::string_view::npos && close - marker <= MaxMarkerLength
-            ? ResolveLink(text.substr(marker + 2, close - marker - 2)) : std::string();
+            ? ResolveLink(text.substr(marker + 2, close - marker - 2), levels) : std::string();
         if (link.empty())
         {
             // Not a marker we understand: let the brackets through as ordinary text.
@@ -2417,9 +2420,18 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     }
 
     if (player)
-        session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done));
+        session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done, session.LinkLevels));
     else
         session.Outbox.clear();
+
+    // The addon gives up on a question after 45 s without a message for it. A queue, a slow model call, a retry
+    // and the second answer of "both" each can be silent longer, so a sign of life goes out while the question
+    // is open. An older addon counts any message with the question's id as one and ignores the verb.
+    if (player && Clock::now() - job.KeptAlive >= std::chrono::seconds(15))
+    {
+        job.KeptAlive = Clock::now();
+        Send(player, "K~" + job.Id);
+    }
 
     if (!done || !session.Outbox.empty())
         return true;
@@ -2504,6 +2516,12 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             // to repeat, and the model asked the player what was meant. So do its links, read now, from which the
             // next question's state says what the conversation is about: "is there an inn there" was searched
             // around the asker or answered from a zone card.
+            // That a list was cut goes along too: the history text leaves its "(N more not shown)" out, and "show
+            // all" a turn later did not know that more existed or how many.
+            if (std::size_t const hidden = job.Style.Rows ? job.Rows.HiddenBehind(job.Listed) : 0;
+                hidden && !job.LookupNote.empty())
+                job.LookupNote += Acore::StringFormat("; list cut: {} more not shown", hidden);
+
             session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown), job.LookupNote,
                                         std::string(), ReadAnswer(player, session.Shown) });
             session.Shown.clear();
@@ -2534,6 +2552,8 @@ void Start()
     std::size_t passed = 0;
     std::vector<std::string> failures = RunSelfTests(passed);
     for (std::string& problem : ToolSchemaProblems(nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false)))
+        failures.push_back(std::move(problem));
+    for (std::string& problem : ShortDefinitionProblems())
         failures.push_back(std::move(problem));
     for (std::string const& failure : failures)
         LOG_ERROR("module.aicompanion", "mod-ai-companion: self-test FAILED: {}", failure);
@@ -2731,6 +2751,7 @@ void HandleMessage(Player* player, std::string_view payload)
             Session& session = Sessions[player->GetGUID()];
             session.Styled = protocol >= 2;
             session.PlaceLabels = protocol >= 3;
+            session.LinkLevels = protocol >= 4;
             remembers = !session.History.empty();
         }
 

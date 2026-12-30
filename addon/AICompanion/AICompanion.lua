@@ -9,6 +9,8 @@
 --   REQ~<id>~<i>/<n>~<text chunk>       D~<id>~<escaped text>
 --   CANCEL~<id>                         END~<id>
 --   RESET                               ERR~<id>~<reason>
+--                                       T~<id>~<lookup> <arguments>   (progress)
+--                                       K~<id>   (keepalive while the server works on the question)
 --
 -- Escapes in D/ERR text: "\n" newline, "\\" backslash, and server-made links
 --   \Li<entry>^<quality>^<name>\E                        item
@@ -16,12 +18,14 @@
 --   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
 
 local PREFIX = "AICMP"
-local PROTOCOL = 3   -- 2: styled parts and money (see BuildLink); 3: place links may carry a label
+-- 2: styled parts and money (see BuildLink); 3: place links may carry a label; 4: object links may carry the
+-- gathering skill a node needs, dungeon links the Dungeon Finder's levels
+local PROTOCOL = 4
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
 local SPLIT_AT = 1000          -- start a new text block past this many bytes
-local RESPONSE_TIMEOUT = 45    -- seconds without any server message
+local RESPONSE_TIMEOUT = 45    -- seconds without any server message; a working server sends K every 15 s
 local HANDSHAKE_TIMEOUT = 5    -- same, when the server never answered HELLO
 
 -- Player settings, kept in AICompanionDB. Opacity and scale are percentages
@@ -226,10 +230,11 @@ local function BuildLinkText(token)
             return COLOR_SPELL .. "|Hspell:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "o" then
-        -- A game object: an altar, a chest, a spot to use an item at.
-        local id, name, location = body:match("^(%d+)%^([^%^]*)%^(.*)$")
+        -- A game object: an altar, a chest, a spot to use an item at. A herb or ore node also says
+        -- the skill it needs (protocol 4); an older server sends three fields.
+        local id, name, location, skill = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^?(.*)$")
         if id then
-            objectInfo[id] = { name = name, location = location }
+            objectInfo[id] = { name = name, location = location, skill = skill }
             return COLOR_OBJECT .. "|Haicobj:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "p" then
@@ -264,9 +269,10 @@ local function BuildLinkText(token)
             return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. ":" .. title .. "|h[" .. text .. "]|h|r"
         end
     elseif kind == "d" then
-        local id, name, kindText, entrance = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^(.*)$")
+        -- The Dungeon Finder's levels come last (protocol 4); an older server sends four fields.
+        local id, name, kindText, entrance, levels = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^([^%^]*)%^?(.*)$")
         if id then
-            dungeonInfo[id] = { name = name, kind = kindText, entrance = entrance }
+            dungeonInfo[id] = { name = name, kind = kindText, entrance = entrance, levels = levels }
             return COLOR_DUNGEON .. "|Haicdgn:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     end
@@ -652,6 +658,10 @@ local function OnLinkEnter(self, link)
         end
         GameTooltip:AddLine(info.name, 1, 1, 1)
         GameTooltip:AddLine("Object", 1, 0.82, 0)
+        -- Plain: whether the player has the skill is the row's verdict, worked out by the server.
+        if info.skill and info.skill ~= "" then
+            GameTooltip:AddLine("Needs " .. info.skill, 1, 1, 1)
+        end
         if info.location ~= "" then
             GameTooltip:AddLine(info.location, 0.4, 0.8, 1, true)
         end
@@ -690,6 +700,11 @@ local function OnLinkEnter(self, link)
         GameTooltip:AddLine(info.name, 1, 1, 1)
         if info.kind ~= "" then
             GameTooltip:AddLine(info.kind, 1, 0.82, 0)
+        end
+        -- Not coloured by the player's level: a question may be about another level, and the row says which fits.
+        if info.levels and info.levels ~= "" then
+            GameTooltip:AddLine((info.levels:find("-", 1, true) and "Dungeon Finder levels " or "Dungeon Finder level ")
+                .. info.levels, 1, 1, 1)
         end
         if info.entrance ~= "" then
             GameTooltip:AddLine("Entrance: " .. info.entrance, 0.4, 0.8, 1, true)
@@ -796,8 +811,9 @@ local function OnLinkClick(self, link, text, mouseButton)
     end
     -- A plain click on something that has a place sets a waypoint to it: from what the server sent
     -- with the row, or by asking the server where it is now. Shift, Ctrl and Alt keep their own use.
+    -- Without Zygor or TomTom there is no arrow to set: a quest opens its own window below instead.
     local wayKind, wayId, way = WayFor(link)
-    if wayKind and not IsAltKeyDown() and not IsShiftKeyDown() and not IsControlKeyDown() then
+    if wayKind and WaypointAddon() and not IsAltKeyDown() and not IsShiftKeyDown() and not IsControlKeyDown() then
         if way and (tonumber(way.x) ~= 0 or tonumber(way.y) ~= 0) then
             SetWaypoint(way.zone, way.x, way.y, text and text:match("%[(.-)%]") or "")
         elseif state.way then
@@ -828,7 +844,7 @@ local function OnLinkClick(self, link, text, mouseButton)
         if IsAltKeyDown() and state.travel then
             SendAddonMessage(PREFIX, "GO~zonexy~" .. placeZone .. "~" .. placeX .. "~" .. placeY, "WHISPER",
                 UnitName("player"))
-        elseif not IsAltKeyDown() then
+        elseif not IsAltKeyDown() and WaypointAddon() then
             SetWaypoint(placeZone, placeX, placeY, (placeTitle:gsub("_", " ")))
         end
         return
@@ -1034,13 +1050,36 @@ local function AnimateStatus()
     DrawStatus()
 end
 
+-- By the lookup's own name: the server sends that for a compact call too (find_items for "find" with kind items).
 local TOOL_STATUS = {
     find_items = "Searching items...",
+    find_quests = "Searching quests...",
+    find_enchants = "Searching enchants...",
+    zone_creatures = "Checking the creatures of a zone...",
+    gathering_spots = "Looking for gathering spots...",
+    class_spells = "Checking class spells...",
+    profession_info = "Checking professions...",
     item_sources = "Checking where items come from...",
     lookup_item = "Looking up an item...",
     lookup_quest = "Looking up a quest...",
     lookup_npc = "Looking up an NPC...",
+    lookup_object = "Looking up an object...",
+    lookup_spell = "Looking up a spell...",
+    lookup_dungeon = "Looking up a dungeon...",
+    lookup_name = "Looking up a name...",
+    npc_offers = "Checking what an NPC offers...",
+    loot_table = "Checking loot...",
+    quest_chain = "Following a quest chain...",
+    zone_info = "Looking up a zone...",
+    flight_paths = "Working out the way...",
+    find_nearby = "Searching nearby...",
     list_inventory = "Checking your bags...",
+    character_stats = "Checking your stats...",
+    talents = "Checking talents...",
+    reputation = "Checking reputation...",
+    party_status = "Checking your group...",
+    read_guide = "Reading the guide...",
+    general_knowledge = "Answering from general knowledge...",
 }
 
 -- The server says the text streamed so far was only the model talking to itself before a lookup.
@@ -1303,6 +1342,9 @@ local function OnServerMessage(message)
         RetractAnswer()
     elseif verb == "T" then
         ToolCalled(Decode(body))
+    elseif verb == "K" then
+        -- The server is still working on the question (a slow model call, a retry, the second answer):
+        -- the time of this message, set above, is all it carries, and it keeps the timeout from firing.
     elseif verb == "END" then
         FlushLooseWaypoint()
         FinishAnswer()

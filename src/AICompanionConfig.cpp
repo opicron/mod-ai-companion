@@ -71,6 +71,7 @@ void LoadConfig()
     c.answerByModel   = answer == "model";
     c.answerBoth      = answer == "both";
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
+    c.shortDefinitions = sConfigMgr->GetOption<bool>("AICompanion.ShortDefinitions", false);
     c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", true);
     c.evalFile        = sConfigMgr->GetOption<std::string>("AICompanion.EvalFile", "");
     c.evalAlsoModel   = sConfigMgr->GetOption<bool>("AICompanion.EvalAlsoModel", false);

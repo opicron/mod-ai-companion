@@ -304,6 +304,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.Compose` | `1` | How a complete answer is put together. `0`: by the earlier steps, kept for comparison. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
 | `AICompanion.EvalAlsoModel` | `0` | For tests: a console question answered with rows also gets a model-written answer from the same lookups, kept beside it in the record. Never for a player's own question. |
+| `AICompanion.ShortDefinitions` | `0` | `1` sends shorter descriptions of the lookups to the model (about 40% fewer bytes); experimental. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |
 | `AICompanion.Travel.MinSecurity` | `2` | Who may travel. |
 | `AICompanion.Debug` | `0` | Log questions, lookups and replies. |

@@ -225,3 +225,9 @@ can a priest use a staff, can a rogue use bows, which classes can wear plate (a 
 what do i get for a random heroic at 80, reward for the daily random dungeon, what does the random dungeon give (the level only when the question names one) => lookup_dungeon {"random":true,"level":80}
 can i ride yet, can i learn riding now, how fast will my next riding be => find_nearby {"role":"riding trainer"}
 what level can a death knight get a mount, when does a night elf hunter get its first mount, how fast is each riding rank (a class is named: give it; none for the ranks in general) => class_spells {"riding":true,"class":"death knight"}
+what does war stomp do, what level is shadowmeld, what does stoneform remove, what does this racial trait do (never from memory) => lookup_spell {"query":"War Stomp"}
+are there cooking dailies, fishing daily in Grizzly Hills, which jewelcrafting quests are there => find_quests {"profession":"Cooking","repeat":"daily"}
+how much hit rating is 1% at 70, what is 1% haste at level 80 for a paladin, how much crit rating do i need for 1% (only the conversion, no caps) => character_stats {"ratings":true,"for_level":70}
+which minor glyphs can my priest get, what major glyphs can i use (a kind of glyph is named) => find_items {"glyph_type":"minor","usable_by_player":true}
+do i have empty sockets, which of my gear has no gems in it (worn gems are not in the character state) => find_enchants {}
+can a rogue wear mail, when can my hunter wear mail, can druids wear plate later on (a class and a kind of armor or weapon, no item named) => class_spells {"class":"rogue","can_use":"mail"}

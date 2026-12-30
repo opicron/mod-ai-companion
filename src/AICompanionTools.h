@@ -73,6 +73,10 @@ std::string LandOf(std::uint32_t map, float x, float y);
 // in the configuration standing in for the lookups they replace. Safe from any thread.
 std::string ToolDefinitionsFor();
 
+// AICompanion.ShortDefinitions: a short description for something that is no lookup or argument (it is never
+// sent), and a lookup or argument without one (it keeps its full description). Empty when they match.
+std::vector<std::string> ShortDefinitionProblems();
+
 // The tool instructions with the names of the compact tools that are switched on.
 std::string ToolInstructionsFor();
 
@@ -89,6 +93,10 @@ inline constexpr std::string_view GeneralKnowledgeTool = "general_knowledge";
 // handle; of a ranked list only the first few entries are shown, and only those can be used.
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
     bool* usable = nullptr, RowBook* rows = nullptr);
+
+// The name the last ExecuteTool call found nothing under, when it missed because nothing on this server is called
+// that; empty for any other result (a filter or a search that matched nothing, a bad argument). Read right after it.
+std::string const& LastMissedName();
 
 // Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...": of several
 // the nearest that deals with `player`; empty when the data does not say. World thread only.
@@ -204,8 +212,9 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
 
 // Turns the body of a [[...]] marker, such as "item:49623", into a wire link
 // token (see AICompanionProtocol.h). Returns an empty string when the marker
-// is malformed or names something that does not exist.
-std::string ResolveLink(std::string_view marker);
+// is malformed or names something that does not exist. With `levels` (an addon of protocol 4) a node's link
+// carries the skill it needs and a dungeon's link its levels.
+std::string ResolveLink(std::string_view marker, bool levels = false);
 }
 
 #endif

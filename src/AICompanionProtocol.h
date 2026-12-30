@@ -17,6 +17,7 @@
 //   GO~<kind>~<id>                        NOTE~<escaped text>
 //   GO~zonexy~<zone>~<x>~<y>
 //                                         T~<id>~<tool name> <arguments>
+//                                         K~<id>
 //
 // GO asks to be taken to a link's target (kind npc, quest, dungeon or object), or to
 // a point on a zone map (zone = area id or English name, x and y = map
@@ -25,8 +26,12 @@
 // "travel" when the player may use GO, and "history" when the server still remembers this
 // login's conversation.
 //
-// One T per lookup the model makes, escaped like D text and cut short if long;
-// the addon shows it as progress.
+// One T per lookup the model makes, under the lookup's own name (find_items, not
+// "find"), escaped like D text and cut short if long; the addon shows it as progress.
+//
+// K is a keepalive, sent about every 15 s while a question is open, so a slow
+// answer is not given up on. Any message with the question's id counts as one,
+// so an addon that does not know K still waits.
 //
 // Text in D messages is escaped so a message never contains a raw newline:
 // backslash -> "\\", newline -> "\n". Carriage returns and other control
@@ -38,8 +43,10 @@
 //   \Li<entry>^<quality>^<name>\E                        item
 //   \Lq<id>^<level>^<title>\E                            quest
 //   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
-//   \Ld<id>^<name>^<type>^<entrance>\E                   dungeon or raid
-//   \Lo<entry>^<name>^<location>\E                       game object (altar, chest, ...)
+//   \Ld<id>^<name>^<type>^<entrance>[^<levels>]\E        dungeon or raid; levels ("18-25", the Dungeon
+//                                                        Finder's) from protocol 4
+//   \Lo<entry>^<name>^<location>[^<skill>]\E             game object (altar, chest, ...); skill ("Mining 175",
+//                                                        what a herb or ore node needs) from protocol 4
 //   \Ls<id>^<name>\E                                     spell (the client has the tooltip)
 //   \Lt<style>^<text>\E                                  a styled part of a row; style is d (dim),
 //                                                        g (good), w (warn) or b (bad). Protocol 2.
@@ -59,7 +66,8 @@ namespace AICompanion
 {
 constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
-constexpr unsigned         ProtocolVersion = 3; // 2: styled parts and money tokens; 3: place links with a label
+// 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links
+constexpr unsigned         ProtocolVersion = 4;
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

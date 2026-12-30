@@ -57,7 +57,9 @@ struct NameHit
 {
     std::uint32_t Name = 0;                 // the number of the name in its index, for Ids and Text
     NameTier      Tier = NameTier::Close;
-    float         Score = 0.0f;             // SliceScore of the name and the query
+    float         Score = 0.0f;             // SliceScore of the name and the query; a close name that the query is
+                                            // with two neighbouring letters the other way round scores as the
+                                            // name itself, sharing all the slices it can
     std::uint16_t Shared = 0;               // the slices both have, and
     std::uint16_t Slices = 0;               // the slices of the name: Score is 2 x Shared / (Slices + the query's)
 };
@@ -131,7 +133,8 @@ public:
     //   a Prefix or Words name is when it is the only name of the kind that matches as written: one name that
     //   starts with the query is not taken beside names that hold its words, and a close name takes nothing away;
     //   a Close name, which decides only when no name matches as written, is at a score of 0.5 or more that
-    //   stands 0.1 or more above the next close name of the kind.
+    //   stands 0.1 or more above the next close name of the kind, leaving out the names that are that name with
+    //   more words of which the query has no slice, as long as that name accounts for every word of the query.
     // FindAcross adds what the other kinds have to say about it.
     NameFound Find(std::string_view query, std::size_t limit) const;
     NameFound Find(NameQuery const& query, std::size_t limit) const;

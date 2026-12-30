@@ -454,7 +454,6 @@ std::string BuildSnapshot(Player* player)
                   player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_MAGIC),
                   player->SpellBaseHealingBonusDone(SPELL_SCHOOL_MASK_MAGIC)));
 
-    out += DescribeGroup(player);
     // The difficulty the next instance is entered in, as the character has set it: "is my dungeon set to heroic".
     Difficulty const raidMode = player->GetRaidDifficulty();
     out += Acore::StringFormat("Difficulty set: dungeons {}, raids {} players{}\n",
@@ -555,6 +554,10 @@ std::string BuildSnapshot(Player* player)
     }
 
     out += professions.empty() ? "Professions: none\n" : "Professions:\n" + professions;
+    // The group last of what a cut may shorten: in a raid of bots its member lines pushed the gear and the
+    // professions out of the state.
+    std::size_t const groupAt = out.size();
+    out += DescribeGroup(player);
     tail += Acore::StringFormat("Free bag slots: {}\n", FreeBagSlotsText(player));
 
     uint32 const money = player->GetMoney();
@@ -684,7 +687,9 @@ std::string BuildSnapshot(Player* player)
     {
         out.resize(MaxSnapshotBytes > tail.size() ? MaxSnapshotBytes - tail.size() : 0);
         out.resize(out.rfind('\n') == std::string::npos ? 0 : out.rfind('\n') + 1);
-        out += "(the rest of the character state was left out for length)\n";
+        out += out.size() > groupAt
+            ? "(the rest of the group was left out for length; a lookup of the party lists every member)\n"
+            : "(the rest of the character state was left out for length)\n";
     }
 
     return out + tail;

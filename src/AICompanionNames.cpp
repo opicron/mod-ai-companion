@@ -711,6 +711,58 @@ NameFound NameIndex::Find(std::string_view query, std::size_t limit) const
     return Find(NameQuery(query), limit);
 }
 
+namespace
+{
+// Whether two normal forms are the same but for two neighbouring letters the other way round ("faer" and "fear").
+bool SwappedPair(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+
+    std::size_t const at = static_cast<std::size_t>(std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin());
+    return at + 1 < a.size() && a[at] == b[at + 1] && a[at + 1] == b[at] && a[at] != ' ' && a[at + 1] != ' '
+        && a.substr(at + 2) == b.substr(at + 2);
+}
+
+// Whether a normal form is another one with more words to it: "raw longjaw mud snapper" holds "longjaw mud snapper".
+bool HoldsWhole(std::string_view name, std::string_view part)
+{
+    for (std::size_t at = name.find(part); name.size() > part.size() && at != std::string_view::npos;
+         at = name.find(part, at + 1))
+        if ((!at || name[at - 1] == ' ') && (at + part.size() == name.size() || name[at + part.size()] == ' '))
+            return true;
+
+    return false;
+}
+
+// Whether a name accounts for every word of a query: it has as many words or more, or each word of the query has a
+// slice of it. A word beyond the name's that shares none may be a word of a longer name typed wrong: "te tome of
+// divinity" is The Tome of Divinity as much as Tome of Divinity, "stormwind o" Stormwind Ho! as much as Stormwind.
+bool AccountsForWords(std::string_view name, std::string_view query)
+{
+    std::size_t nameWords = 0;
+    std::size_t queryWords = 0;
+    EachWord(name, [&nameWords](std::string_view) { ++nameWords; });
+    EachWord(query, [&queryWords](std::string_view) { ++queryWords; });
+    if (queryWords <= nameWords)
+        return true;
+
+    std::vector<std::uint32_t> slices;
+    SlicesOfNormal(name, slices);
+    bool every = true;
+    EachWord(query, [&slices, &every](std::string_view word)
+    {
+        bool shares = false;
+        WordSlices(word, [&slices, &shares](std::uint32_t slice)
+        {
+            shares = shares || std::binary_search(slices.begin(), slices.end(), slice);
+        });
+        every = every && shares;
+    });
+    return every;
+}
+}
+
 NameFound NameIndex::Find(NameQuery const& query, std::size_t limit) const
 {
     NameFound found;
@@ -842,9 +894,19 @@ NameFound NameIndex::Find(NameQuery const& query, std::size_t limit) const
         kept += (shared != Taken) & CloseEnough(shared, _sliceCounts[name], asked);
     }
 
-    BestNames nearest(std::max<std::size_t>(limit, 2), asked);  // the second tells whether the first stands clear
+    // Two neighbouring letters the other way round cost up to four slices on either side, and a short word all of
+    // them ("faer" shares none with Fear): a name the query is so is one fault off, and scored as the name itself.
+    auto const closeRanked = [this, &ranked, &query, asked](std::uint32_t name)
+    {
+        Ranked scored = ranked(name);
+        if (SwappedPair(Text(name), query._normal))
+            scored.Shared = std::min(scored.Slices, asked);
+
+        return scored;
+    };
+    BestNames nearest(limit, asked);
     for (std::size_t i = 0; i < kept; ++i)
-        nearest.Offer(ranked(close.Names[i]));
+        nearest.Offer(closeRanked(close.Names[i]));
 
     // The four tiers one behind the other. The close names are listed behind the names that match as written
     // and not left out beside them: "ebon knights" starts one name (Ebon Knight's Training Dummy) and is one
@@ -874,10 +936,29 @@ NameFound NameIndex::Find(NameQuery const& query, std::size_t limit) const
         found.Clear = words.Count() == 1;
     else if (!nearest.Kept().empty())
     {
-        NameHit const first = HitOf(nearest.Kept()[0], NameTier::Close, asked);
-        bool const alone = nearest.Kept().size() < 2;
-        NameHit const next = alone ? NameHit() : HitOf(nearest.Kept()[1], NameTier::Close, asked);
-        found.Clear = ClearlyAhead(first, alone ? nullptr : &next, asked);
+        // The next name is the closest that is not the first with more words, of which the query shares no slice:
+        // Raw Longjaw Mud Snapper is no other reading of "lonjaw mud snapper" than Longjaw Mud Snapper, while
+        // "whep bone dust" may well be Whelp Bone Dust. Only while the first name accounts for the query's words, a
+        // leading "the" aside. Weighed over every close name, not the few kept, so that what is clear does not hang
+        // on how many names were asked for.
+        Ranked const& first = nearest.Kept()[0];
+        std::string_view const normal = query._normal;
+        bool const accounted = AccountsForWords(Text(first.Name),
+            query._leadingThe ? normal.substr(LeadingThe.size()) : normal);
+        Ranked next;
+        bool any = false;
+        for (std::size_t i = 0; i < kept; ++i)
+            if (Ranked const other = closeRanked(close.Names[i]); other.Name != first.Name
+                && (!any || Closer(other.Shared, other.Slices, next.Shared, next.Slices, asked))
+                && !(accounted && counts[other.Name] == counts[first.Name]
+                    && HoldsWhole(Text(other.Name), Text(first.Name))))
+            {
+                next = other;
+                any = true;
+            }
+
+        NameHit const nextHit = HitOf(next, NameTier::Close, asked);
+        found.Clear = ClearlyAhead(HitOf(first, NameTier::Close, asked), any ? &nextHit : nullptr, asked);
     }
 
     return found;
@@ -1342,8 +1423,8 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
         expect(at(odd, banana) == "urban nana" && tier(banana) == NameTier::Close && !in(banana, NameTier::Words),
             "a long word of the query has to stand in the name in one piece, not as slices of two words");
         expect(bars.Hits.size() == 2 && bars.Hits[0].Score == bars.Hits[1].Score && at(odd, bars) == "bar"
-            && at(odd, bars, 1) == "bar bar" && !bars.Clear,
-            "of two equally close names the shorter one comes first");
+            && at(odd, bars, 1) == "bar bar" && bars.Clear,
+            "of two equally close names the shorter one comes first, and taken when the other is it with more words");
         expect(at(odd, initials) == "d e h t a" && tier(initials) == NameTier::Exact && initials.Clear
             && initials.Hits[0].Shared == 0 && initials.Hits[0].Score == 0.0f,
             "a name written without its spaces is found without a slice in common");
@@ -1355,6 +1436,48 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
             && floor.Hits[0].Score == 0.25f && !floor.Clear && NameQuery("barn thunderaxe").Slices() == 14
             && odd.Find("barn thunderaxe", 8).Hits.empty(),
             "a name is listed as close at a score of exactly 0.25 and not below, however few slices it has");
+    }
+    {
+        // "faer" shares no slice with "fear", and Glyph of Fade, with one slice of it, stood ahead of Glyph of Fear.
+        // A second name the query is so, with two other letters swapped, is as good a reading: then neither is taken.
+        NameIndex glyphs;
+        fill(glyphs, 800, { "Glyph of Fade", "Glyph of Fear", "Glyph of Fear Ward", "Glyph of Hex", "Glyph of Rip" });
+        glyphs.Seal();
+        NameIndex twice;
+        fill(twice, 900, { "Glyph of Fade", "Glyph of Fear", "Glyph of Fare" });
+        twice.Seal();
+        NameFound const fear = glyphs.Find("glyph of faer", 8);
+        NameFound const both = twice.Find("glyph of faer", 8);
+        expect(at(glyphs, fear) == "glyph of fear" && tier(fear) == NameTier::Close && fear.Clear
+            && fear.Hits[0].Score == 1.0f && SliceScore(NameSlices("Glyph of Fear"), NameSlices("glyph of faer")) < 0.7f
+            && glyphs.Find("glyph of faer", 1).Clear && !both.Clear && both.Hits.size() == 3
+            && both.Hits[1].Score == 1.0f && at(twice, both, 2) == "glyph of fade",
+            "a name the query is with two neighbouring letters swapped is one fault off and stands first");
+        // Raw Longjaw Mud Snapper stands right behind Longjaw Mud Snapper, but as that name with a word of which the
+        // query has no slice: no other reading of it. Asked with the word, the longer name is first; with a part of
+        // it ("whep"), the longer name is as good a reading.
+        NameIndex fish;
+        fill(fish, 950, { "Longjaw Mud Snapper", "Raw Longjaw Mud Snapper", "Recipe: Longjaw Mud Snapper",
+            "Bloated Mud Snapper", "Bone Dust", "Whelp Bone Dust" });
+        fish.Seal();
+        NameFound const snapper = fish.Find("lonjaw mud snapper", 8);
+        NameFound const raw = fish.Find("raw lonjaw mud snapper", 8);
+        NameFound const whelp = fish.Find("whep bone dust", 8);
+        expect(at(fish, snapper) == "longjaw mud snapper" && tier(snapper) == NameTier::Close && snapper.Clear
+            && at(fish, snapper, 1) == "raw longjaw mud snapper" && fish.Find("lonjaw mud snapper", 1).Clear
+            && at(fish, raw) == "raw longjaw mud snapper" && !raw.Clear && at(fish, whelp) == "bone dust"
+            && at(fish, whelp, 1) == "whelp bone dust" && !whelp.Clear,
+            "the closest name is taken beside names that are it with words the query has nothing of");
+        // Not while the query has a word more than that name and of which it has no slice: the word may be one of
+        // the longer name typed wrong. A leading "the" of the query is no such word.
+        NameIndex tomes;
+        fill(tomes, 980, { "Tome of Divinity", "The Tome of Divinity", "Stormwind", "Stormwind Ho!" });
+        tomes.Seal();
+        NameFound const tome = tomes.Find("te tome of divinity", 8);
+        expect(at(tomes, tome) == "tome of divinity" && at(tomes, tome, 1) == "the tome of divinity" && !tome.Clear
+            && at(tomes, tomes.Find("stormwind o", 8)) == "stormwind" && !tomes.Find("stormwind o", 8).Clear
+            && fish.Find("the lonjaw mud snapper", 8).Clear,
+            "the closest name is not taken beside a longer one while a word of the query is not accounted for");
     }
 
     // Several kinds: what another kind holds decides whether a lesser match here is taken.
