@@ -226,6 +226,7 @@ public:
         std::vector<std::size_t> Rows;          // its rows that can be used, in handle order
         std::size_t              Subject = 0;   // the row of the one thing it explains (NoteSubject); 0: none
         bool                     Scored = false; // its list is ranked by a score for the character (NoteScored)
+        bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
         Adoption                 Adopted;
     };
 
@@ -260,6 +261,9 @@ public:
     // The lookup that is running ranked its list by a score for the asking character: only such a list has an
     // entry that scores highest for it (an item list sorted by item level has none).
     void NoteScored();
+    // The list of the lookup that is running holds the nearest few of many: they are the answer, and how many of
+    // them an answer leaves out is not said, as that number is not how many more there are.
+    void NoteNearest();
 
     RowKind KindOf(std::size_t row) const;
     // Whether the kind of a row was read from marker text, not registered by its lookup.

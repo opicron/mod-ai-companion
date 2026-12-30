@@ -30,6 +30,11 @@ struct ComposeHooks
     // The things a linked line names that the game knows and that nothing the model was shown for the question
     // holds (UnbackedNames on the server), as the line writes them. Without it no line is held against the lookups.
     std::function<std::vector<std::string>(std::string const& linked)> Unbacked;
+    // Whether these words are, as a whole, a name of the game's data that tells the asker something when no shown
+    // row holds it (IsTellingName on the server). Without it only links, places and numbers count as facts.
+    std::function<bool(std::string const& words)> Telling;
+    // The name of the zone a place link lies in, from its id as the link writes it. Without it a place says its label.
+    std::function<std::string(std::string const& zone)> ZoneName;
 };
 
 // One line of the answer.
@@ -80,7 +85,8 @@ struct ComposedAnswer
 //    with "all") is completed up to MaxAskedEntries.
 // 2. What opens: the "no" rows that still stand and the verdicts registered for the whole of the only lookup
 //    (RowBook::Certain). With no verdict row shown the model's sentence opens the answer; under one it is the
-//    closing line, without the parts that restate two or more numbers of the verdict rows.
+//    closing line, without the parts that restate two or more numbers of the verdict rows. It is left out when
+//    all its links, places and numbers stand in the shown rows and it holds no name they lack (Telling hook).
 // 3. Order: the lookups in the order the model first wrote a code of each, the rows of a lookup in handle order.
 //    A lookup that opened its lists itself has them in the order the model wrote of them, and its verdicts in
 //    front of the first shown row they stand over; a verdict adopted from marker text keeps the place its
@@ -90,7 +96,8 @@ struct ComposedAnswer
 //    rows from its end. Verdicts, whole lists and the rows of a lookup about one thing are outside it.
 // 5. One count line a list, directly under its last row: for a list its lookup cut when the answer shows all
 //    the lookup kept of it, three or more, or the verdict that stands over it, and for any list the budget cut.
-//    Rows cut from a list the answer shows nothing of are counted under the last row.
+//    Rows cut from a list the answer shows nothing of are counted under the last row. A list of different things
+//    is counted whatever its length once two of them are shown: one row alone is a pick.
 // 6. A row is shown once, and so is a text two rows share; two different rows about one thing both stay.
 // 7. The names in a row become links (the Link hook), but for the words the row writes its own place in: the name
 //    its waypoint carries is the name of that place, whatever else is called so.

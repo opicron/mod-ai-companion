@@ -242,3 +242,5 @@ is this item any good, what stats or item level does it have => lookup_item {"qu
 what pet can i tame at level 21, what level scorpid can i tame at 21, which cats can i tame at 30 (a level is named) => zone_creatures {"tameable":true,"for_level":21}
 what glyphs can i use at level 25, which glyphs do i get at 50 (glyphs at a level that is named) => find_items {"category":"glyph","for_level":25}
 im 11 should i go to darkshore or arathi highlands, is westfall ok im 14 (the level the player says; one call for each zone) => zone_info {"zone":"Darkshore","level":11}
+where does a monk train, where is the demon hunter trainer (a class this game may not have: the class as the player wrote it) => find_nearby {"role":"class trainer","name":"monk"}
+can a horde player go into the exodar, can an alliance character enter orgrimmar (a side and a city of the other side) => flight_paths {"to":"The Exodar","for_faction":"horde"}

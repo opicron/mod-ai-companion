@@ -6,6 +6,7 @@
 
 #include "AICompanionConfig.h"
 #include "AICompanionLlm.h"
+#include "AICompanionNames.h"
 #include "AICompanionProtocol.h"
 #include "AICompanionSnapshot.h"
 #include "AICompanionSpellText.h"
@@ -1422,6 +1423,10 @@ std::string RecordedResult(Job& job, ToolCall& call)
                 && result.find("by score for this character") != std::string::npos)
         job.Rows.NoteScored();
 
+    if (auto const nearest = recorded.find("nearest");
+        nearest != recorded.end() && nearest->is_boolean() && nearest->get<bool>())
+        job.Rows.NoteNearest();
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
@@ -1567,7 +1572,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                                     { "subject", job.Rows.Lookups().size() > lookupsBefore
                                                      ? job.Rows.Lookups().back().Subject : std::size_t(0) },
                                     { "scored", job.Rows.Lookups().size() > lookupsBefore
-                                                    && job.Rows.Lookups().back().Scored } });
+                                                    && job.Rows.Lookups().back().Scored },
+                                    { "nearest", job.Rows.Lookups().size() > lookupsBefore
+                                                     && job.Rows.Lookups().back().Nearest } });
     }
 
     // The model says its answer comes from what it knows (general_knowledge). That holds until a later round of
@@ -1820,6 +1827,19 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
 
         hooks.Unbacked = [given = std::move(given)](std::string const& line) { return UnbackedNames(line, given); };
     }
+
+    // A name in the model's sentence that the rows beside it lack counts as something it adds.
+    hooks.Telling = [question = " " + NormalName(job.UserText) + " ",
+                     character = " " + NormalName(job.Snapshot) + " "](std::string const& words)
+    {
+        return IsTellingName(words, question, character);
+    };
+    hooks.ZoneName = [](std::string const& zone)
+    {
+        AreaTableEntry const* const area =
+            sAreaTableStore.LookupEntry(static_cast<uint32>(std::strtoul(zone.c_str(), nullptr, 10)));
+        return area && area->area_name[LOCALE_enUS] ? std::string(area->area_name[LOCALE_enUS]) : std::string();
+    };
 
     ShownAnswer answer = ComposeShown(text, job.Rows, hooks, job.Lead);
     for (std::string& note : answer.Notes)

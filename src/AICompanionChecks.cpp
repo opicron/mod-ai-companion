@@ -2185,6 +2185,12 @@ void RowBook::NoteScored()
         _lookups[_openLookup - 1].Scored = true;
 }
 
+void RowBook::NoteNearest()
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].Nearest = true;
+}
+
 std::string RowBook::EndLookup(std::string result, bool usable)
 {
     if (!_openLookup)
@@ -2660,7 +2666,7 @@ nlohmann::json RowBook::Meta() const
     for (Lookup const& lookup : _lookups)
         lookups.push_back({ { "kind", lookup.Kind }, { "arguments", lookup.Arguments }, { "usable", lookup.Usable },
             { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows }, { "subject", lookup.Subject },
-            { "scored", lookup.Scored },
+            { "scored", lookup.Scored }, { "nearest", lookup.Nearest },
             { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
 
@@ -2787,6 +2793,7 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
                 lookup.Subject = subject;
 
             lookup.Scored = flag(entry, "scored", false);
+            lookup.Nearest = flag(entry, "nearest", false);
 
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {

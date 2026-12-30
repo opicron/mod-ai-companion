@@ -187,6 +187,12 @@ std::string Linkify(std::string_view raw, LinkNames const& names, bool final, st
 // World thread only.
 std::vector<std::string> UnbackedNames(std::string_view line, std::string_view given);
 
+// Whether words of an answer are, as a whole, a name that is news to the asker when no row beside them holds it: a
+// class or race that neither the question nor the asker's character state names, a profession, thing or place that
+// the character state does not name (a thing or place written with a capital), or an expansion. `question` and
+// `character` are in normal form with a space at either end. World thread only.
+bool IsTellingName(std::string_view words, std::string_view question, std::string_view character);
+
 // A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
 // evaluation record and for tests.
 std::string PlainAnswer(std::string_view linked);
