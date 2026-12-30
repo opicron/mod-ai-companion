@@ -260,6 +260,7 @@ struct OwnText
     // The rows whose codes it stood behind, as the note of a row shown already ("R1: only for Paladin" under
     // the row R1). Such a line begins in lower case, and it is a gloss of those rows, not the answer's opening.
     std::vector<std::size_t> About;
+    std::vector<std::size_t> Names; // the rows whose codes stand in its words, in the order written
     bool        Blank = false;
 };
 
@@ -319,6 +320,26 @@ std::string WithoutPlaces(std::string_view linked, std::set<std::string>& zones)
     }
 
     return out;
+}
+
+// Whether an entry is about a thing that a verdict links: the verdict names it as the one to take ("Go for
+// [[item:7001]] first."). Links by an id only: a place or a styled part names no entry.
+bool LinksThingOf(std::string_view verdict, std::string_view entry)
+{
+    for (std::size_t at = verdict.find("[["); at != std::string_view::npos; at = verdict.find("[[", at + 2))
+    {
+        std::size_t const colon = verdict.find(':', at);
+        std::size_t const close = verdict.find("]]", at);
+        if (close == std::string_view::npos || colon >= close || verdict.compare(at, colon - at, "[[money") == 0)
+            continue;
+
+        std::string_view const id = verdict.substr(colon + 1, close - colon - 1);
+        if (!id.empty() && id.find_first_not_of("0123456789") == std::string_view::npos
+            && entry.find(verdict.substr(at, close + 2 - at)) != std::string_view::npos)
+            return true;
+    }
+
+    return false;
 }
 }
 
@@ -503,6 +524,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             text.Line = mention;
             text.Listed = listedBefore;
             text.About = about;
+            text.Names = line.Rows;
             texts.push_back(std::move(text));
             break;
         }
@@ -702,6 +724,44 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             std::sort(body.begin() + static_cast<std::ptrdiff_t>(from), body.begin() + static_cast<std::ptrdiff_t>(to));
 
         from = to;
+    }
+
+    // The entry the model's sentence names first is the one that answers: it leads its list, where the budget does
+    // not reach it. A whole list (the steps of a way) keeps its order.
+    std::size_t pick = 0;
+    auto const said = std::find_if(texts.rbegin(), texts.rend(), [](OwnText const& text) { return !text.Blank; });
+    if (said != texts.rend())
+        for (std::size_t const row : said->Names)
+            if (rows.KindOf(row) == RowKind::Plain && std::find(body.begin(), body.end(), row) != body.end())
+            {
+                pick = row;
+                break;
+            }
+
+    // With no entry named by the sentence, the one a verdict over the list names is: another shown in full under "Go
+    // for [X] first" would say two things.
+    for (std::size_t lead = 1; !pick && lead <= rows.Size(); ++lead)
+        if (rows.KindOf(lead) == RowKind::Verdict && rows.Find(lead))
+            for (std::size_t const row : under(lead))
+                if (!rows.MoreOf(row).empty() && std::find(body.begin(), body.end(), row) != body.end()
+                    && LinksThingOf(*rows.Find(lead), *rows.Find(row)))
+                {
+                    pick = row;
+                    break;
+                }
+
+    if (pick && !rows.MoreOf(pick).empty() && !wanted[pick].Whole)
+    {
+        auto const lead = [&](std::vector<std::size_t>& among)
+        {
+            auto const first = std::find_if(among.begin(), among.end(), [&](std::size_t row)
+                { return rows.KindOf(row) == RowKind::Plain && keyOf(row) == keyOf(pick); });
+            auto const own = std::find(first, among.end(), pick);
+            if (own != among.end())
+                std::rotate(first, own, own + 1);
+        };
+        lead(blocks[keyOf(pick)].Rows);
+        lead(body);
     }
 
     // Whether a row says what a row seen before says, in words or as the same text: two lookups write "Your quest
@@ -943,6 +1003,16 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
                 twice.insert(row);
     }
 
+    // With no entry named by either, the first shown one that has more to say is the one shown in full. What
+    // the player was sent already stands as it was sent.
+    if (!pick)
+        for (std::size_t const row : sequence)
+            if (!twice.count(row) && !sentRows.count(row) && !rows.MoreOf(row).empty())
+            {
+                pick = row;
+                break;
+            }
+
     // The rows as they are shown. The model's words behind a code go at the end of its row, dimmed and cut to
     // a few words: not behind a row that is a whole sentence, and not when they state nothing the row does not.
     // A row of which the links leave nothing (its one link is of a thing the game does not know) has no line.
@@ -957,6 +1027,9 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         }
 
         std::string text = *rows.Find(row);
+        if (row == pick)
+            text += rows.MoreOf(row);
+
         if (auto const how = wanted.find(row); how != wanted.end() && !how->second.Note.empty())
         {
             std::vector<std::size_t> const before = upTo(how->second.Listed);
@@ -2087,6 +2160,74 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             "a whole list named on a verdict line does not take the verdict row for an entry");
     }
 
+    // The one entry shown in full.
+    {
+        RowBook book;
+        book.BeginLookup("nearby", "{}");
+        std::string result;
+        for (int i = 1; i <= 10; ++i)
+        {
+            result += Entry(book, "- v", "[[npc:" + std::to_string(i) + "]] sells it.");
+            if (i != 4)
+                book.AddMore(static_cast<std::size_t>(i), " More on " + std::to_string(i) + ".");
+        }
+
+        NoteWholeLists(result, book);
+        book.EndLookup(result, true);
+        auto const texts = [&](std::string_view text)
+        {
+            std::string out;
+            for (AnswerLine const& line : ComposeAnswer(text, book, {}, hooks).Lines)
+                if (line.Kind == AnswerLine::Type::Row)
+                    out += line.Text + "|";
+
+            return out;
+        };
+        expect(texts("R1\nR2\nR3\n") == "[[npc:1]] sells it. More on 1.|[[npc:2]] sells it.|[[npc:3]] sells it.|",
+            "without a sentence the first entry is shown in full, the others stay short");
+        expect(texts("R1\nR2\nR3\nR3 is the one to go to.\n")
+                == "[[npc:3]] sells it. More on 3.|[[npc:1]] sells it.|[[npc:2]] sells it.|",
+            "the entry the sentence names leads its list and is the one shown in full");
+        expect(texts("R1\nR4\nR4 is the one to go to.\n") == "[[npc:1]] sells it.|[[npc:4]] sells it.|",
+            "a named entry with nothing more to say hands its place to no other entry");
+        expect(brief("R1-R10\nR10 is the one to go to.\n", book) == "S R10 R1 R2 R3 R4 R5 R6 R7 (2)",
+            "the budget does not take the entry the sentence names");
+
+        RowBook judged;
+        judged.BeginLookup("find items", "{}");
+        judged.Add("Go for [[npc:2]] first.", RowKind::Verdict);
+        std::string gear;
+        for (int i = 1; i <= 3; ++i)
+        {
+            gear += Entry(judged, "- v", "Head: [[npc:" + std::to_string(i) + "]].");
+            judged.AddMore(static_cast<std::size_t>(i + 1), " More.");
+        }
+
+        judged.EndLookup(gear, true);
+        expect(brief("R2\nR3\nR4\n", judged) == "R1 R3 R2 R4"
+            && ComposeAnswer("R2\nR3\nR4\n", judged, {}, hooks).Lines[1].Text == "Head: [[npc:2]]. More.",
+            "without a sentence the entry the verdict names leads and is shown in full");
+        expect(ComposeAnswer("R2\nR3\nR4\nR4 is the one.\n", judged, {}, hooks).Lines[1].Handle == 4,
+            "the entry the sentence names goes before the one the verdict names");
+
+        RowBook moved = book;
+        moved.Reorder(0, { 3, 1, 2 });
+        expect(moved.MoreOf(1) == " More on 3." && moved.MoreOf(3) == " More on 2." && moved.MoreOf(5).empty(),
+            "what a row has more to say moves with the row");
+
+        RowBook whole;
+        whole.BeginLookup("route", "{}");
+        std::string way = std::string("The way, ") + WholeInOrder + ":\n";
+        for (int i = 1; i <= 3; ++i)
+        {
+            way += Entry(whole, "- step", "step [[npc:" + std::to_string(i) + "]].");
+            whole.AddMore(static_cast<std::size_t>(i), " More.");
+        }
+
+        whole.EndLookup(way, true);
+        expect(brief("R1\nR3 is the last step.\n", whole) == "S R1 R2 R3", "a whole list keeps its order");
+    }
+
     // The rows that open the answer whatever the model writes.
     {
         RowBook book;
@@ -2112,8 +2253,10 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         // Written out and read back, the book answers the same.
         RowBook restored;
         restored.Load(book.All());
+        book.AddMore(2, " More.");
         restored.LoadMeta(nlohmann::json::parse(book.Meta().dump()));
-        expect(restored.Meta() == book.Meta() && brief("R4\nR2\n", restored) == brief("R4\nR2\n", book)
+        expect(restored.Meta() == book.Meta() && restored.MoreOf(2) == " More."
+            && brief("R4\nR2\n", restored) == brief("R4\nR2\n", book)
             && restored.KindOf(1) == RowKind::No && restored.Lookups().size() == 2,
             "a row book written as row_meta and loaded again is the same book");
     }

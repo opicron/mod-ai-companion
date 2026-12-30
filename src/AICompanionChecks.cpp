@@ -809,6 +809,19 @@ std::string RowBook::Add(std::string line, RowKind kind)
     return std::string(RowTag) + "R" + std::to_string(number);
 }
 
+void RowBook::AddMore(std::size_t number, std::string more)
+{
+    if (number >= 1 && number <= _rows.size() && !more.empty())
+        _more[number] = std::move(more);
+}
+
+std::string const& RowBook::MoreOf(std::size_t number) const
+{
+    static std::string const none;
+    auto const found = _more.find(number);
+    return found == _more.end() || !Find(number) ? none : found->second;
+}
+
 void RowBook::DropPart(std::size_t from, std::string_view part)
 {
     std::string const piece = "  " + std::string(part);
@@ -1073,19 +1086,26 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
     }
 }
 
+namespace
+{
+// Whether a lookup result says somewhere that its entries, or those of one of its lists, are the whole answer.
+bool SaysWhole(std::string_view result)
+{
+    return std::any_of(WholeMarks.begin(), WholeMarks.end(),
+        [result](std::string_view mark) { return result.find(mark) != std::string_view::npos; });
+}
+}
+
 void RowBook::NotePinned(std::string_view result)
 {
-    if (result.find("show all of them, in this order") == std::string_view::npos
-        && result.find("show every one") == std::string_view::npos
-        && result.find("show them all") == std::string_view::npos)
+    if (!SaysWhole(result))
         return;
 
     // Said in the heading of a list ("Items that need Revered ... show every one:"), it covers that
     // list only: what follows under another heading (the kills that give standing) is not part of it.
     std::size_t from = 0;
     std::size_t to = result.size();
-    for (std::string_view const phrase : { std::string_view("show all of them, in this order"),
-                                           std::string_view("show every one"), std::string_view("show them all") })
+    for (std::string_view const phrase : WholeMarks)
     {
         std::size_t const at = result.find(phrase);
         if (at == std::string_view::npos)
@@ -1319,6 +1339,13 @@ void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
     for (std::size_t i = from; i < _rows.size(); ++i)
         _rows[i] = i - from < moved.size() ? std::move(moved[i - from]) : std::string();
 
+    std::map<std::size_t, std::string> more(_more.begin(), _more.upper_bound(from));
+    for (std::size_t i = 0; i < order.size(); ++i)
+        if (auto const found = _more.find(order[i]); found != _more.end() && order[i] > from)
+            more.emplace(from + i + 1, std::move(found->second));
+
+    _more = std::move(more);
+
     if (_kinds.empty())
         return;
 
@@ -1483,9 +1510,8 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     // A result that says its entries are shown whole keeps a code on every one of them, as far as a group
     // shown whole may reach: "show every one of the entries below" over seven entries of which six had a
     // code sent the model into writing codes in a loop until its tokens ran out.
-    for (char const* whole : { "show all of them, in this order", "show every one", "show them all" })
-        if (result.find(whole) != std::string::npos)
-            max = std::max(max, MaxPinnedEntries);
+    if (SaysWhole(result))
+        max = std::max(max, MaxPinnedEntries);
 
     std::string out;
     std::size_t shown = 0;
@@ -2038,8 +2064,6 @@ namespace
 {
 constexpr std::string_view SaysNoMark = "(this says no; the server shows it first)";
 constexpr std::size_t MinCountedEntries = 4; // a list of fewer that nothing was cut from is not counted
-constexpr std::array<std::string_view, 3> WholePhrases =
-    { "show all of them, in this order", "show every one", "show them all" };
 
 // Whether two calls of one kind of lookup are about the same place: the same "zone" argument, or none in
 // both. A retry of a lookup in another zone answers another question than the first call did.
@@ -2363,12 +2387,11 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
     // A result that says its entries are the whole answer: said in the heading of a list it covers that
     // list, said anywhere else every entry of the result (the phrase may stand above its entries or below
     // them). Verdict rows are no entries: they come with the rows they stand over.
-    if (!ownLists && std::any_of(WholePhrases.begin(), WholePhrases.end(),
-            [result](std::string_view phrase) { return result.find(phrase) != std::string_view::npos; }))
+    if (!ownLists && SaysWhole(result))
     {
         std::size_t from = 0;
         std::size_t to = result.size();
-        for (std::string_view const phrase : WholePhrases)
+        for (std::string_view const phrase : WholeMarks)
         {
             std::size_t const at = result.find(phrase);
             if (at == std::string_view::npos)
@@ -2652,9 +2675,14 @@ nlohmann::json RowBook::Meta() const
     for (Cut const& cut : _cuts)
         cuts.push_back({ { "kept", cut.Kept }, { "hidden", cut.Hidden } });
 
+    nlohmann::json more = nlohmann::json::array();
+    for (auto const& [row, words] : _more)
+        more.push_back({ { "row", row }, { "text", words } });
+
     return { { "v", 1 }, { "kinds", kinds }, { "adopted", adopted }, { "lookup_of", lookupOf },
         { "list_of", listOf }, { "lookups", lookups }, { "lists", lists }, { "wholes", _wholes }, { "over", over },
-        { "pinned", _pinned }, { "leads", leads }, { "cuts", cuts } };
+        { "pinned", _pinned }, { "leads", leads }, { "cuts", cuts },
+        { "more", more } };
 }
 
 void RowBook::LoadMeta(nlohmann::json const& meta)
@@ -2825,6 +2853,13 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             if (entry.is_object())
                 cuts.push_back({ numbers(field(entry, "kept")), number(entry, "hidden") });
 
+    std::map<std::size_t, std::string> more;
+    if (nlohmann::json const* const from = field(meta, "more"); from && from->is_array())
+        for (auto const& entry : *from)
+            if (std::size_t const row = number(entry, "row"); row >= 1 && row <= _rows.size())
+                more[row] = text(entry, "text");
+
+    _more = std::move(more);
     _kinds = std::move(kinds);
     _adopted = std::move(adopted);
     _lookupOf = std::move(lookupOf);

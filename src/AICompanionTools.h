@@ -98,6 +98,10 @@ std::string ExecuteTool(Player* player, std::string const& name, std::string con
 // that; empty for any other result (a filter or a search that matched nothing, a bad argument). Read right after it.
 std::string const& LastMissedName();
 
+// Whether the last ExecuteTool call asked for a lookup that reads a character while none was online. Read right
+// after it.
+bool LastNeededCharacter();
+
 // Who takes a finished quest and where they are, as "npc:9238 Quentin in Thousand Needles ...": of several
 // the nearest that deals with `player`; empty when the data does not say. World thread only.
 std::string QuestTurnIn(Player* player, uint32_t questId);
@@ -111,6 +115,18 @@ std::string ProficiencyLine(Player* player);
 // "Home city: Ironforge" - the capital of the character's side nearest to where its race starts.
 // Worked out from the game's data, so "my capital" is not left to the model's memory.
 std::string HomeCityLine(Player* player);
+
+// "Hearthstone: item:6948 Hearthstone is ready to use", or how long its cooldown still runs: the way home the
+// character carries (an item or a spell of its own), for the end of the character sheet. World thread only.
+std::string HomeWayLine(Player* player);
+
+// "Pet: ..." - the pet the character has out: its family and level and, for a hunter's pet, its happiness and
+// unspent pet talent points; empty with no pet out. For the end of the character sheet.
+std::string PetLine(Player* player);
+
+// "Profession cooldowns running: ..." - the profession spells the character knows (a transmute, Mooncloth) that
+// still wait out a cooldown, with how long; empty when it knows none with a cooldown. For the end of the sheet.
+std::string ProfessionCooldownsLine(Player* player);
 
 // Exact names of things the model has been shown, mapped to marker bodies such as "item:49623".
 using LinkNames = std::map<std::string, std::string>;

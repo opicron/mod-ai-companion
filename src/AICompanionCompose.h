@@ -99,6 +99,11 @@ struct ComposedAnswer
 //    It is no pick from a list: ComposedAnswer::Lists holds nothing for it.
 // 9. Beside rows, a line of the model's own (its sentence included) that names a thing no lookup of the question
 //    gave (the Unbacked hook) is left out, with a note; the rows stay.
+// 10. One entry is shown in full, with what its lookup keeps for that (RowBook::MoreOf); the others stay short. It
+//    is the first shown row whose code the model's last line of words holds: that row goes to the front of its list
+//    (a whole list keeps its order). Where those words hold no code of a shown row, it is the entry that a verdict
+//    over the list links ("Go for [X] first"), and without one the first shown row that has more to say: a lookup
+//    gives that only to a list it ranks.
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
     ComposeHooks const& hooks);
 

@@ -132,6 +132,7 @@ struct Job
     // For questions asked from the console: what is written to the evaluation file. Lookups and
     // Rounds are filled in on the world thread only.
     bool              Eval = false;
+    uint32            Level = 0; // the asking character's; 0: a replay of a recording that does not hold it
     Clock::time_point Started{};
     nlohmann::json    Lookups = nlohmann::json::array();
     uint32            Rounds = 0;
@@ -145,6 +146,10 @@ struct Job
     // how many lines of a composed answer stand under the model's last line of its own. World thread only.
     bool        GeneralKnowledge = false;
     std::size_t LinesBelowWords = 0;
+
+    // The count lines of the server in the answer ("(N more not shown)"), as they stand in it: the history text
+    // leaves them out. World thread only.
+    std::vector<std::string> CountLines;
 
     // The line rules' memory for the answer being streamed. World thread only.
     LineTidier Tidy;
@@ -373,8 +378,8 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
                                              : "\nThe lookups behind your previous answer: " + session.History.back().Lookups
                                                + "\nA question that only continues it (\"show all\", \"more\", \"the "
                                                  "rest\", \"and for horde?\", \"which is closest\") is about those: "
-                                                 "call the same lookup again, with \"all\": true for the whole list, or "
-                                                 "with the one thing changed.\n")
+                                                 "call the same lookup again, with \"all\": true for the whole list "
+                                                 "where it has that argument, or with the one thing changed.\n")
                                       + (session.History.empty() || session.History.back().About.empty() ? std::string()
                                              : "\n" + session.History.back().About + "\n")
                                       + "\nQuestion: " + question } });
@@ -433,6 +438,7 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
 
     std::string const snapshot = BuildSnapshot(player);
     job->Snapshot = snapshot;
+    job->Level = player->GetLevel();
     job->Character = player->GetName();
     CollectLinkNames(snapshot, session.Links);
 
@@ -1306,8 +1312,8 @@ void WorkerLoop()
 constexpr char const* GeneralKnowledgeLine = "This is [[warn:general knowledge]], not this server's data.";
 
 // An answer as it goes into the conversation history: links kept, styled parts and money as plain
-// words, a waypoint as its distance, the "(N more not shown)" line left out.
-std::string HistoryText(std::string const& shown)
+// words, a waypoint as its distance, the server's count lines (Job::CountLines) left out.
+std::string HistoryText(std::string const& shown, std::vector<std::string> const& countLines)
 {
     std::string text;
     for (std::size_t i = 0; i < shown.size();)
@@ -1337,7 +1343,7 @@ std::string HistoryText(std::string const& shown)
         std::size_t const end = std::min(plain.find('\n', start), plain.size());
         std::string_view const line = std::string_view(plain).substr(start, end - start);
         start = end + 1;
-        if (line.size() > 2 && line.front() == '(' && line.find(" more not shown)") != std::string_view::npos)
+        if (std::find(countLines.begin(), countLines.end(), line) != countLines.end())
             continue;
 
         if (line == marked)
@@ -1385,7 +1391,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
         // Lookups about the world need no character, so they are simply run.
         std::string const live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable, &job.Rows);
         call.MissedName = LastMissedName();
-        if (live.find("reads a character") == std::string::npos)
+        if (!LastNeededCharacter())
             return live;
 
         call.Usable = false;
@@ -1543,11 +1549,8 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         // With a style without rows it writes the whole answer itself, and reads the same without the codes.
         if (job.Style.Rows)
         {
-            uint32 level = player ? player->GetLevel() : 0;
-            if (std::size_t const at = job.Snapshot.find("\nLevel: "); !level && at != std::string::npos)
-                level = static_cast<uint32>(std::atoi(job.Snapshot.c_str() + at + 8));
-
-            call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments), level);
+            call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments),
+                player ? player->GetLevel() : job.Level);
         }
         else
             call.View = call.Alone;
@@ -1721,6 +1724,7 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "character", job.Character },
         { "replay", job.Replay },
         { "snapshot", job.Snapshot },
+        { "level", job.Level },
         { "style", job.Style.Name },
         { "question", job.UserText },
         { "previous_about", job.PreviousAbout },
@@ -1825,6 +1829,9 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
     {
         bool const own = line.Kind == AnswerLine::Type::Own || line.Kind == AnswerLine::Type::Sentence;
         words = words || own;
+        if (line.Kind == AnswerLine::Type::Count)
+            job.CountLines.push_back(line.Text);
+
         below = own ? 0 : below + 1;
     }
 
@@ -1936,6 +1943,7 @@ void WriteAbortRecord(Config const& config, Session const& session)
         { "character", job.Character },
         { "replay", job.Replay },
         { "snapshot", job.Snapshot },
+        { "level", job.Level },
         { "style", job.Style.Name },
         { "question", job.UserText },
         { "lookups", job.Lookups },
@@ -2381,6 +2389,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 for (auto const& [linesAfter, hidden] : spots)
                 {
                     std::string const line = Acore::StringFormat("({} more not shown)", hidden);
+                    job.CountLines.push_back(line);
                     insert(session.Shown, linesAfter, line);
                     insert(session.Outbox, linesAfter, line);
                 }
@@ -2391,6 +2400,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         if (std::size_t const lists = job.Style.Rows && !placed ? job.Rows.ListsBehind(job.Listed) : 0;
             lists > 1 && tail.size() > 1 && tail.front() == '(')
             tail = Acore::StringFormat("(over the {} lists above: {}", lists, tail.substr(1));
+        if (!tail.empty())
+            job.CountLines.push_back(tail.substr(0, tail.find('\n')));
+
         AddUnderEntries(session.Shown, tail, job.Style.Rows);
         AddUnderEntries(session.Outbox, tail, job.Style.Rows);
         while (!session.Outbox.empty() && session.Outbox.back() == '\n')
@@ -2522,8 +2534,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 hidden && !job.LookupNote.empty())
                 job.LookupNote += Acore::StringFormat("; list cut: {} more not shown", hidden);
 
-            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown), job.LookupNote,
-                                        std::string(), ReadAnswer(player, session.Shown) });
+            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown, job.CountLines),
+                                        job.LookupNote, std::string(), ReadAnswer(player, session.Shown) });
             session.Shown.clear();
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();
@@ -2867,6 +2879,12 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
     job->Started = Clock::now();
     job->Character = record.value("character", std::string("replay"));
     job->Snapshot = record["snapshot"].get<std::string>();
+    // A recording made before the level was kept says it only in the character state.
+    if (auto const level = record.find("level"); level != record.end() && level->is_number_unsigned())
+        job->Level = level->get<uint32>();
+    else if (std::size_t const at = job->Snapshot.find("\nLevel: "); at != std::string::npos)
+        job->Level = static_cast<uint32>(std::atoi(job->Snapshot.c_str() + at + 8));
+
     if (auto const lookups = record.find("lookups"); lookups != record.end() && lookups->is_array())
         job->Recorded = *lookups;
 

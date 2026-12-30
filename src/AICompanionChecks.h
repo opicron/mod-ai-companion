@@ -3,6 +3,7 @@
 #ifndef MOD_AI_COMPANION_CHECKS_H
 #define MOD_AI_COMPANION_CHECKS_H
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -73,6 +74,14 @@ inline constexpr std::string_view PickMark = " ^pick:";
 // What a lookup writes on the verdict line of a row that only says what the entries under it are ("[npc] drops
 // these."): AdoptMarkers makes that row the head of its list (RowBook::List::Head).
 inline constexpr std::string_view HeadMark = "show this entry first";
+// How a lookup says that its entries are the whole answer. The model reads the words, and the row book and
+// KeepTopRows know the list by them: a lookup writes one of these, never the words themselves, so that they
+// cannot be reworded in one place and stop working in the other. In a heading that ends in a colon they are said
+// of that list, anywhere else of the whole result.
+inline constexpr char const* WholeInOrder = "show all of them, in this order";
+inline constexpr char const* WholeEvery = "show every one";
+inline constexpr char const* WholeAll = "show them all";
+inline constexpr std::array<char const*, 3> WholeMarks = { WholeInOrder, WholeEvery, WholeAll };
 
 // Put into the stream of the model's text where a round that went on to lookups ends (a line of
 // its own). Never shown.
@@ -108,6 +117,12 @@ public:
     // The same for a row that is more than an entry: a verdict, a "no", the header of a list.
     std::string Add(std::string line, RowKind kind);
 
+    // What follows the row, as sentences of their own, where it is the one entry an answer shows in full. A lookup
+    // gives it to the entries of a list it ranks; the composer picks the entry (see ComposeAnswer).
+    void AddMore(std::size_t number, std::string more);
+    // Empty for a row that has nothing more to say.
+    std::string const& MoreOf(std::size_t number) const;
+
     // Withdraws a row the model is not shown after all.
     void Hide(std::size_t number);
 
@@ -128,8 +143,8 @@ public:
 
     std::size_t Size() const { return _rows.size(); }
 
-    // A lookup result that says its entries are the whole answer ("show all of them, in this order",
-    // "show every one": a route, the items of one standing): its handles, in order, are remembered as
+    // A lookup result that says its entries are the whole answer (WholeMarks: a route, the items of one
+    // standing): its handles, in order, are remembered as
     // a group. FillPinned then shows the whole group wherever the answer shows one of them, so the
     // model does not decide which of them survive.
     void NotePinned(std::string_view result);
@@ -291,6 +306,7 @@ private:
     bool HasPlainRows(std::uint16_t lookup) const;
 
     std::vector<std::string> _rows; // a withdrawn row is empty
+    std::map<std::size_t, std::string> _more; // by row, for the rows that have more to say (AddMore)
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
     std::vector<std::vector<std::size_t>> _pinned;
     std::vector<Cut> _cuts;

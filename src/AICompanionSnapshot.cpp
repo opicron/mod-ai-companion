@@ -18,6 +18,7 @@
 #include "ItemTemplate.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "Pet.h"
 #include "Player.h"
 #include "QuestDef.h"
 #include "SharedDefines.h"
@@ -380,6 +381,27 @@ std::string FreeBagSlotsText(Player* player, bool row)
         general == 1 ? "" : "s", more.empty() ? std::string() : ", " + more);
 }
 
+namespace
+{
+// The character's pet (a hunter's beast, a warlock's demon): "is my pet happy" and "what family is my pet" had nothing
+// to go by. A pet that is out is described by PetLine; one that is not is named from the stable's record of it.
+std::string DescribePet(Player* player)
+{
+    if (player->GetPet())
+        return PetLine(player);
+
+    // A hunter's pet sent away with Dismiss Pet leaves the current slot for the unslotted list.
+    PetStable const* const stable = player->GetPetStable();
+    PetStable::PetInfo const* const kept = !stable ? nullptr
+        : stable->CurrentPet ? &*stable->CurrentPet : stable->GetUnslottedHunterPet();
+    if (!kept)
+        return {};
+
+    return Acore::StringFormat("Pet: none out now (its pet {}, level {}, is dismissed, dead or not summoned)\n",
+        kept->Name, kept->Level);
+}
+}
+
 std::string BuildSnapshot(Player* player)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
@@ -460,21 +482,28 @@ std::string BuildSnapshot(Player* player)
         player->GetDungeonDifficulty() == DUNGEON_DIFFICULTY_HEROIC ? "heroic" : "normal",
         (raidMode & RAID_DIFFICULTY_MASK_25MAN) ? 25 : 10, raidMode >= RAID_DIFFICULTY_10MAN_HEROIC ? " heroic" : "");
     out += "Equipped gear:\n";
+    // The ranged slot of a character that can use no ranged weapon holds a relic (a libram, an idol), and the off
+    // hand beside a two-hander the core does not let it fill: both read "empty" and drew advice to fill them.
+    bool const relics = !(player->GetWeaponProficiency()
+        & (ITEM_SUBCLASS_MASK_WEAPON_RANGED | (1 << ITEM_SUBCLASS_WEAPON_WAND)));
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
     {
         if (slot == EQUIPMENT_SLOT_BODY || slot == EQUIPMENT_SLOT_TABARD)
             continue;
 
         Item const* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        char const* const name = (slot == EQUIPMENT_SLOT_RANGED && relics) ? "Relic" : SlotName(slot);
         if (!item)
         {
-            out += Acore::StringFormat("- {}: empty\n", SlotName(slot));
+            out += slot == EQUIPMENT_SLOT_OFFHAND && player->IsTwoHandUsed()
+                ? Acore::StringFormat("- {}: none (the two-handed weapon in the main hand takes both hands)\n", name)
+                : Acore::StringFormat("- {}: empty\n", name);
             continue;
         }
 
         ItemTemplate const* proto = item->GetTemplate();
         out += Acore::StringFormat("- {}: item:{} {} (item level {}, {})\n",
-            SlotName(slot), proto->ItemId, proto->Name1, proto->ItemLevel, QualityName(proto->Quality));
+            name, proto->ItemId, proto->Name1, proto->ItemLevel, QualityName(proto->Quality));
     }
 
     // Every quest says how it stands, and the heading says how many are finished: left to infer
@@ -558,6 +587,7 @@ std::string BuildSnapshot(Player* player)
     // professions out of the state.
     std::size_t const groupAt = out.size();
     out += DescribeGroup(player);
+    tail += DescribePet(player);
     tail += Acore::StringFormat("Free bag slots: {}\n", FreeBagSlotsText(player));
 
     uint32 const money = player->GetMoney();
@@ -637,6 +667,11 @@ std::string BuildSnapshot(Player* player)
                 rested) : std::string(),
             player->HasPlayerFlag(PLAYER_FLAGS_RESTING) ? "; resting now" : "", noGain);
     }
+
+    // Cooldowns count down by the minute, as the time below does: "can I hearth now" and "when is my transmute
+    // ready" had nothing to go by.
+    tail += HomeWayLine(player);
+    tail += ProfessionCooldownsLine(player);
 
     // Where the character is and what time it is change most often: they come last of all.
     std::string where;
