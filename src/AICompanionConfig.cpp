@@ -69,6 +69,7 @@ void LoadConfig()
     c.style           = sConfigMgr->GetOption<std::string>("AICompanion.Style", "");
     std::string const answer = sConfigMgr->GetOption<std::string>("AICompanion.Answer", "rows");
     c.answerByModel   = answer == "model";
+    c.answerBoth      = answer == "both";
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
     c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", true);
     c.evalFile        = sConfigMgr->GetOption<std::string>("AICompanion.EvalFile", "");
@@ -90,9 +91,9 @@ void LoadConfig()
         c.systemPrompt = DefaultSystemPrompt;
 
     // Any other value is a typing mistake: it is said here, once for each load, and counts as "rows".
-    if (answer != "rows" && answer != "model")
-        LOG_ERROR("module.aicompanion", "mod-ai-companion: AICompanion.Answer is \"{}\", which is neither \"rows\" "
-            "nor \"model\"; answers are written as rows", answer);
+    if (answer != "rows" && answer != "model" && answer != "both")
+        LOG_ERROR("module.aicompanion", "mod-ai-companion: AICompanion.Answer is \"{}\", which is none of \"rows\", "
+            "\"model\" and \"both\"; answers are written as rows", answer);
 
     // Only where the endpoint is: a gateway URL can carry a key in its path or before an "@".
     LOG_INFO("server.loading", "mod-ai-companion: {} (endpoint {}, model {})",

@@ -27,6 +27,9 @@ struct ComposeHooks
     // A linked text as the words the player reads (PlainAnswer on the server). Without it the styled parts
     // are read as their words and a link stays a marker.
     std::function<std::string(std::string const& linked)> Plain;
+    // The things a linked line names that the game knows and that nothing the model was shown for the question
+    // holds (UnbackedNames on the server), as the line writes them. Without it no line is held against the lookups.
+    std::function<std::vector<std::string>(std::string const& linked)> Unbacked;
 };
 
 // One line of the answer.
@@ -94,6 +97,8 @@ struct ComposedAnswer
 // 8. Words alone: when the answer has no row at all and every lookup that gave rows explained one thing
 //    (RowBook::Lookup::Subject), that thing's own row stands under the model's words, unless they link the thing.
 //    It is no pick from a list: ComposedAnswer::Lists holds nothing for it.
+// 9. Beside rows, a line of the model's own (its sentence included) that names a thing no lookup of the question
+//    gave (the Unbacked hook) is left out, with a note; the rows stay.
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
     ComposeHooks const& hooks);
 

@@ -80,8 +80,8 @@ constexpr std::size_t MinMemberLinkBytes = 5;
 constexpr std::size_t MaxLinkNamesKept = 2000; // CollectLinkNames stops at 3000
 constexpr std::size_t MaxToolResultBytes = 64000;
 
-// AICompanion.EvalAlsoModel: the second answer of a test question, which the model writes alone, as the worker
-// hands it over.
+// AICompanion.EvalAlsoModel and AICompanion.Answer "both": the second answer of a question, which the model writes
+// alone, as the worker hands it over.
 struct ModelAnswer
 {
     std::string Raw;   // as the model wrote it
@@ -115,8 +115,8 @@ struct Job
 {
     std::string    Id;
     std::string    UserText;
-    bool           ServerVerdict = false; // a lookup of this answer carried a Verdict or Facts line
     std::string    LookupNote;            // the lookups that gave something, for the history
+    std::string    PreviousAbout;         // the state's line on what the answer before was about: record, words check
     nlohmann::json Messages; // owned by the worker once queued
     StreamSink     Sink;
 
@@ -173,6 +173,9 @@ struct Job
     // Finished lines the lookups of this question registered; the model refers to them by handle
     // ("R3") and the server puts them in. Only used by styles that ask for rows. World thread only.
     RowBook Rows;
+    // The results of the lookups of this question, one under the other: what a line of the model's own is held
+    // against (UnbackedNames). World thread only.
+    std::string Given;
 
     // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
     // world thread only after the job is done.
@@ -198,22 +201,26 @@ struct Job
     std::string             PrimerError;
     std::vector<CallTiming> Timings;
 
-    // AICompanion.EvalAlsoModel: a question asked from the console and answered with rows gets a second answer,
-    // written by the model alone from the same lookups, for its evaluation record only. AlsoModel, ModelSystem,
-    // ModelReminder and Asked are fixed when the job is created. Results and SelfAnswered are the worker's, and
-    // so is Model until the worker sets ModelDone (guarded by Sink.Mutex). RowsDone is the world thread's.
+    // A question answered with rows gets a second answer, written by the model alone from the same lookups: with
+    // AICompanion.EvalAlsoModel a question asked from the console, for its evaluation record only; with
+    // AICompanion.Answer "both" a player's own, which is shown that answer under the row answer (ShowModel).
+    // AlsoModel, ShowModel, ModelNote and Asked are fixed when the job is created. Results, ModelTools and
+    // SelfAnswered are the worker's, and so is Model until the worker sets ModelDone (guarded by Sink.Mutex).
+    // RowsDone and ModelSent are the world thread's.
     bool                        AlsoModel = false;
-    std::string                 ModelSystem;   // the system part with the instructions of the model-only style
-    std::string                 ModelReminder; // that style's reminder
+    bool                        ShowModel = false;
+    std::string                 ModelNote;     // the closing note: the model-only style's instructions and reminder
+    nlohmann::json              ModelTools;    // the lookups the row answer's first call offered
     std::size_t                 Asked = 0;     // how many of Messages lead up to the question, itself included
     std::vector<CodelessResult> Results;
     bool                        SelfAnswered = false; // the server wrote the answer itself: nothing was found
     ModelAnswer                 Model;
     bool                        ModelDone = false;
+    bool                        ModelSent = false; // the player has been handed what came of that answer
     Clock::time_point           RowsDone{};    // when the row answer was complete: its time stops there
     std::string                 ModelStyleName; // the instructions that answer is written under ("prose")
 
-    // An answer the model writes alone (a style without rows, and the second answer of a test question) is run
+    // An answer the model writes alone (a style without rows, and the second answer of a question) is run
     // through the link list of the question. RowLinks is what the rows and the texts of its lookups link; List is
     // the names Linkify knows with those behind them, made again when ListStale; HeldWords is how many words of
     // a line the model is still writing stay back for the longest name of the list, LongNames the names that
@@ -233,6 +240,8 @@ struct ChatTurn
     std::string Question;
     std::string Answer;
     std::string Lookups; // the lookups that answer came from, as the model called them
+    std::string About;   // what the conversation was about up to that answer, as the next state says (AnswerSubject)
+    AnswerLinks Read;    // what that answer linked, as the server read it when it was shown (ReadAnswer)
 };
 
 struct Session
@@ -362,6 +371,8 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
                                                  "rest\", \"and for horde?\", \"which is closest\") is about those: "
                                                  "call the same lookup again, with \"all\": true for the whole list, or "
                                                  "with the one thing changed.\n")
+                                      + (session.History.empty() || session.History.back().About.empty() ? std::string()
+                                             : "\n" + session.History.back().About + "\n")
                                       + "\nQuestion: " + question } });
     return messages;
 }
@@ -376,19 +387,26 @@ std::string DefaultStyle(Config const& config)
     return config.answerByModel ? ModelStyle : config.style;
 }
 
-// AICompanion.EvalAlsoModel: whether this job gets a second answer, written by the model alone, and the system part
-// that answer is written under: the job's own with the instructions of the model-only style in place of its
-// style's. Only for a question asked from the console that is recorded and answered with rows. World thread only.
+// Whether this job gets a second answer, written by the model alone, and the note that closes the request for it:
+// the instructions and the reminder of the model-only style. Only for a question answered with rows: one asked from
+// the console that is recorded (AICompanion.EvalAlsoModel), or a player's own, who is shown that answer too
+// (AICompanion.Answer "both"). World thread only.
 void PrepareModelAnswer(Config const& config, Job& job)
 {
-    job.AlsoModel = job.Eval && config.evalAlsoModel && job.Style.Rows && !config.evalFile.empty();
+    job.ShowModel = !job.Eval && config.answerBoth && job.Style.Rows;
+    job.AlsoModel = job.ShowModel || (job.Eval && config.evalAlsoModel && job.Style.Rows && !config.evalFile.empty());
     if (!job.AlsoModel)
         return;
 
     AnswerStyle const alone = LoadStyle(config.stylesDir, ModelStyle);
-    std::string const& system = job.Messages[0]["content"].get_ref<std::string const&>();
-    job.ModelSystem = system.substr(0, system.size() - AnswerRules(job.Style.Rules).size()) + AnswerRules(alone.Rules);
-    job.ModelReminder = alone.Reminder;
+    // The row style's rules stay in the system part for the cache: all of them are set aside here, its limits on
+    // length too, and so is its use of tools (a form style answers by a tool call), as the lookups are still offered.
+    job.ModelNote = "(system note: no more lookups are available for this question, and no tool is to be called: "
+                    "write the answer as text. The game puts no entry lines into this answer and reads no codes: "
+                    "write the whole answer yourself, in your own words, from the lookup results and the character "
+                    "state above. The rules under \"How to write your answer\" below replace all the earlier ones "
+                    "under that heading.)" + AnswerRules(alone.Rules)
+                  + (alone.Reminder.empty() ? std::string() : "\n\n" + alone.Reminder);
     // The built-in style when the file of the model-only style cannot be read: the record says which it was.
     job.ModelStyleName = alone.Name;
     job.Asked = job.Messages.size();
@@ -421,7 +439,23 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
     for (GroupMember const& member : GroupMembers(player))
         if (member.Name.size() >= MinMemberLinkBytes)
             session.Links.emplace(member.Name, "member:" + member.Name);
+
+    // What the conversation has been about, from the links of all its answers and for where the character stands
+    // now: told only of the latest answer, "who is the innkeeper" after three answers in Everlook was searched
+    // around the character.
+    if (!session.History.empty())
+    {
+        std::vector<AnswerLinks> answers;
+        for (ChatTurn const& turn : session.History)
+            answers.push_back(turn.Read);
+
+        session.History.back().About = AnswerSubject(player, answers);
+    }
+
     job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
+    if (!session.History.empty())
+        job->PreviousAbout = session.History.back().About;
+
     PrepareModelAnswer(config, *job);
     if (eval)
     {
@@ -755,6 +789,11 @@ void RunJob(Job& job)
     nlohmann::json formTools = tools;
     if (formTools.is_array())
         formTools.push_back(answerTool);
+
+    // The call that writes the second answer offers the same lookups as the first call here, so that its request
+    // starts as this one does (see ModelMessages).
+    if (job.AlsoModel)
+        job.ModelTools = job.Style.Form ? formTools : tools;
 
     bool sawContent = false;
     uint32 missedRounds = 0;  // rounds of lookups that found nothing and named nothing in its place
@@ -1113,20 +1152,21 @@ void RunJob(Job& job)
     Finish(job, sawContent || job.Sink.Cancel.load() ? std::string() : std::string("The model returned no answer."));
 }
 
-// The messages of the one call that writes the second answer of a test question (see WriteModelAnswer): what the
-// row answer sent, up to its last lookup result or, without a lookup, up to the question (what the model wrote
-// after that was the row answer). The system part is the model-only style's, every lookup result stands without
-// its row codes, and that style's reminder stands under the newest result in place of the row style's. What the
-// server noted behind a result stays.
+// The messages of the one call that writes the second answer of a question (see WriteModelAnswer): what the row
+// answer sent, up to its last lookup result or, without a lookup, up to the question (what the model wrote after
+// that was the row answer). Every lookup result stands without its row codes and without the row style's reminder;
+// what the server noted behind a result stays. The system part stays the row answer's and the model-only style's
+// instructions come last, in `note`: a request whose start differs from the row answer's is read from nothing by
+// the model server (measured: 0 of 11,000 tokens cached) and pushes that start out, so that the next question's
+// first call is read from nothing too (13 s for 20,800 tokens).
 nlohmann::json ModelMessages(nlohmann::json const& sent, std::size_t asked, std::vector<CodelessResult> const& results,
-    std::string const& system, std::string const& rowReminder, std::string const& modelReminder)
+    std::string const& rowReminder, std::string const& note)
 {
     std::size_t const end = results.empty() ? asked : results.back().Message + 1;
     nlohmann::json messages = nlohmann::json::array();
     for (std::size_t i = 0; i < end && i < sent.size(); ++i)
         messages.push_back(sent[i]);
 
-    messages[0]["content"] = system;
     std::string const reminder = rowReminder.empty() ? std::string() : "\n\n" + rowReminder;
     for (CodelessResult const& result : results)
     {
@@ -1139,16 +1179,21 @@ nlohmann::json ModelMessages(nlohmann::json const& sent, std::size_t asked, std:
         messages[result.Message]["content"] = result.Text + notes;
     }
 
-    if (!results.empty() && !modelReminder.empty())
-        messages.back()["content"] = messages.back()["content"].get<std::string>() + "\n\n" + modelReminder;
+    // Without a lookup the request ends on the question, and the note goes under it: no request of the row answer
+    // has two user turns in a row, which a strict chat template refuses.
+    if (results.empty())
+        messages.back()["content"] = messages.back()["content"].get<std::string>() + "\n\n" + note;
+    else
+        messages.push_back({ { "role", "user" }, { "content", note } });
 
     return messages;
 }
 
-// AICompanion.EvalAlsoModel: the second answer of a test question, written by the model alone, after the row
-// answer is complete. One call, which is what a style without rows would have sent once the lookups were done:
-// the same question, state and lookup calls, each result without its row codes, and that style's instructions
-// and reminder in place of the row style's. No lookups are offered. Nothing of the row answer is changed.
+// The second answer of a question (AICompanion.EvalAlsoModel, AICompanion.Answer "both"), written by the model
+// alone, after the row answer is complete. One call, which reads what a style without rows would have read once the
+// lookups were done: the same question, state and lookup calls, each result without its row codes, and that style's
+// instructions and reminder at the end. The lookups are offered as in the row answer, for its cache (see
+// ModelMessages), and none is run. Nothing of the row answer is changed.
 ModelAnswer WriteModelAnswer(Job& job)
 {
     ModelAnswer answer;
@@ -1156,7 +1201,8 @@ ModelAnswer WriteModelAnswer(Job& job)
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
         failed = !job.Sink.Error.empty();
-        // What this call writes is for the record only: it is kept out of the text that goes to the player.
+        // What this call writes stays out of the stream of the row answer: the record, and a player who is shown
+        // both answers, take it whole when the call is over (Flush).
         job.Sink.Hold = true;
     }
 
@@ -1172,12 +1218,13 @@ ModelAnswer WriteModelAnswer(Job& job)
     Config const config = GetConfig();
     nlohmann::json body = {
         { "model", config.model },
-        { "messages", ModelMessages(job.Messages, job.Asked, job.Results, job.ModelSystem, job.Style.Reminder,
-                                    job.ModelReminder) },
+        { "messages", ModelMessages(job.Messages, job.Asked, job.Results, job.Style.Reminder, job.ModelNote) },
         { "stream", true },
         { "max_tokens", config.maxTokens + (config.thinking ? config.thinkingTokens : 0) },
         { "temperature", config.temperature }
     };
+    if (job.ModelTools.is_array())
+        body["tools"] = job.ModelTools;
 
     // Reasoning as RunJob switches it on: with ThinkingFirstCallOnly only when no lookup came before this call.
     if (config.thinking && (!config.thinkingFirstCallOnly || job.Results.empty()))
@@ -1199,9 +1246,10 @@ ModelAnswer WriteModelAnswer(Job& job)
             config.deadlineSeconds);
     else if (result.Truncated)
         answer.Error = "cut off by the token limit (AICompanion.MaxTokens)";
+    else if (!result.ToolCalls.empty())
+        answer.Error = "the model asked for a lookup, which this call does not run";
     else if (answer.Raw.empty())
-        answer.Error = result.ToolCalls.empty() ? "the model returned no answer"
-            : "the model asked for a lookup, and none is offered in this call";
+        answer.Error = "the model returned no answer";
 
     return answer;
 }
@@ -1234,8 +1282,8 @@ void WorkerLoop()
             Finish(*job, std::string("internal error: ") + e.what());
         }
 
-        // The row answer is complete and on its way. Whatever happens to the second answer of a test question
-        // ends up in that answer's own fields; the record waits until ModelDone is set.
+        // The row answer is complete and on its way. Whatever happens to the second answer of a question ends up
+        // in that answer's own fields; the record, and the end of a player's answer, wait until ModelDone is set.
         if (job->AlsoModel)
         {
             ModelAnswer answer;
@@ -1361,6 +1409,14 @@ std::string RecordedResult(Job& job, ToolCall& call)
         if (std::string const* row = job.Rows.Find(subject->get<std::size_t>()))
             job.Rows.NoteSubject(*row);
 
+    // And whether its list was ranked by a score for the character. A recording made before that was kept says it
+    // only in the heading of the item list.
+    auto const scored = recorded.find("scored");
+    if (scored != recorded.end() ? scored->is_boolean() && scored->get<bool>()
+            : ClassicToolName(call.Name, call.Arguments) == "find_items"
+                && result.find("by score for this character") != std::string::npos)
+        job.Rows.NoteScored();
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
@@ -1464,6 +1520,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 
         CollectLinkNames(call.Result, links);
         call.Result = CutAtLine(std::move(call.Result), MaxToolResultBytes);
+        job.Given += call.Result + "\n";
 
         // An answer the model writes alone is run through the link list of its question: what this result and
         // its rows link goes into that list. The text such an answer is written from is made here, where the
@@ -1489,12 +1546,6 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                 level = static_cast<uint32>(std::atoi(job.Snapshot.c_str() + at + 8));
 
             call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments), level);
-            // Whether any lookup of this answer came with the server's own conclusion.
-            // (A plain "Facts" line of distances does not count: sentences kept on it still claimed
-            // "fits your level" and the like.)
-            // The details of the one quest asked about count too: the sentence after them is the explanation.
-            job.ServerVerdict = job.ServerVerdict || call.View.find("Verdict (worked out by the server)") != std::string::npos
-                || call.View.find("Explain (the server's data on this one ") != std::string::npos;
         }
         else
             call.View = call.Alone;
@@ -1504,7 +1555,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                                     { "usable", call.Usable }, { "ms", lookupMs }, { "result", call.Result },
                                     // The row of the one thing it explained, for a replay (see RecordedResult).
                                     { "subject", job.Rows.Lookups().size() > lookupsBefore
-                                                     ? job.Rows.Lookups().back().Subject : std::size_t(0) } });
+                                                     ? job.Rows.Lookups().back().Subject : std::size_t(0) },
+                                    { "scored", job.Rows.Lookups().size() > lookupsBefore
+                                                    && job.Rows.Lookups().back().Scored } });
     }
 
     // The model says its answer comes from what it knows (general_knowledge). That holds until a later round of
@@ -1644,8 +1697,8 @@ std::string ModelShown(std::string text, LinkNames const& list, std::size_t entr
     return shown;
 }
 
-// When a job's answer was complete: now, or for a test question that waited for its second answer, when its row
-// answer was.
+// When a job's answer was complete: now, or for a question that waited for its second answer, when its row answer
+// was.
 Clock::time_point AnsweredAt(Job const& job)
 {
     return job.AlsoModel ? job.RowsDone : Clock::now();
@@ -1667,6 +1720,7 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "snapshot", job.Snapshot },
         { "style", job.Style.Name },
         { "question", job.UserText },
+        { "previous_about", job.PreviousAbout },
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
         { "rows", job.Rows.All() },
@@ -1730,12 +1784,31 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
 void ComposeComplete(std::string const& text, Job& job, Session& session, Config const& config)
 {
     ComposeHooks hooks;
-    hooks.Link = [&session](std::string const& line)
+    // What the hook linked of this answer so far, the rows it shows before the model's lines: of the things of
+    // one name the one linked there is meant.
+    std::string linkedSoFar;
+    hooks.Link = [&session, &linkedSoFar](std::string const& line)
     {
         std::size_t consumed = 0;
-        return Linkify(line, session.Links, true, consumed);
+        std::string linked = Linkify(line, session.Links, true, consumed, nullptr, session.Shown + linkedSoFar);
+        linkedSoFar += linked + "\n";
+        return linked;
     };
     hooks.Plain = [](std::string const& linked) { return PlainAnswer(linked); };
+    // Beside rows, a line of the model's own that names what nothing the model was shown for the question holds is
+    // left out. Not when the model said it answers from what it knows (general_knowledge): the server says so
+    // under its words.
+    if (!job.GeneralKnowledge)
+    {
+        std::string given = job.Snapshot + "\n" + job.PreviousAbout + "\n" + job.UserText + "\n" + job.Given;
+        for (std::string const& row : job.Rows.All())
+            given += row + "\n";
+
+        for (ChatTurn const& turn : session.History)
+            given += turn.Question + "\n" + turn.Answer + "\n";
+
+        hooks.Unbacked = [given = std::move(given)](std::string const& line) { return UnbackedNames(line, given); };
+    }
 
     ShownAnswer answer = ComposeShown(text, job.Rows, hooks, job.Lead);
     for (std::string& note : answer.Notes)
@@ -1772,10 +1845,11 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
 // A test question whose row answer is complete and sent, and whose character goes while the extra call for its
 // second answer is still running (AICompanion.EvalAlsoModel): the record of the row answer is written as it
 // stands, and "model_error" says why the second answer is missing. The session is dropped next, and without
-// this the whole record went with it.
+// this the whole record went with it. A player's own question (AICompanion.Answer "both") is never recorded.
 void KeepRowRecord(Config const& config, Session const& session)
 {
-    if (!session.Active || !session.Active->AlsoModel || session.Active->RowsDone == Clock::time_point{})
+    if (!session.Active || !session.Active->Eval || !session.Active->AlsoModel
+        || session.Active->RowsDone == Clock::time_point{})
         return;
 
     // The worker may still be writing: what it has handed over is read under its lock, and nothing after that.
@@ -1877,6 +1951,30 @@ void WriteAbortRecord(Config const& config, Session const& session)
 
     LOG_INFO("module.aicompanion", "mod-ai-companion: {} logged out before its answer was complete: the question "
         "was dropped and recorded as aborted", job.Character);
+}
+
+// AICompanion.Answer "both": the server's line between the row answer and the answer the model wrote alone, the
+// same words every time, so the player can tell where the one ends and the other begins.
+constexpr char const* ModelAnswerLine = "Written by the model:";
+
+// The answer the model wrote alone, as a player who is shown both answers gets it under ModelAnswerLine: as the
+// record has it ("reply_model"), or a line that none came, with why for staff (the backend's words can name hosts).
+// World thread only, once the worker has set ModelDone.
+std::string ModelPart(Job const& job, Session const& session, Config const& config, Player const* player)
+{
+    LinkNames list = session.Links;
+    MergeLinkNames(list, job.RowLinks);
+    std::string const shown = job.Model.Error.empty() ? ModelShown(job.Model.Raw, list, WholeEntries(job.Rows))
+                                                      : std::string();
+    if (!shown.empty())
+        return shown;
+
+    std::string line = "The model wrote no answer this time.";
+    if (!job.Model.Error.empty()
+        && (config.debug || (player && player->GetSession()->GetSecurity() >= SEC_GAMEMASTER)))
+        line += " (" + job.Model.Error + ")";
+
+    return line;
 }
 
 // Sends what the worker produced since the last flush. Returns false when the session should be dropped.
@@ -1985,13 +2083,13 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         }
 
         std::string const piece = job.Style.Rows
-            ? ExpandRows(SortHandleRuns(text), job.Rows, [](std::string const& row) { return PlainAnswer(row); },
-                  &job.Listed)
+            ? ExpandRows(SortHandleRuns(text), job.Rows, &job.Listed)
             : text;
         std::size_t linked = 0;
         // An answer the model writes alone is run through the link list of its question; a row answer is not.
-        std::string tidy = job.Style.Rows ? CollapseEcho(Linkify(piece, session.Links, true, linked, &job.Tidy))
-                                           : ShownProse(piece, LinkListOf(session, job), &job.Tidy);
+        std::string tidy = job.Style.Rows
+            ? CollapseEcho(Linkify(piece, session.Links, true, linked, &job.Tidy, session.Shown))
+            : ShownProse(piece, LinkListOf(session, job), &job.Tidy);
 
         // What went on of the first of these lines while it was being written is not sent again.
         if (!job.Ahead.empty())
@@ -2326,16 +2424,36 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (!done || !session.Outbox.empty())
         return true;
 
-    // A test question that also gets an answer written by the model alone (AICompanion.EvalAlsoModel): the row
-    // answer is complete and sent, and its time stops here. Its record waits for the worker's second answer.
+    // A question that also gets an answer written by the model alone (AICompanion.EvalAlsoModel, AICompanion.Answer
+    // "both"): the row answer is complete and sent, and its time stops here. Its record, and the end of the answer
+    // a player is shown, wait for the worker's second answer.
+    // A player who is shown both gets the server's line under the rows at once: more is coming. Neither goes into
+    // Shown, so the history keeps the row answer only.
+    bool const showModel = job.ShowModel && error.empty() && !job.SelfAnswered;
     if (job.AlsoModel)
     {
         if (job.RowsDone == Clock::time_point{})
+        {
             job.RowsDone = Clock::now();
+            if (showModel)
+            {
+                session.Outbox += Acore::StringFormat("\n\n{}", ModelAnswerLine);
+                return true;
+            }
+        }
 
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
         if (!job.ModelDone)
             return true;
+    }
+
+    if (showModel && !job.ModelSent)
+    {
+        job.ModelSent = true;
+        std::string const part = "\n" + ModelPart(job, session, config, player);
+        std::string const known = session.PlaceLabels ? part : UnlabelPlaces(part);
+        session.Outbox += session.Styled ? known : PlainStyles(known);
+        return true;
     }
 
     if (job.Eval)
@@ -2383,8 +2501,11 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             // plain words with the links kept: styled parts and waypoints carry distances of that
             // moment, and seeing whole rows "it wrote" teaches the model to write rows itself.
             // The lookups behind it go along: "show all" or "and for horde?" as the next question had nothing
-            // to repeat, and the model asked the player what was meant.
-            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown), job.LookupNote });
+            // to repeat, and the model asked the player what was meant. So do its links, read now, from which the
+            // next question's state says what the conversation is about: "is there an inn there" was searched
+            // around the asker or answered from a zone card.
+            session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown), job.LookupNote,
+                                        std::string(), ReadAnswer(player, session.Shown) });
             session.Shown.clear();
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();

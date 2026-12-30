@@ -121,14 +121,46 @@ void CollectDungeonNames(LinkNames& names);
 // the first seen first (see LinkListed in AICompanionChecks.h). A row answer is never linked from this list.
 void CollectAnswerLinks(std::string_view result, RowBook const& rows, LinkNames& names);
 
+// What a finished answer (as shown, links kept) linked: the things, as "npc:8019 Fyldren Moonfeather" in the order
+// it links them, and the area the first of them stands in (Standing), else the area its first place link shows.
+// Away: that area lies in another zone than the character stood in then.
+struct AnswerLinks
+{
+    std::vector<std::string> Things;
+    uint32_t                 Place = 0;
+    bool                     Standing = false;
+    bool                     Away = false;
+};
+
+// Read when the answer is shown, from the spawns nearest the character then. World thread only.
+AnswerLinks ReadAnswer(Player* player, std::string_view shown);
+
+// What the conversation has been about, as one line for the state of the next question: its answers (`answers`,
+// oldest first) are read back from the latest that links something for as long as they stay in one zone, with the
+// things they linked and that place. A follow-up's "there" and "near it" had nothing to go by, and "who is the
+// innkeeper" three answers into Everlook went to the innkeeper nearest the character. Empty when nothing is linked.
+// World thread only.
+std::string AnswerSubject(Player* player, std::vector<AnswerLinks> const& answers);
+
 // Prepares streamed model text for sending: plain mentions of known names become
 // [[kind:id]] markers and a link written next to its own name is reduced to one
 // link. Unless `final`, stops at the last line or sentence end; `consumed` is how
 // much of `raw` the result covers. Reads the world data to check markers: world thread only.
 // With `tidier`, `raw` must be complete lines of an answer that is still arriving (pass final = true
-// for each piece); without it, final = true means `raw` is the whole answer.
+// for each piece); without it, final = true means `raw` is the whole answer. `shown` is what the answer has shown
+// before: of the things of one name, the one it links already is meant (ChooseLinkTarget).
 std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed,
-    LineTidier* tidier = nullptr);
+    LineTidier* tidier = nullptr, std::string_view shown = {});
+
+// What a line of the model's own (links made) names that the game knows and that `given` does not hold. `given`
+// is what the model was shown for the question: the results and rows of its lookups, the character state, the
+// question and the conversation before it. A thing is a link of an NPC, item, quest or dungeon, a place link, or
+// the exact name of an NPC, item, quest, dungeon or place written as words that begin and end with a capital; a
+// name that a skill, class, race, talent tree or item stat carries is that. It is held when its name stands in
+// `given`, as words or as what a link there shows, so two things of one name pass for each other; a name that
+// opens a sentence also when its rest from a later word with a capital does. Each is given as the line writes it.
+// World thread only.
+std::vector<std::string> UnbackedNames(std::string_view line, std::string_view given);
 
 // A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
 // evaluation record and for tests.

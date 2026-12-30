@@ -34,6 +34,7 @@ struct Config
     std::string stylesDir;
     std::string style;
     bool        answerByModel = false; // AICompanion.Answer "model": the model writes the whole answer (style "prose")
+    bool        answerBoth = false;    // AICompanion.Answer "both": rows, then the model-written answer under them
     std::string compactTools; // experiment: compact tools that stand in for several lookups ("me,route")
     bool        compose = true; // a complete rows answer is put together by the composer (AICompanionCompose.h)
     std::string evalFile;

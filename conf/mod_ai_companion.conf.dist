@@ -202,11 +202,23 @@ AICompanion.Style = ""
 #                  in AICompanion.StylesDir; without that file the built-in
 #                  style). The server still turns the names and ids the
 #                  lookups gave into links, checks every link, labels places
-#                  and keeps its limit on list entries. Any other value
+#                  and keeps its limit on list entries. "both", for testing
+#                  in the game: the row answer as with "rows", sent as soon
+#                  as it is complete; under it the server's line "Written by
+#                  the model:" and then the answer the model writes alone
+#                  from the same lookups, made by one more model call as
+#                  AICompanion.EvalAlsoModel describes, in the same answer
+#                  before it is closed. Where that call brings no answer, a
+#                  line says so (with the reason for game masters and with
+#                  AICompanion.Debug). The conversation history keeps the row
+#                  answer only. When AICompanion.Style names a style without
+#                  rows, "both" answers as that style alone. Any other value
 #                  counts as "rows" and is logged when the settings are
 #                  loaded. The console command follows this setting when its
-#                  style is "default"; a style named there ("prose",
-#                  "handles") is used whatever is set here.
+#                  style is "default" ("both" answers it with rows only; its
+#                  second answer comes from AICompanion.EvalAlsoModel); a
+#                  style named there ("prose", "handles") is used whatever is
+#                  set here.
 #     Default:     "rows"
 AICompanion.Answer = "rows"
 
@@ -254,15 +266,23 @@ AICompanion.EvalFile = ""
 #     Description: For tests. A question asked with the console command and
 #                  answered with a style that works with rows also gets an
 #                  answer the model writes alone, from the same lookups: one
-#                  more model call when the row answer is complete, with the
-#                  instructions of the style "prose", the lookup results
-#                  without row codes and no lookups on offer. The evaluation
-#                  record then also holds "reply_model_raw", "reply_model"
-#                  (as a player would see it), "model_seconds",
-#                  "model_usage" and "model_error" (empty when it worked).
-#                  The row answer and its own fields do not change; the
-#                  record is written when that call is over. Never for a
-#                  player's own question.
+#                  more model call when the row answer is complete. That
+#                  call sends what the row answer's calls sent, with the same
+#                  system part and the same lookups on offer (so the model
+#                  server reads it from its cache and keeps the start the
+#                  next question needs), each lookup result without row
+#                  codes, and at the end the instructions and the reminder
+#                  of the style "prose"; no lookup it asks for is run. The
+#                  evaluation record then also holds "reply_model_raw",
+#                  "reply_model" (as a player would see it),
+#                  "model_seconds", "model_usage" and "model_error" (empty
+#                  when it worked). "model_seconds" is the time of that one
+#                  call, which reads the lookups from the row answer's cache;
+#                  it is not the time a question asked with the style
+#                  "prose" takes. The row answer and its own fields do not
+#                  change; the record is written when that call is over.
+#                  Never for a player's own question (see AICompanion.Answer
+#                  "both" for that).
 #     Default:     0
 AICompanion.EvalAlsoModel = 0
 

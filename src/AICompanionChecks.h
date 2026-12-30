@@ -20,8 +20,6 @@ namespace AICompanion
 // made up. Returned without the brackets, each once.
 std::vector<std::string> UnbackedMarkers(std::string_view answer, std::string_view shown);
 
-// Whether the text promises a lookup ("Let me check...") instead of giving an answer.
-
 // Why an answer given without any lookup should not be shown, or empty when it is fine.
 std::string UnbackedAnswerProblem(std::string_view answer, std::string_view shown);
 
@@ -212,6 +210,7 @@ public:
         bool                     OwnLists = false; // it opened its lists itself (BeginList)
         std::vector<std::size_t> Rows;          // its rows that can be used, in handle order
         std::size_t              Subject = 0;   // the row of the one thing it explains (NoteSubject); 0: none
+        bool                     Scored = false; // its list is ranked by a score for the character (NoteScored)
         Adoption                 Adopted;
     };
 
@@ -243,6 +242,9 @@ public:
     // opens so is its Lookup::Subject: an answer that names no row at all shows it with its sentence (see
     // ComposeAnswer). An empty link takes the word back.
     void NoteSubject(std::string link);
+    // The lookup that is running ranked its list by a score for the asking character: only such a list has an
+    // entry that scores highest for it (an item list sorted by item level has none).
+    void NoteScored();
 
     RowKind KindOf(std::size_t row) const;
     // Whether the kind of a row was read from marker text, not registered by its lookup.
@@ -363,22 +365,6 @@ std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
 // such a distance: a spell's range is a fact of its own.
 std::string WithoutDistances(std::string_view text);
 
-// Puts the rows in place of the handles in a piece of the model's answer (complete lines).
-// "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
-// "R3, R5", becomes the row or rows. A handle inside a sentence becomes the row's link. A line
-// that is a handle nobody gave out is dropped; text that merely looks like one ("R2-D2") stays.
-//
-// Words of its own that the model adds after a handle ("R3: needs a group") are kept, dimmed and cut
-// to a few words, only when they say something the row does not. `plain` turns a row into the text
-// the player reads (link names included), for that comparison; without it the row's raw text is used.
-//
-// Handles joined into one word are read as well. "R10-R8-R6" is those three. "R2-R4", "R2 to R4"
-// and "R4 through R2" are a range. When both ends are entries the answer has listed, it is the
-// entries listed from the one to the other; otherwise every row from the one to the other, or
-// just the two ends when that is too many for a sentence. `listed` remembers the handles shown as
-// entries, so an answer that arrives in pieces is read as one; without it each call stands alone.
-using RowPlainText = std::function<std::string(std::string const& row)>;
-
 // "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
 // written after the name it stands for turns into. The bracket goes.
 std::string CollapseEcho(std::string_view text);
@@ -410,8 +396,20 @@ std::string TrimRepeats(std::string_view sentence, std::string_view verdictRows)
 // name written beside the code and linked again ("[Krunn] is Krunn"). A code written twice may stand twice.
 bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows);
 
-std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain = {},
-    std::vector<std::size_t>* listed = nullptr);
+// Puts the rows in place of the handles in a piece of the model's answer (complete lines).
+// "R3" on a line of its own, also as "- R3", "1. R3", "**R3**", "[[R3]]", "R3: a few words" or
+// "R3, R5", becomes the row or rows. A handle inside a sentence becomes the row's link. A line
+// that is a handle nobody gave out is dropped; text that merely looks like one ("R2-D2") stays.
+//
+// Words of its own that the model adds after a handle ("R3: needs a group") are kept, dimmed and cut
+// to a few words, behind a row that is not a whole sentence of its own.
+//
+// Handles joined into one word are read as well. "R10-R8-R6" is those three. "R2-R4", "R2 to R4"
+// and "R4 through R2" are a range. When both ends are entries the answer has listed, it is the
+// entries listed from the one to the other; otherwise every row from the one to the other, or
+// just the two ends when that is too many for a sentence. `listed` remembers the handles shown as
+// entries, so an answer that arrives in pieces is read as one; without it each call stands alone.
+std::string ExpandRows(std::string_view text, RowBook const& rows, std::vector<std::size_t>* listed = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // The model's text read line by line, for the composer (AICompanionCompose.h). The same reading of
@@ -457,22 +455,12 @@ NamedLine NameRows(std::string_view line, RowBook const& rows, std::vector<std::
 // with a styled part counts by its first real link).
 bool NamedMoreThanWritten(std::string_view written, std::string_view linked, RowBook const& rows, bool realLinks);
 
-// Whether a note says anything that `rowText` does not already say.
-
-// True when a sentence says nothing beyond the one entry shown above it and the question it
-// answers: every word of it is in the entry, in the question, or is filler ("is", "located",
-// "yards", "north"). With a single entry there is nothing to choose between, so such a sentence
-// is the entry said twice.
-
-// Whether a paragraph is the model talking to itself ("Let me check...", "The player is in...")
-// instead of to the player.
-
 // Keeps back the start of an answer until it is clear where the answer begins, and drops what
 // the model wrote before it. With rows the answer begins at the first entry (a line that is a
 // handle some lookup gave out): the style asks for the list first, so sentences in front of it
 // are the model thinking aloud. Short lines with a link of their own in front of it are entries
-// the model wrote itself and stay. Without any entry, leading paragraphs of narration go and the
-// rest is the answer; the last paragraph is never dropped.
+// the model wrote itself and stay. Without any entry the whole text is the answer, but for a draft:
+// of two paragraphs in a row that share most of their words, only the later one stays.
 class LeadTrimmer
 {
 public:
@@ -555,11 +543,11 @@ bool IsTailOfLongerName(std::string_view text, std::size_t at);
 // "quest:2768|item:8548", the first seen first. Returns the one meant where the name stands in
 // `text` (`begin` to `end`):
 // 1. the one whose id the model wrote right after the name, as in "Divino-matic Rod (item:8548)";
-// 2. else the kind the words around it speak of ("the quest ...", "turn in ..." against "bring 5 ...",
-//    "... drops from"); of several the one nearest to the name;
+// 2. else the first whose link `shown` holds, what the answer has shown before (the item's rows, where the item
+//    is what the answer is about);
 // 3. else the first.
 std::string_view ChooseLinkTarget(std::string_view text, std::size_t begin, std::size_t end,
-    std::string_view targets);
+    std::string_view targets, std::string_view shown = {});
 
 // For an addon that does not know place links with a label (protocol 2 and older):
 // "[[loc:440:58.9:53.0:Tanaris]]" becomes "[[dim:Tanaris]]  [[loc:440:58.9:53.0]]", the name as a

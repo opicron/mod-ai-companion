@@ -1370,6 +1370,11 @@ void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
             list.Head = found == renumbered.end() ? 0 : found->second;
         }
     }
+
+    // A cut noted while the lookup ran (NoteWholeLists inside explain npc) holds the numbers its rows had then: a
+    // trainer registers its spell rows before the verdict row it shows above them.
+    for (Cut& cut : _cuts)
+        renumber(cut.Kept);
 }
 
 std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBook& rows)
@@ -1872,8 +1877,7 @@ bool NamedMoreThanWritten(std::string_view written, std::string_view linked, Row
     return false;
 }
 
-std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText const& plain,
-    std::vector<std::size_t>* listed)
+std::string ExpandRows(std::string_view text, RowBook const& rows, std::vector<std::size_t>* listed)
 {
     // Without a memory of its own the caller's answer is this one piece.
     std::vector<std::size_t> here;
@@ -1890,7 +1894,7 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         std::string const spelled = SpellOutRange(line, rows, &shown);
         if (!spelled.empty())
         {
-            std::string const expanded = ExpandRows(spelled, rows, plain, &shown);
+            std::string const expanded = ExpandRows(spelled, rows, &shown);
             out += expanded;
             if (hasBreak && !expanded.empty())
                 out += '\n';
@@ -1942,7 +1946,7 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
 
                 if (unnameable)
                 {
-                    std::string expanded = ExpandRows(pointed, rows, plain, &shown);
+                    std::string expanded = ExpandRows(pointed, rows, &shown);
                     while (!expanded.empty() && expanded.back() == '\n')
                         expanded.pop_back();
 
@@ -2007,8 +2011,7 @@ std::string ExpandRows(std::string_view text, RowBook const& rows, RowPlainText 
         {
             out += *found[i];
 
-            // The model's own words go at the end, dimmed, and only when they say something the
-            // row does not: "R3: upgrade, drops in Zul'Farrak" on a row that says so adds nothing.
+            // The model's own words go at the end, dimmed.
             // Not behind a row that is a whole sentence: the note stood there cut off after a few words ("For
             // you: cannot use.  it is mail, which a mage"), and the row then also stood twice.
             if (i + 1 == found.size() && !note.empty() && (found[i]->empty() || found[i]->back() != '.'))
@@ -2140,6 +2143,12 @@ void RowBook::NoteSubject(std::string link)
     // Kept as the words the row opens with, not as a number: a lookup may still put its rows in another order.
     if (_openLookup)
         _openSubject = std::move(link);
+}
+
+void RowBook::NoteScored()
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].Scored = true;
 }
 
 std::string RowBook::EndLookup(std::string result, bool usable)
@@ -2618,6 +2627,7 @@ nlohmann::json RowBook::Meta() const
     for (Lookup const& lookup : _lookups)
         lookups.push_back({ { "kind", lookup.Kind }, { "arguments", lookup.Arguments }, { "usable", lookup.Usable },
             { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows }, { "subject", lookup.Subject },
+            { "scored", lookup.Scored },
             { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
 
@@ -2737,6 +2747,8 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             lookup.Rows = rowsOf(field(entry, "rows"));
             if (std::size_t const subject = number(entry, "subject"); subject <= _rows.size())
                 lookup.Subject = subject;
+
+            lookup.Scored = flag(entry, "scored", false);
 
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {
@@ -3221,7 +3233,7 @@ bool IsTailOfLongerName(std::string_view text, std::size_t at)
 }
 
 std::string_view ChooseLinkTarget(std::string_view text, std::size_t /*begin*/, std::size_t end,
-    std::string_view targets)
+    std::string_view targets, std::string_view shown)
 {
     std::vector<std::string_view> candidates;
     for (std::size_t start = 0; start <= targets.size();)
@@ -3254,8 +3266,14 @@ std::string_view ChooseLinkTarget(std::string_view text, std::size_t /*begin*/, 
         if (StartsWith(after, candidate) && (after.size() == candidate.size() || !IsDigit(after[candidate.size()])))
             return candidate;
 
-    // 2. Whichever the model was shown first. The words around the name ("turn in", "drops") are no longer
-    // read to tell a quest from an item: the model writes the id when it matters.
+    // 2. The one the answer has linked before: shown the item's rows, a name the model wrote went to the quest
+    // because the quest was seen first. Not an id later in the same text: "The Mailbox is near; object:176404
+    // (Mailbox) is not" speaks of two. The words around the name ("turn in", "drops") are not read.
+    for (std::string_view const candidate : candidates)
+        if (ContainsReference(shown, candidate))
+            return candidate;
+
+    // 3. Whichever the model was shown first.
     return candidates.front();
 }
 
@@ -4588,7 +4606,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
 
         auto const meant = [&many](std::vector<std::size_t> listed, char const* written)
         {
-            return ExpandRows(written, many, {}, &listed);
+            return ExpandRows(written, many, &listed);
         };
 
         expect(meant({ 31, 32, 33, 34, 35, 36 }, "R31 through R36 are low.")
@@ -4631,8 +4649,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "a range means the listed entries between its ends, not rows that were never shown");
     {
         std::vector<std::size_t> listed;
-        ExpandRows("R1\nR3\n", book, {}, &listed);
-        expect(ExpandRows("R1 through R3 are far.", book, {}, &listed) == "[[npc:1]], [[quest:3]] are far.",
+        ExpandRows("R1\nR3\n", book, &listed);
+        expect(ExpandRows("R1 through R3 are far.", book, &listed) == "[[npc:1]], [[quest:3]] are far.",
             "the entries listed in an earlier piece of the answer count");
     }
 
@@ -4883,6 +4901,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(chosen("Divino-matic Rod is one of them.") == "quest:2768"
             && ChooseLinkTarget("Divino-matic Rod", 0, 16, "item:8548") == "item:8548",
             "without a sign the first seen is taken; a single target is itself");
+        expect(ChooseLinkTarget("Divino-matic Rod drops.", 0, 16, both, "[[item:8548]] drops there.\n") == "item:8548"
+            && ChooseLinkTarget("Divino-matic Rod drops.", 0, 16, both, "[[item:85480]]\n") == "quest:2768",
+            "of a name's things the one the answer links already is taken");
     }
 
     expect(UnlabelPlaces("[[npc:1]]  [[loc:440:58.9:53.0:The Noxious Lair]]  x [[loc:1:2.0:3.0]]")

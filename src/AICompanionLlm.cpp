@@ -417,7 +417,6 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
         else if (!reader.StreamError().empty())
             out.Error = "LLM error: " + reader.StreamError();
 
-        out.Transient = !out.Error.empty() && (!result || result->status != 200) && IsTransientStatus(out.Status);
         reader.Finish();
         out.Content = std::move(reader.Content());
         out.Truncated = reader.Truncated();
@@ -430,6 +429,10 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
             if (!call.Name.empty())
                 out.ToolCalls.push_back(std::move(call));
 
+        // An error event inside a 200 stream (an overloaded server, a full prompt cache) can pass as well, as
+        // long as nothing of the answer came before it.
+        out.Transient = !out.Error.empty() && ((!result || result->status != 200) ? IsTransientStatus(out.Status)
+            : out.Content.empty() && out.ToolCalls.empty());
         return out;
     }
 }

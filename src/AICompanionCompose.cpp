@@ -297,6 +297,29 @@ std::size_t WholeCap(RowBook const& rows, std::size_t row)
     bool const asked = call.is_object() && call.contains("all") && call["all"].is_boolean() && call["all"].get<bool>();
     return asked ? MaxAskedEntries : MaxPinnedEntries;
 }
+
+// A linked line without its place links, and the zones those lie in ("[[loc:1637:45.3:63.7:Orgrimmar]]": 1637).
+// The digits of a place are no numbers a line states (see Facts), and a zone a sentence links by its name stands at
+// its middle, another point than the row's waypoint in it: places are held against each other by their zones.
+std::string WithoutPlaces(std::string_view linked, std::set<std::string>& zones)
+{
+    std::string out;
+    for (std::size_t i = 0; i < linked.size();)
+    {
+        std::size_t const close = linked.compare(i, 6, "[[loc:") == 0 ? linked.find("]]", i) : std::string_view::npos;
+        if (close == std::string_view::npos)
+        {
+            out += linked[i++];
+            continue;
+        }
+
+        std::string_view const body = linked.substr(i + 6, close - i - 6);
+        zones.emplace(body.substr(0, body.find(':')));
+        i = close + 2;
+    }
+
+    return out;
+}
 }
 
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
@@ -1218,6 +1241,18 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         kept.push_back(std::move(line));
     }
 
+    // What a line of the model's own names that nothing the model was shown for the question holds, as the note
+    // that the line was left out; empty when it names nothing of that kind (ComposeHooks::Unbacked).
+    auto const unbacked = [&hooks](std::string const& line, std::string const& what)
+    {
+        std::string names;
+        if (hooks.Unbacked)
+            for (std::string const& name : hooks.Unbacked(line))
+                names += (names.empty() ? "" : ", ") + name;
+
+        return names.empty() ? names : what + " named what no lookup of the question gave (" + names + "): left out";
+    };
+
     // The sentence is the last line of the model's own, unless that line is an entry it wrote itself (parts two
     // spaces apart), stands in round brackets, or is a row word for word.
     bool haveSentence = false;
@@ -1269,7 +1304,30 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             sentence.clear();
         }
 
+        // It names a thing the game knows that no lookup of the question gave ("Umi Thorson" as the innkeeper above
+        // the row of another one): taken from memory or made up, it is not this server's answer.
+        std::string const invented = sentence.empty() ? std::string() : unbacked(sentence, "the model's sentence");
+        if (!invented.empty())
+        {
+            answer.Notes.push_back(invented);
+            sentence.clear();
+        }
+
         haveSentence = !sentence.empty();
+    }
+
+    // So is any other line of the model's own that does so.
+    for (auto line = kept.begin(); line != kept.end();)
+    {
+        std::string const invented = unbacked(line->Linked, "a line of the model's own");
+        if (invented.empty())
+        {
+            ++line;
+            continue;
+        }
+
+        answer.Notes.push_back(invented);
+        line = kept.erase(line);
     }
 
     // Under a verdict of the server every line of the model's own loses the parts that only restate two or more
@@ -1280,6 +1338,30 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     bool const closes = !verdictRows.empty() || !sent.empty() || gloss;
     if (!verdictRows.empty())
     {
+        // A sentence whose facts are all things the opening verdict row links, or two or more of its numbers,
+        // restates that row ("[Fyldren] is the nearest flight master, in Feathermoon Stronghold" under the row that
+        // says so; "it starts in 42 days and lasts 14 days" under "not running now (it starts in 42 days); it lasts
+        // 14 days"), when the places it links lie in the zones of the row's. One that mixes things and numbers is
+        // read part by part below: "needs no key" stood beside them.
+        if (haveSentence)
+        {
+            std::set<std::string> placed;
+            std::set<std::string> rowPlaced;
+            std::string const bare = WithoutPlaces(sentence, placed);
+            std::string const opening = WithoutPlaces(asShown(verdictRows.front()), rowPlaced);
+            std::vector<std::string> const said = Facts(bare);
+            auto const things = std::count_if(said.begin(), said.end(),
+                [](std::string const& fact) { return fact.find(':') != std::string::npos; });
+            if ((static_cast<std::size_t>(things) == said.size() || (!things && said.size() >= 2))
+                && RepeatsRow(bare, opening) && std::includes(rowPlaced.begin(), rowPlaced.end(), placed.begin(),
+                    placed.end()))
+            {
+                answer.Notes.emplace_back("the model's sentence only restated the opening verdict row: left out");
+                sentence.clear();
+                haveSentence = false;
+            }
+        }
+
         if (haveSentence)
         {
             std::string trimmed = TrimRepeats(sentence, verdicts);
@@ -1897,6 +1979,32 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
 
         ComposedAnswer const coded = ComposeAnswer("R2\nSee R77 for more.\n", book, {}, hooks);
         expect(Brief(coded) == "R1 R2", "a sentence that still holds a row code goes");
+
+        RowBook near;
+        near.BeginLookup("find nearby", "{}");
+        std::string found = Entry(near, "Verdict (worked out by the server): the nearest.",
+            "[[npc:7]] [[loc:1:2.0:3.0:>49 yd W;Town]], Flight Master, stands nearest, in Town.");
+        found += Entry(near, "- other", "[[npc:8]] stands in Village.");
+        near.EndLookup(found, true);
+        ComposedAnswer const restated = ComposeAnswer(
+            "R2\n[[npc:7]] is the nearest, close by in [[loc:1:50.0:50.0:Zone]].\n", near, {}, hooks);
+        ComposedAnswer const more = ComposeAnswer("R2\n[[npc:7]] is nearer than [[npc:8]].\n", near, {}, hooks);
+        ComposedAnswer const away = ComposeAnswer("R2\n[[npc:7]] also visits [[loc:5:50.0:50.0:Coast]].\n", near, {},
+            hooks);
+
+        RowBook off;
+        off.BeginLookup("explain holiday", "{}");
+        std::string told = Entry(off, "Verdict (worked out by the server): off.",
+            "Love is in the Air is [[warn:not running now]] (it starts in 42 days); it lasts 14 days.");
+        told += Entry(off, "- quest", "[[quest:5]] gives [[item:6]].");
+        off.EndLookup(told, true);
+        ComposedAnswer const again = ComposeAnswer(
+            "R2\nLove is in the Air is not running; it starts in 42 days and lasts 14 days.\n", off, {}, hooks);
+        expect(Brief(restated) == "R1 R2" && restated.Notes.size() == 1
+            && SentenceOf(more) == "[[npc:7]] is nearer than [[npc:8]]." && Brief(away) == "R1 R2 S"
+            && Brief(again) == "R1 R2",
+            "a sentence that only names the things, or two or more numbers, of the opening verdict row goes; one "
+            "that names more, or a place in another zone, stays");
     }
 
     // A list its lookup calls whole.
@@ -2035,6 +2143,28 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         spell.EndLookup(Entry(spell, "- a", "[[item:1]]"), true);
         expect(brief("It is a Priest spell.\n", spell) == "own",
             "beside a lookup that gave a list, words alone show no row");
+    }
+
+    // A line of the model's own that names what no lookup of the question gave.
+    {
+        ComposeHooks held;
+        held.Unbacked = [](std::string const& line)
+        {
+            return line.find("Umi Thorson") == std::string::npos ? std::vector<std::string>()
+                                                                 : std::vector<std::string>{ "Umi Thorson" };
+        };
+
+        RowBook book;
+        book.BeginLookup("find npcs", "{}");
+        book.EndLookup(Entry(book, "- npc:6791", "[[npc:6791]] is the innkeeper in Ratchet."), true);
+        ComposedAnswer const left = ComposeAnswer("R1\nUmi Thorson is the innkeeper.\n", book, {}, held);
+        bool const noted = std::any_of(left.Notes.begin(), left.Notes.end(),
+            [](std::string const& note) { return note.find("(Umi Thorson)") != std::string::npos; });
+        expect(Brief(left) == "R1" && noted && brief("R1\nUmi Thorson is the innkeeper.\n", book) == "S R1"
+            && Brief(ComposeAnswer("R1\nUmi Thorson sells food.\nIt is the nearest inn.\n", book, {}, held)) == "S R1"
+            && Brief(ComposeAnswer("Umi Thorson is the innkeeper.\n", book, {}, held)) == "own",
+            "beside rows, a line of the model's own that names what no lookup gave is left out with a note; the "
+            "rows stay, and words alone are not held against the lookups");
     }
 
     // From the model's text of every round to the shown text.

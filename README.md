@@ -190,7 +190,7 @@ Then type `/ai hello` in game. That is all.
 Server admins can also ask from the console or over SOAP, without a client: `.aicompanion ask <character> <style> <question>`.
 
 <details>
-<summary><b>What it can look up</b> (27 read-only tools)</summary>
+<summary><b>What it can look up</b> (28 read-only tools)</summary>
 
 | Tool | Answers |
 |---|---|
@@ -219,6 +219,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
 | `lookup_name` | A name with nothing that says what it is: every kind of thing that carries it (a quest, an item, an NPC, a place), or the closest names when it is misspelled. |
+| `character_stats` | The character's own ratings, durability with the worst piece and repair cost, and average item level. |
 | `general_knowledge` | No data: the model calls it when an answer comes from its own knowledge of the game, and the server then marks the answer as general knowledge, not this server's data. |
 | `read_guide` | Opens one of your own guide files. |
 
@@ -298,7 +299,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.GuidesDir` | empty | Folder of guide files. |
 | `AICompanion.StylesDir` | empty | Folder of answer styles (how replies are written). |
 | `AICompanion.Style` | empty | Which style players get; empty is the built-in one. |
-| `AICompanion.Answer` | `rows` | Who writes the answer. `rows`: the server writes the lines and the model adds one sentence. `model`: the model writes the whole answer from the lookup results, in the style `prose`; the server still makes the links (every name the lookups' rows link, the longest name first) and checks them. |
+| `AICompanion.Answer` | `rows` | Who writes the answer. `rows`: the server writes the lines and the model adds one sentence. `model`: the model writes the whole answer from the lookup results, in the style `prose`; the server still makes the links (every name the lookups' rows link, the longest name first) and checks them. `both`, for testing in the game: the row answer first, then under a divider line the answer the model writes alone from the same lookups. |
 | `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 25. Leave one out to offer its lookups separately; empty offers the full list. |
 | `AICompanion.Compose` | `1` | How a complete answer is put together. `0`: by the earlier steps, kept for comparison. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |

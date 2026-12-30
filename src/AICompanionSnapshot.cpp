@@ -10,7 +10,9 @@
 #include "Group.h"
 #include "Guild.h"
 #include "GuildMgr.h"
+#include "InstanceSaveMgr.h"
 #include <algorithm>
+#include <bit>
 #include <ctime>
 #include "Item.h"
 #include "ItemTemplate.h"
@@ -21,6 +23,7 @@
 #include "SharedDefines.h"
 #include "SpellMgr.h"
 #include "StringFormat.h"
+#include "World.h"
 #include "WorldSession.h"
 
 // mod-playerbots is optional. A bot's role is what it has been set to do (its strategies), which
@@ -199,8 +202,10 @@ std::string DescribeGroup(Player* player)
         if (member.Bot)
             role += ", bot in " + member.BotRole + " mode";
 
-        out += Acore::StringFormat("- {}{}: level {} {}, {}, average item level {:.0f}{}{}\n", member.Name,
-            member.IsSelf ? " (the player)" : "", member.Level, member.Class, role, member.ItemLevel,
+        // The item level cut to a whole number, as a dungeon's door compares it.
+        out += Acore::StringFormat("- {}{}: level {} {}, {}, average item level {}{}{}\n", member.Name,
+            member.IsSelf ? " (the player)" : "", member.Level, member.Class, role,
+            static_cast<uint32>(member.ItemLevel),
             member.Dead ? ", dead" : "", member.Zone.empty() ? std::string() : ", currently in " + member.Zone);
     }
 
@@ -227,7 +232,9 @@ void DescribeOnline(Player* member, GroupMember& info)
 
     info.Class = ClassName(cls);
     info.Level = member->GetLevel();
-    info.ItemLevel = member->GetAverageItemLevel();
+    // The item levels the tooltips show, as a dungeon's entry requirement measures them; the core's other average
+    // counts green and blue pieces lower, and the "me" lookup's stats give this one.
+    info.ItemLevel = member->GetAverageItemLevelForDF();
     info.Online = true;
     info.Dead = !member->IsAlive();
 
@@ -437,14 +444,22 @@ std::string BuildSnapshot(Player* player)
     if (uint32 const mana = player->GetMaxPower(POWER_MANA))
         out += Acore::StringFormat("mana {}, ", mana);
 
+    // Spell and healing power only for a character with mana: without it they say nothing but take room.
     out += Acore::StringFormat("armor {}, strength {:.0f}, agility {:.0f}, stamina {:.0f}, intellect {:.0f}, "
-        "spirit {:.0f}, attack power {:.0f}, spell power {}, healing power {}\n", player->GetArmor(),
+        "spirit {:.0f}, attack power {:.0f}{}\n", player->GetArmor(),
         player->GetStat(STAT_STRENGTH), player->GetStat(STAT_AGILITY), player->GetStat(STAT_STAMINA),
-        player->GetStat(STAT_INTELLECT), player->GetStat(STAT_SPIRIT),
-        player->GetTotalAttackPowerValue(BASE_ATTACK), player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_MAGIC),
-        player->SpellBaseHealingBonusDone(SPELL_SCHOOL_MASK_MAGIC));
+        player->GetStat(STAT_INTELLECT), player->GetStat(STAT_SPIRIT), player->GetTotalAttackPowerValue(BASE_ATTACK),
+        !player->GetMaxPower(POWER_MANA) ? std::string()
+            : Acore::StringFormat(", spell power {}, healing power {}",
+                  player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_MAGIC),
+                  player->SpellBaseHealingBonusDone(SPELL_SCHOOL_MASK_MAGIC)));
 
     out += DescribeGroup(player);
+    // The difficulty the next instance is entered in, as the character has set it: "is my dungeon set to heroic".
+    Difficulty const raidMode = player->GetRaidDifficulty();
+    out += Acore::StringFormat("Difficulty set: dungeons {}, raids {} players{}\n",
+        player->GetDungeonDifficulty() == DUNGEON_DIFFICULTY_HEROIC ? "heroic" : "normal",
+        (raidMode & RAID_DIFFICULTY_MASK_25MAN) ? 25 : 10, raidMode >= RAID_DIFFICULTY_10MAN_HEROIC ? " heroic" : "");
     out += "Equipped gear:\n";
     for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
     {
@@ -491,14 +506,30 @@ std::string BuildSnapshot(Player* player)
             state = "failed";
 
         ++questCount;
-        quests += Acore::StringFormat("- quest:{} {} (level {}) - {}\n", questId, quest->GetTitle(),
-            player->GetQuestLevel(quest), state);
+        quests += Acore::StringFormat("- quest:{} {} (level {}{}) - {}\n", questId, quest->GetTitle(),
+            player->GetQuestLevel(quest), quest->IsDaily() ? ", daily" : quest->IsWeekly() ? ", weekly" : "", state);
     }
 
     tail += quests.empty() ? "Quest log: empty\n"
         : Acore::StringFormat("Quest log ({} quests, {} ready to turn in; who takes a quest and where, and what one "
               "still needs, is not in this list: that takes a lookup):\n", questCount,
               readyCount ? std::to_string(readyCount) : std::string("none")) + quests;
+
+    // The core refuses a daily quest once all of these slots are taken (SatisfyQuestDay); the Dungeon Finder's own
+    // dailies are kept apart and do not count.
+    {
+        uint32 dailiesDone = 0;
+        for (uint32 i = 0; i < PLAYER_MAX_DAILY_QUESTS; ++i)
+            if (player->GetUInt32Value(PLAYER_FIELD_DAILY_QUESTS_1 + i))
+                ++dailiesDone;
+
+        Seconds const now = GameTime::GetGameTime();
+        Seconds const reset = sWorld->GetNextDailyQuestsResetTime();
+        uint32 const hours = reset > now ? static_cast<uint32>((reset - now).count() / HOUR) : 0;
+        tail += Acore::StringFormat("Daily quests done today: {} of {}; daily quests reset in {}\n", dailiesDone,
+            PLAYER_MAX_DAILY_QUESTS, hours ? Acore::StringFormat("{} hour{}", hours, hours == 1 ? "" : "s")
+                                           : std::string("less than an hour"));
+    }
 
     std::string professions;
     for (auto const& [skillId, status] : player->GetSkillStatusMap())
@@ -528,13 +559,80 @@ std::string BuildSnapshot(Player* player)
 
     uint32 const money = player->GetMoney();
     tail += Acore::StringFormat("Money: {}g {}s {}c\n", money / GOLD, (money % GOLD) / SILVER, money % SILVER);
+    // The other things a vendor takes: honor and arena points, and the tokens on the currency tab (emblems, marks).
+    std::string currencies;
+    if (uint32 const honor = player->GetHonorPoints())
+        currencies += Acore::StringFormat("{} honor points", honor);
+
+    if (uint32 const arena = player->GetArenaPoints())
+        currencies += Acore::StringFormat("{}{} arena points", currencies.empty() ? "" : ", ", arena);
+
+    for (uint8 slot = CURRENCYTOKEN_SLOT_START; slot < CURRENCYTOKEN_SLOT_END; ++slot)
+        if (Item const* token = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            currencies += Acore::StringFormat("{}{}x item:{} {}", currencies.empty() ? "" : ", ", token->GetCount(),
+                token->GetEntry(), token->GetTemplate()->Name1);
+
+    tail += currencies.empty() ? "Currencies: none (no honor points, arena points or tokens)\n"
+                               : "Currencies (any not named is 0): " + currencies + "\n";
     tail += DurabilityLine(player);
 
-    if (uint32 const nextLevelXp = player->GetUInt32Value(PLAYER_NEXT_LEVEL_XP))
+    // The instances the character is saved to, as the raid info window lists them (permanent binds only), with the
+    // bosses killed and when the lock ends: "am I saved to Naxxramas" was a guess.
+    std::string locks;
+    time_t const lockNow = GameTime::GetGameTime().count();
+    for (uint8 mode = 0; mode < MAX_DIFFICULTY; ++mode)
+        for (auto const& [mapId, bind] : sInstanceSaveMgr->PlayerGetBoundInstances(player->GetGUID(), Difficulty(mode)))
+        {
+            MapEntry const* map = bind.perm && bind.save ? sMapStore.LookupEntry(mapId) : nullptr;
+            if (!map)
+                continue;
+
+            // The Dungeon Finder's entry of that map and mode gives the code; a mode it does not list keeps the name.
+            std::string name = map->name[LOCALE_enUS] ? map->name[LOCALE_enUS] : "";
+            for (uint32 i = 0; i < sLFGDungeonStore.GetNumRows(); ++i)
+            {
+                LFGDungeonEntry const* dungeon = sLFGDungeonStore.LookupEntry(i);
+                if (!dungeon || dungeon->MapID != mapId || dungeon->Difficulty != uint32(mode)
+                    || (dungeon->TypeID != 1 && dungeon->TypeID != 2 && dungeon->TypeID != 5))
+                    continue;
+
+                name = Acore::StringFormat("dungeon:{} {}", dungeon->ID,
+                    dungeon->Name[LOCALE_enUS] ? dungeon->Name[LOCALE_enUS] : name);
+                break;
+            }
+
+            DungeonEncounterList const* encounters = sObjectMgr->GetDungeonEncounterList(mapId, Difficulty(mode));
+            time_t const reset = bind.extended ? bind.save->GetExtendedResetTime() : bind.save->GetResetTime();
+            time_t const left = reset > lockNow ? reset - lockNow : 0;
+            time_t const hours = std::max<time_t>(1, left / HOUR);
+            locks += Acore::StringFormat("- {} ({}): {}{} bosses killed; the lock ends in {}\n", name,
+                !map->IsRaid() ? (mode == DUNGEON_DIFFICULTY_HEROIC ? "heroic" : "normal")
+                    : Acore::StringFormat("{} players{}", (mode & RAID_DIFFICULTY_MASK_25MAN) ? 25 : 10,
+                          mode >= RAID_DIFFICULTY_10MAN_HEROIC ? " heroic" : ""),
+                std::popcount(bind.save->GetCompletedEncounterMask()),
+                encounters ? Acore::StringFormat(" of {}", encounters->size()) : std::string(),
+                left < 2 * DAY ? Acore::StringFormat("{} hour{}", hours, hours == 1 ? "" : "s")
+                               : Acore::StringFormat("{} days", left / DAY));
+        }
+
+    tail += locks.empty() ? "Instance locks: none (saved to no dungeon or raid)\n" : "Instance locks:\n" + locks;
+
+    // At the level cap the next-level field is 0: the line was left out, and "am I max level" had no fact. Rested
+    // experience and the flag that turns experience off are the character's own state, read from the core.
+    std::string const noGain = player->HasPlayerFlag(PLAYER_FLAGS_NO_XP_GAIN) ? "; experience gain is turned off"
+        : "";
+    uint32 const nextLevelXp = player->GetUInt32Value(PLAYER_NEXT_LEVEL_XP);
+    if (player->IsMaxLevel() || !nextLevelXp)
+        tail += Acore::StringFormat("Experience: maximum level ({}){}\n", player->GetLevel(), noGain);
+    else
     {
         uint32 const xp = player->GetUInt32Value(PLAYER_XP);
-        tail += Acore::StringFormat("Experience: {} of {} ({} to go to level {})\n", xp, nextLevelXp,
-            nextLevelXp > xp ? nextLevelXp - xp : 0, player->GetLevel() + 1);
+        uint32 const rested = uint32(player->GetRestBonus());
+        tail += Acore::StringFormat("Experience: {} of {} ({} to go to level {}){}{}{}\n", xp, nextLevelXp,
+            nextLevelXp > xp ? nextLevelXp - xp : 0, player->GetLevel() + 1,
+            rested ? Acore::StringFormat("; rested bonus {} experience, kills give double until it is used",
+                rested) : std::string(),
+            player->HasPlayerFlag(PLAYER_FLAGS_RESTING) ? "; resting now" : "", noGain);
     }
 
     // Where the character is and what time it is change most often: they come last of all.
