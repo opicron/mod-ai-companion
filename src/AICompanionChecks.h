@@ -641,6 +641,12 @@ std::size_t SettledLength(std::string_view line, std::size_t words, std::vector<
 // of" for "The Culling of Stratholme"). The length of the line when it ends in the beginning of none.
 std::size_t UnfinishedNameStart(std::string_view line, std::vector<std::string> const& names);
 
+// Whether an answer that no lookup stands behind comes from what the model knows: it links nothing, states no
+// number that `given` holds (the character state and the conversation before), and does state a number or a name
+// that neither `given` nor the question holds. An answer that states neither ("Your quest log is empty.", "Which
+// quest do you mean?") is not one. `answer`: with its styled parts as plain words (PlainStyles).
+bool FromMemory(std::string_view answer, std::string_view given, std::string_view question);
+
 // Runs the built-in checks of the functions above. Returns one line per failure; `passed` receives
 // the number of checks that held.
 std::vector<std::string> RunSelfTests(std::size_t& passed);

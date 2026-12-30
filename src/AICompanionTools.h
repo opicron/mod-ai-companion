@@ -136,7 +136,8 @@ using LinkNames = std::map<std::string, std::string>;
 void CollectLinkNames(std::string_view text, LinkNames& names);
 
 // Adds every dungeon and raid name, so a dungeon mentioned by name becomes a link even when no
-// lookup has given the model its id (an item source says "Zul'Farrak", not "dungeon:24").
+// lookup has given the model its id (an item source says "Zul'Farrak", not "dungeon:24"). The factions of several
+// words are listed too, with an empty marker: such a name stays as written ("Gnomeregan Exiles").
 void CollectDungeonNames(LinkNames& names);
 
 // For an answer the model writes alone: adds what a lookup result links to the link list of its question, each

@@ -1438,13 +1438,16 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
 
 void NoteWholeLists(std::string_view result, RowBook& rows)
 {
+    constexpr std::string_view Unlisted = " more not listed)"; // "- (14 more not listed)" under a list cut short
     std::vector<std::size_t> kept;
+    std::size_t unlisted = 0;
     auto const close = [&]
     {
-        if (kept.size() >= 4)
-            rows.NoteCut(kept, 0);
+        if (kept.size() >= 4 || (unlisted && !kept.empty()))
+            rows.NoteCut(kept, unlisted);
 
         kept.clear();
+        unlisted = 0;
     };
 
     for (std::size_t start = 0; start < result.size();)
@@ -1458,6 +1461,13 @@ void NoteWholeLists(std::string_view result, RowBook& rows)
             // A line without an entry that ends in a colon opens the next section.
             if (!line.empty() && line.back() == ':')
                 close();
+            else if (line.starts_with("- (") && line.ends_with(Unlisted))
+            {
+                std::string_view const count = line.substr(3, line.size() - 3 - Unlisted.size());
+                if (!count.empty() && count.size() < 7
+                    && count.find_first_not_of("0123456789") == std::string_view::npos)
+                    unlisted = std::stoul(std::string(count));
+            }
 
             continue;
         }
@@ -3964,7 +3974,7 @@ void AddLinkName(std::map<std::string, std::string>& names, std::string const& n
 
     auto const [known, added] = names.emplace(name, target);
     if (!added && known->second.size() < MaxTargetsBytes && !HoldsTarget(known->second, target))
-        known->second += "|" + std::string(target);
+        known->second += (known->second.empty() ? "" : "|") + std::string(target);
 }
 
 void MergeLinkNames(std::map<std::string, std::string>& names, std::map<std::string, std::string> const& more)
@@ -4119,6 +4129,14 @@ std::string LinkListed(std::string_view text, std::map<std::string, std::string>
         if (name == names.end() || IsTailOfLongerName(text, i))
         {
             out += text[i++];
+            continue;
+        }
+
+        // A name listed without a link (CollectDungeonNames) stays as written.
+        if (name->second.empty())
+        {
+            out.append(text.substr(i, length));
+            i += length;
             continue;
         }
 
@@ -4415,6 +4433,130 @@ LineTidier::Start LineTidier::Starts(std::string_view begun) const
         return Start::Open;
 
     return Start::Shown;
+}
+
+namespace
+{
+// The numbers a text states, a thousands comma left out ("21,660" is 21660). A patch number ("3.3.5a") is none.
+std::vector<std::string> StatedNumbers(std::string_view text)
+{
+    std::vector<std::string> numbers;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (!IsDigit(text[i]))
+        {
+            ++i;
+            continue;
+        }
+
+        std::string number;
+        std::size_t points = 0;
+        bool const inWord = i && IsWord(text[i - 1]);
+        for (; i < text.size(); ++i)
+        {
+            bool const digitNext = i + 1 < text.size() && IsDigit(text[i + 1]);
+            if (IsDigit(text[i]))
+                number += text[i];
+            else if (text[i] == '.' && digitNext)
+            {
+                number += '.';
+                ++points;
+            }
+            else if (text[i] != ',' || i + 3 >= text.size() || !digitNext || !IsDigit(text[i + 2])
+                || !IsDigit(text[i + 3]) || (i + 4 < text.size() && IsDigit(text[i + 4])))
+                break;
+        }
+
+        if (!inWord && points < 2)
+            numbers.push_back(std::move(number));
+    }
+
+    return numbers;
+}
+
+// The names a text writes: runs of words that begin with a capital. The first word of a sentence has its capital
+// anyway and says nothing; what follows it in the run does.
+std::vector<std::string> WrittenNames(std::string_view text)
+{
+    constexpr std::size_t MinNameBytes = 4;
+    auto const inWord = [&text](std::size_t at)
+    {
+        return at < text.size() && (IsWord(text[at]) || text[at] == '\'' || text[at] == '-');
+    };
+    auto const capital = [&text](std::size_t at)
+    {
+        return at < text.size() && std::isupper(static_cast<unsigned char>(text[at]));
+    };
+
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (!inWord(i))
+        {
+            ++i;
+            continue;
+        }
+
+        std::size_t end = i;
+        while (inWord(end))
+            ++end;
+
+        if (!capital(i))
+        {
+            i = end;
+            continue;
+        }
+
+        // The mark of a list entry ("- Ask ...") and an opening quote or bracket stand in front of a sentence.
+        std::size_t const before = i ? text.find_last_not_of(" -*\"(", i - 1) : std::string_view::npos;
+        bool const opens = before == std::string_view::npos
+            || std::string_view(".!?\n").find(text[before]) != std::string_view::npos;
+        std::size_t const start = opens ? end + 1 : i;
+        while (end < text.size() && text[end] == ' ' && capital(end + 1))
+            for (++end; inWord(end);)
+                ++end;
+
+        i = end;
+        if (start >= end)
+            continue;
+
+        std::string name(text.substr(start, end - start));
+        if (name.size() > 2 && name.compare(name.size() - 2, 2, "'s") == 0)
+            name.resize(name.size() - 2);
+
+        // One letter and an apostrophe is no name of its own ("I'll").
+        if (name.size() >= MinNameBytes && (name[1] != '\'' || name.find(' ') != std::string::npos))
+            names.push_back(std::move(name));
+    }
+
+    return names;
+}
+}
+
+bool FromMemory(std::string_view answer, std::string_view given, std::string_view question)
+{
+    if (answer.find("[[") != std::string_view::npos)
+        return false;
+
+    std::vector<std::string> const held = StatedNumbers(given);
+    std::vector<std::string> const asked = StatedNumbers(question);
+    bool own = false;
+    for (std::string const& number : StatedNumbers(answer))
+    {
+        if (std::find(asked.begin(), asked.end(), number) != asked.end())
+            continue;
+
+        if (std::find(held.begin(), held.end(), number) != held.end())
+            return false;
+
+        own = true;
+    }
+
+    std::string const known = Lowered(std::string(given) + "\n" + std::string(question));
+    for (std::string const& name : WrittenNames(answer))
+        own = own || known.find(Lowered(name)) == std::string::npos;
+
+    return own;
 }
 
 std::vector<std::string> RunSelfTests(std::size_t& passed)
@@ -4735,6 +4877,12 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         NoteWholeLists(list, stock);
         expect(stock.HiddenBehind({ 1, 2, 3, 4 }) == 4 && stock.HiddenBehind({ 1, 2, 3, 4, 5, 6, 7, 8 }) == 0
             && stock.HiddenBehind({ 2 }) == 0, "a whole list shown in part says how many it left out");
+        RowBook sold;
+        list.clear();
+        for (int i = 1; i <= 5; ++i)
+            list += "- vendor " + std::to_string(i) + sold.Add("row " + std::to_string(i)) + "\n";
+        NoteWholeLists(list + "- (14 more not listed)\n", sold);
+        expect(sold.HiddenBehind({ 1, 2, 3 }) == 16, "what the lookup itself did not list is counted too");
 
         RowBook led;
         std::string const judged = "Verdict (worked out by the server): fine." + led.Add("[[good:fine]]") + "\n- a"
@@ -5069,6 +5217,27 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                           "stay.", list)
             == "2 flights, about [[money:1260]], or [[money:1000]] each; 5s, a 30s wait, 0g 0s 0c and 1,200g 5s stay.",
             "money written coin by coin is shown as a row shows money; one coin alone is left as written");
+
+        // A name listed without a link is matched like any other and stays plain words.
+        std::map<std::string, std::string> const factions = { { "Gnomeregan", "dungeon:14" },
+            { "Gnomeregan Exiles", "" } };
+        expect(LinkListed("+250 with Gnomeregan Exiles from Gnomeregan.", factions)
+            == "+250 with Gnomeregan Exiles from [[dungeon:14]].", "a listed name without a link keeps its words");
+        std::map<std::string, std::string> towns = { { "Booty Bay", "" } };
+        MergeLinkNames(towns, { { "Booty Bay", "loc:33:27.6:76.7:Booty Bay" } });
+        expect(towns["Booty Bay"] == "loc:33:27.6:76.7:Booty Bay", "a name listed without a link takes a later one");
+
+        std::string_view const state = "Level: 47\nHolidays running now: Winter Veil\nHearthstone is set to: "
+            "Ironforge\nExperience: 21660 to go\nWeapon skills: Maces 235/235";
+        expect(FromMemory("The Deeprun Tram runs between Stormwind City and Ironforge.", state, "where does it go")
+            && FromMemory("Dual talent specialization costs 1000 gold in patch 3.3.5a.", state, "how much is it")
+            && !FromMemory("You need 21,660 experience to reach level 48.", state, "how much xp do i need")
+            && !FromMemory("Winter Veil is running now.", state, "what holiday is on")
+            && !FromMemory("Your quest log is empty. Use the map.", state, "which quest is closest")
+            && !FromMemory("Your log is empty. If you like, I'll list some:\n- Take one.", state, "which is closest")
+            && !FromMemory("[[npc:5688]], in Gallows' End Tavern.", state, "who is the innkeeper")
+            && !FromMemory("No enchant is known for a rogue at 80.", state, "what enchants for a rogue at 80"),
+            "an answer without a lookup is from memory when it states what the character state does not hold");
 
         // What is held back while a line is still being written.
         expect(SettledLength("You catch Raw Longjaw Mud", 4) == 0

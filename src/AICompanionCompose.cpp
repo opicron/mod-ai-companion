@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -635,6 +636,32 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             }
     }
 
+    // The heads of lists read from marker text ("[npc] drops these.") are verdicts, but they promise entries. Where
+    // the model listed them and no entry (another verdict beside them is none), the lists are what it meant to
+    // show: each head brings the first of its entries, as many heads as the budget has rows. A head left without
+    // one goes in step 3.
+    auto const heads = [&rows](std::size_t row)
+    {
+        std::uint16_t const list = rows.ListOf(row);
+        return Leads(rows.KindOf(row)) && list && rows.Lists()[list - 1].Head == row;
+    };
+    std::vector<std::size_t> listedHeads;
+    std::copy_if(listedLeads.begin(), listedLeads.end(), std::back_inserter(listedHeads), heads);
+    if (listedLeads.size() == wanted.size())
+    {
+        std::size_t const each = listedHeads.size() == 1 ? LeadBrings : 1;
+        for (std::size_t i = 0; i < std::min(listedHeads.size(), RowBudget); ++i)
+        {
+            std::size_t brought = 0;
+            for (std::size_t const member : under(listedHeads[i]))
+                if (brought < each && rows.Find(member) && rows.KindOf(member) == RowKind::Plain)
+                {
+                    want(member, wanted[listedHeads[i]].Mention).Brought = true;
+                    ++brought;
+                }
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // 3. Order, a text once, the budget, and where the headers and verdicts go
     // ------------------------------------------------------------------------------------------
@@ -907,7 +934,14 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             auto const next = std::find_if(body.begin(), body.end(),
                 [&](std::size_t shown) { return shown > row && sameLookup(shown); });
             auto const last = std::find_if(body.rbegin(), body.rend(), sameLookup);
-            if (!rows.Adopted(row) || (next == body.end() && last == body.rend()))
+            // A registered one is about all its rows: above the head of the list the first of them is in.
+            if (!rows.Adopted(row))
+            {
+                std::vector<std::size_t>& leads = inFront[*first];
+                leads.insert(std::find_if(leads.begin(), leads.end(),
+                    [&rows](std::size_t lead) { return rows.Adopted(lead); }), row);
+            }
+            else if (next == body.end() && last == body.rend())
                 inFront[*first].push_back(row);
             else if (next != body.end())
                 inFront[*next].push_back(row);
@@ -939,11 +973,6 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     // entries. With none of them shown it is left out, and another verdict of that list ("its loot is for later")
     // stands without it. Where it is the only row the answer has, it stays: the answer would have no row at all.
     {
-        auto const heads = [&rows](std::size_t row)
-        {
-            std::uint16_t const list = rows.ListOf(row);
-            return list && rows.Lists()[list - 1].Head == row;
-        };
         bool const others = !top.empty() || !body.empty()
             || std::any_of(alone.begin(), alone.end(), [&heads](auto const& lone) { return !heads(lone.second); });
         for (auto lone = alone.begin(); others && lone != alone.end();)
@@ -1985,9 +2014,34 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         ComposedAnswer const bare = ComposeAnswer("R1\nR3\nR2\n", loot, {}, hooks);
         expect(loot.KindOf(2) == RowKind::Verdict && loot.Lists()[1].Head == 2 && Brief(bare) == "R1 R3"
             && bare.Notes.size() == 1 && brief("R2\nR5\n", loot) == "R2 R3 R5"
-            && brief("R4\nR5\n", loot) == "R2 R3 R4 R5" && brief("R2\n", loot) == "R2",
+            && brief("R4\nR5\n", loot) == "R2 R3 R4 R5" && brief("R2\n", loot) == "R2 R3 R4 R5",
             "the head of a list read from marker text is left out when the answer shows no entry of the list, and a "
-            "verdict of that list stands without it; with an entry it is shown, and so when it is the only row");
+            "verdict of that list stands without it; with an entry it is shown, and as the only row it brings some");
+
+        RowBook bosses;
+        bosses.BeginLookup("explain loot", "{}");
+        std::string lists;
+        for (std::string const boss : { "8", "9" })
+        {
+            lists += "- npc:" + boss + ":\n" + Entry(bosses, "Verdict (worked out by the server): the entries are the "
+                "loot of npc:" + boss + "; show this entry first.", "[[npc:" + boss + "]] drops these.");
+            lists += Entry(bosses, "  - item", "[[item:" + boss + "1]]");
+            lists += Entry(bosses, "  - item", "[[item:" + boss + "2]]");
+        }
+
+        // Registered last, as a lookup does that judges its lists together, and written over them.
+        lists = "Verdict (worked out by the server): no upgrade."
+            + bosses.Add("[[warn:Nothing]] here is an upgrade.", RowKind::Verdict) + "\n" + lists;
+        bosses.EndLookup(lists, true);
+        expect(brief("R1\nR4\n", bosses) == "R7 R1 R2 R4 R5" && brief("R7\nR1\nR4\n", bosses) == "R7 R1 R2 R4 R5"
+            && brief("R1\nR5\n", bosses) == "R7 R4 R5",
+            "heads each bring the first of their entries, under the verdict over all of them, also when that is listed "
+            "too; beside an entry the model listed, a head without one goes");
+
+        bosses.BeginLookup("explain dungeon", "{}");
+        bosses.EndLookup(Entry(bosses, "- dungeon:1", "[[dungeon:1]]"), true);
+        expect(brief("R1\nR4\n", bosses) == "R7 R1 R2 R4 R5",
+            "a verdict over a whole lookup stands above the heads of its lists beside another lookup as well");
     }
 
     // What the model writes itself.

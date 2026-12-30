@@ -1549,8 +1549,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         // With a style without rows it writes the whole answer itself, and reads the same without the codes.
         if (job.Style.Rows)
         {
+            // With a level the question names the entries are judged for that one: the line that sets their levels
+            // against the character's own would contradict them.
+            nlohmann::json const given = nlohmann::json::parse(call.Arguments, nullptr, false);
+            bool const otherLevel = given.is_object() && given.contains("for_level");
             call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments),
-                player ? player->GetLevel() : job.Level);
+                otherLevel ? 0 : player ? player->GetLevel() : job.Level);
         }
         else
             call.View = call.Alone;
@@ -2412,11 +2416,26 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             session.Shown.pop_back();
     }
 
-    // An answer from what the model knows (Job::GeneralKnowledge) says so in a line of the server's. That call
-    // decides it, never the words of the answer. Not where the server answered itself or gave an error.
+    // An answer the model gave without a lookup and without that call, but with facts nothing it was shown holds
+    // (see FromMemory), is one from what it knows all the same.
+    if (closing && !job.LookupCount && !job.GeneralKnowledge && !job.SelfAnswered && error.empty())
+    {
+        std::string given = job.Snapshot + "\n" + job.PreviousAbout + "\n";
+        for (ChatTurn const& turn : session.History)
+            given += turn.Answer + "\n";
+
+        if (FromMemory(PlainStyles(session.Shown), given, job.UserText))
+        {
+            Note(job, config, "no lookup, and the answer states what the character state does not hold");
+            job.GeneralKnowledge = true;
+        }
+    }
+
+    // An answer from what the model knows (Job::GeneralKnowledge) says so in a line of the server's. The call of
+    // general_knowledge or the check above decides it. Not where the server answered itself or gave an error.
     if (closing && job.GeneralKnowledge && !job.SelfAnswered && error.empty() && !session.Shown.empty())
     {
-        Note(job, config, "the model called general_knowledge: the answer is marked as general knowledge");
+        Note(job, config, "the answer is marked as general knowledge");
         // Directly under the model's own words: under the rows that stand below them it read as said of the rows.
         auto const under = [&job](std::string& text, std::string const& line)
         {

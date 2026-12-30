@@ -220,7 +220,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
 | `lookup_name` | A name with nothing that says what it is: every kind of thing that carries it (a quest, an item, an NPC, a place), or the closest names when it is misspelled. |
 | `character_stats` | The character's own ratings, durability with the worst piece and repair cost, and average item level. |
-| `general_knowledge` | No data: the model calls it when an answer comes from its own knowledge of the game, and the server then marks the answer as general knowledge, not this server's data. |
+| `general_knowledge` | No data: the model calls it when an answer comes from its own knowledge of the game, and the server then marks the answer as general knowledge, not this server's data. The server adds the mark by itself when an answer used no lookup and states a name or number the character state does not hold. |
 | `read_guide` | Opens one of your own guide files. |
 
 </details>
