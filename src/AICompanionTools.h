@@ -148,8 +148,9 @@ void CollectDungeonNames(LinkNames& names);
 // the first seen first (see LinkListed in AICompanionChecks.h). A row answer is never linked from this list.
 void CollectAnswerLinks(std::string_view result, RowBook const& rows, LinkNames& names);
 
-// What a finished answer (as shown, links kept) linked: the things, as "npc:8019 Fyldren Moonfeather" in the order
-// it links them, and the area the first of them stands in (Standing), else the area its first place link shows.
+// What a finished answer (as shown, links kept) linked: the things, as "npc:8019 Fyldren Moonfeather (level 65)" (the
+// level of an NPC only) in the order it links them, and the area the first of them stands in (Standing), else the
+// area its first place link shows.
 // Away: that area lies in another zone than the character stood in then.
 struct AnswerLinks
 {

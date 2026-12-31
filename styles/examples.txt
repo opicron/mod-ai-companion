@@ -253,3 +253,5 @@ how much is apprentice riding and what level does it need, what does journeyman,
 what is my off-spec, do i have dual spec, how are the points of my second spec spent => talents {}
 what weapons can a new warlock use right away, which weapons does a new rogue have to train first (a class is named) => class_spells {"class":"warlock","min_level":1}
 what does this sign, book, plaque or tombstone say, what is written on it (its name) => lookup_object {"query":"Monument to Grom Hellscream"}
+where do i pick up the daily no rest for the wicked, who gives the daily drag and drop (the question calls the quest a daily, weekly or repeatable one; another quest may have the same title) => lookup_quest {"query":"No Rest For The Wicked","repeat":"daily","fact":"giver"}
+where is the portal to inner maraudon, is there a portal into a dungeon or raid (a portal object by its own name, or by the dungeon it leads into) => flight_paths {"to":"Inner Maraudon","portals":true}

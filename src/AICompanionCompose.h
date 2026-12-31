@@ -94,6 +94,9 @@ struct ComposedAnswer
 //    every link, place, number and name (Telling hook) in it stands in a shown row or in the question, or a place
 //    or a level in the lookup's entry behind such a row. A distance is no reason to keep it, and the asker's own
 //    level is one only beside no other number the rows hold.
+//    As the opening it is left out above an only row that reads as a sentence, when each of its parts states such a
+//    fact, the row alone holds them all, and next to no word of it is new. Above more rows, and above one row of a
+//    list of different things, it stays: it picks one or sums them up.
 // 3. Order: the lookups in the order the model first wrote a code of each, the rows of a lookup in handle order.
 //    A lookup that opened its lists itself has them in the order the model wrote of them, and its verdicts in
 //    front of the first shown row they stand over; a verdict adopted from marker text keeps the place its

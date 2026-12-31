@@ -763,6 +763,106 @@ bool AddsFact(std::string_view linked, Held const& held, ComposeHooks const& hoo
 
     return false;
 }
+
+// Whether a row can open an answer in the place of a sentence: it opens with the link of its thing and goes on in
+// words ("[npc] sells ..."). A label with parts behind it ("[item]: ...", "[item] (neck).") does not read as one.
+bool OpensInWords(std::string_view row)
+{
+    if (row.compare(0, 2, "[[") != 0 || row.back() != '.' || row.find("  ") != std::string_view::npos)
+        return false;
+
+    std::string_view const kind = row.substr(2, row.find(':') - 2);
+    if (kind == "loc" || IsStyle(kind))
+        return false;
+
+    // The thing's waypoint stands between its link and the words.
+    std::size_t at = row.find("]]");
+    while (at != std::string_view::npos)
+    {
+        at = row.find_first_not_of(' ', at + 2);
+        if (at == std::string_view::npos || row.compare(at, 6, "[[loc:") != 0)
+            break;
+
+        at = row.find("]]", at);
+    }
+
+    return at != std::string_view::npos && (row[at] == ',' || std::isalpha(static_cast<unsigned char>(row[at])));
+}
+
+// Whether every part of a sentence restates a row: it states a fact (see AddsFact), and at most two of its words stand
+// neither in the row nor in the question ("and grows most in [place]"). What a part says beyond that ("..., so you
+// can ride it now") can be held against nothing. One that only links the row's own thing, which `own` holds, has no
+// such word to spare: "[item] is a poor choice" links it too.
+bool EveryPartRestates(std::string_view linked, Held const& row, Held const& own, std::string_view question,
+    ComposeHooks const& hooks, std::function<std::string(std::string const&)> const& plain)
+{
+    static constexpr std::size_t MaxOtherWords = 2;
+    std::string known = row.Words + " " + NormalName(question) + " |";
+    for (std::string const& name : row.Things)
+        known += " " + name + " |";
+
+    auto const otherWords = [&](std::string_view part)
+    {
+        Held said;
+        Hold(said, part, false, hooks, plain);
+        std::size_t others = 0;
+        for (std::size_t at = 0; at < said.Words.size();)
+        {
+            std::size_t const end = std::min(said.Words.find(' ', at), said.Words.size());
+            std::string const word = said.Words.substr(at, end - at);
+            at = end + 1;
+            // A number is held against the row's by AddsFact.
+            if (!word.empty() && word != "|" && !DigitAt(word, 0) && known.find(" " + word + " ") == std::string::npos)
+                ++others;
+        }
+
+        return others;
+    };
+    std::size_t start = 0;
+    for (std::size_t i = 0; i <= linked.size(); ++i)
+    {
+        // A link is one piece: its name may hold a comma.
+        while (linked.compare(i, 2, "[[") == 0 && linked.find("]]", i) != std::string_view::npos)
+            i = linked.find("]]", i) + 2;
+
+        bool const parts = i + 1 < linked.size() && linked[i + 1] == ' '
+            && (linked[i] == ',' || linked[i] == ';' || linked[i] == '.');
+        if (i < linked.size() && !parts)
+            continue;
+
+        std::string_view const part = linked.substr(start, i - start);
+        if (!Trimmed(part).empty() && (!AddsFact(part, Held(), hooks, plain)
+            || otherWords(part) > (AddsFact(part, own, hooks, plain) ? MaxOtherWords : 0)))
+            return false;
+
+        start = i + 1;
+    }
+
+    return true;
+}
+
+// Whether a sentence names some, but not all, of several things of one kind a row links: it picks among them ("rare
+// gems like [a] and [b]" of the twelve an ore gives).
+bool PicksAmong(std::string_view linked, Held const& row, ComposeHooks const& hooks,
+    std::function<std::string(std::string const&)> const& plain)
+{
+    Held said;
+    Hold(said, linked, false, hooks, plain);
+    std::map<std::string, std::pair<std::size_t, std::size_t>> ofKind; // named, all
+    for (std::string const& target : row.Targets)
+    {
+        std::string const name = ThingName(plain("[[" + target + "]]"));
+        auto& [named, all] = ofKind[target.substr(0, target.find(':'))];
+        named += said.Targets.count(target) || said.Things.count(name)
+            || said.Words.find(" " + name + " ") != std::string::npos;
+        ++all;
+    }
+
+    return std::any_of(ofKind.begin(), ofKind.end(), [](auto const& kind)
+    {
+        return kind.second.first && kind.second.first < kind.second.second;
+    });
+}
 }
 
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
@@ -1915,6 +2015,43 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     // So does a gloss: said of one row, it does not open an answer ("Costs 13000 honor points, not gold." above
     // the row that names who sells the thing).
     bool const closes = !verdictRows.empty() || !sent.empty() || gloss;
+    // The only row opens the answer itself when it holds all the sentence says ("[Dreamfoil] needs Herbalism 270 and
+    // grows most in Azshara" above the row that says just that). Above more rows a sentence picks one or sums them up
+    // ("[npc] has the best chance"), also where all it names stands in the first of them. So it does above the one
+    // row shown of a list of different things. The list of a lookup that found nothing holds the closest names: its
+    // row is the thing meant, no pick.
+    auto const picked = [&rows](std::size_t row)
+    {
+        std::uint16_t const id = rows.ListOf(row);
+        if (!id)
+            return false;
+
+        RowBook::List const& list = rows.Lists()[id - 1];
+        return (list.Members.size() > 1 || list.Hidden) && (!list.Lookup || rows.Lookups()[list.Lookup - 1].Usable)
+            && (ListsThings(rows, list.Members) || TiesThings(rows, list.Members));
+    };
+    if (haveSentence && !closes && shownRows.size() == 1 && !picked(shownRows.front()))
+    {
+        // Without the question and the asker's level: a number of theirs, set against one of the row's, is the answer
+        // ("it is for levels 51-80, so a level 21 cannot join").
+        ComposeHooks alone;
+        alone.Telling = hooks.Telling;
+        alone.ZoneName = hooks.ZoneName;
+        std::string const only = asShown(shownRows.front());
+        Held held;
+        Hold(held, only, false, alone, plain);
+        Held own;
+        Hold(own, only.substr(0, only.find("]]") + 2), false, alone, plain);
+        if (OpensInWords(only) && !AddsFact(sentence, held, alone, plain)
+            && EveryPartRestates(sentence, held, own, hooks.Question, alone, plain)
+            && !PicksAmong(sentence, held, alone, plain))
+        {
+            answer.Notes.emplace_back("the model's opening sentence stated nothing the only row does not: left out");
+            sentence.clear();
+            haveSentence = false;
+        }
+    }
+
     if (!verdictRows.empty())
     {
         // A sentence that states nothing the shown rows and the entries behind them do not hold restates them ("Your
@@ -3126,6 +3263,58 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(beside({ "how do i get there", "It is a part of Felwood.", "Verdict", "Go on foot.", "- on foot" }, 26,
                 "It lies in Felwood, well above your level 26.") == "R1 R2 S",
             "the asker's level alone is set against a level the rows do not say");
+
+        // The opening sentence, above rows without a verdict.
+        auto const above = [&known](std::vector<std::string> const& entries, std::string const& sentence,
+            std::size_t shown = 0, bool usable = true)
+        {
+            RowBook book;
+            book.BeginLookup("explain", "{}");
+            std::string result;
+            std::string codes;
+            for (std::size_t i = 0; i < entries.size(); ++i)
+            {
+                result += Entry(book, "- entry", entries[i]);
+                if (!shown || i < shown)
+                    codes += "R" + std::to_string(i + 1) + "\n";
+            }
+
+            ComposeHooks asked = known;
+            asked.Results = book.EndLookup(std::move(result), usable);
+            asked.Question = "where is the weapon master trayexir for a level 21";
+            asked.Level = 73;
+            return Brief(ComposeAnswer(codes + "\n" + sentence + "\n", book, {}, asked));
+        };
+        std::string const trainer = "[[npc:10369]], Weapon Master, is an NPC in [[loc:14:40.9:62.7:Sen'jin Village]].";
+        std::string const said = "The weapon master is [[npc:10369]], in Sen'jin Village at 40.9, 62.7.";
+        std::string const other = "[[npc:31910]], Bag Vendor, is an NPC in [[loc:3711:27.1:59.9]].";
+        expect(above({ trainer }, said) == "R1" && above({ trainer, other }, said, 1, false) == "R1"
+            && above({ "[[npc:10369]] needs Mining 270; most are in [[loc:14:40.9:62.7:Sen'jin Village]]." },
+                "[[npc:10369]] needs Mining 270 and grows most in Sen'jin Village.") == "R1",
+            "the only row opens the answer when it holds all the sentence says, also the one meant of closest names");
+        expect(above({ trainer, other }, said, 1) == "S R1",
+            "above the one row shown of a list of different things the sentence says which it is");
+        expect(above({ "[[npc:10369]] is level 27, in [[loc:14:40.9:62.7:Sen'jin Village]]." },
+                "[[npc:10369]] is level 27, far below your level 73.") == "S R1"
+            && above({ "[[npc:10369]] takes levels 51-80." }, "[[npc:10369]] takes levels 51-80, not level 21.")
+                == "S R1",
+            "the asker's level or a number of the question, set against one of the only row's, stays");
+        expect(above({ trainer }, "[[npc:10369]] is a poor choice, in Sen'jin Village.") == "S R1"
+            && above({ trainer }, "[[npc:10369]] in Sen'jin Village has nothing for you yet.") == "S R1",
+            "an opening sentence that says of the only row's thing what the row does not stays");
+        expect(above({ trainer }, "[[npc:10369]] is in Sen'jin Village; he teaches Mining.") == "S R1"
+            && above({ trainer }, "[[npc:10369]] is in Sen'jin Village; none of it is within your reach.") == "S R1"
+            && above({ trainer }, "Yes, there is one.") == "S R1",
+            "an opening sentence with a new fact, or with a part that states none, stays");
+        expect(above({ "[[item:1]] is dropped by [[npc:10369]], 6%.", "[[item:1]] is dropped by [[npc:31910]], 4%." },
+                "[[npc:10369]] has the best chance for [[item:1]] at 6%.") == "S R1 R2"
+            && above({ "[[item:1]] is made into [[item:2]] (29%), [[item:3]] (3%), [[item:4]] (3%)." },
+                "[[item:1]] gives [[item:3]] and [[item:4]] at 3% each.") == "S R1",
+            "an opening sentence that picks from several rows, or from the things one row names, stays");
+        expect(above({ "[[npc:10369]]  [[dim:level 27]]" }, "[[npc:10369]] is level 27.") == "S R1"
+            && above({ "[[item:45797]]: [[warn:needs Engineering 270]]." }, "[[item:45797]] needs Engineering 270.")
+                == "S R1" && above({ "Felwood: Neutral 0/3000." }, "You are Neutral 0/3000 with Felwood.") == "S R1",
+            "above a row that does not read as a sentence the model's one stays");
     }
 
     // A list of different things says what it leaves out from two shown entries on; facts about one thing do not.

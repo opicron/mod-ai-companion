@@ -1893,6 +1893,29 @@ ListCounts CountsOf(std::string const& shown, Job const& job, Session const& ses
         GivenBefore(job, session) + job.UserText + "\n" + job.GivenAlone, ThingNameOf);
 }
 
+// The names of the conversation as this question means them. Every dungeon is listed by its name alone
+// (CollectDungeonNames), and a few flight points have the name of a raid (Zul'Aman, Ulduar): where a row of a
+// flight point lookup of this question writes that name as a place, and no lookup of it gave the dungeon, the
+// name in the model's own words is that place too.
+LinkNames QuestionLinks(Session const& session, Job const& job)
+{
+    LinkNames places;
+    for (RowBook::Lookup const& lookup : job.Rows.Lookups())
+        if (ClassicToolName(lookup.Kind, lookup.Arguments) == "flight_paths")
+            for (std::size_t const number : lookup.Rows)
+                if (std::string const* row = job.Rows.Find(number))
+                    CollectLinkTargets(*row, [](std::string_view) { return std::string(); }, places,
+                        MaxLinkNamesKept);
+
+    LinkNames names = session.Links;
+    for (auto const& [name, place] : places)
+        if (auto const known = names.find(name); known != names.end()
+            && known->second.compare(0, 8, "dungeon:") == 0 && job.Given.find(known->second) == std::string::npos)
+            known->second = place;
+
+    return names;
+}
+
 // The second answer of a question, complete, as a player is shown it: what Flush does piece by piece with the text
 // of a style without rows (links for the names of the question's link list, the line rules, the count of entries
 // that are left out, the mark of an answer from general knowledge), done on the whole text at once. `cut` receives
@@ -1903,7 +1926,7 @@ std::string ModelShown(std::string text, Job const& job, Session const& session,
     if (std::size_t const stray = text.rfind("</think>"); stray != std::string::npos)
         text.erase(0, stray + 8);
 
-    LinkNames list = session.Links;
+    LinkNames list = QuestionLinks(session, job);
     MergeLinkNames(list, job.RowLinks);
     LineTidier tidy;
     tidy.Allow(WholeEntries(job.Rows));
@@ -2034,10 +2057,11 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
     // What the hook linked of this answer so far, the rows it shows before the model's lines: of the things of
     // one name the one linked there is meant.
     std::string linkedSoFar;
-    hooks.Link = [&session, &linkedSoFar](std::string const& line)
+    LinkNames const names = QuestionLinks(session, job);
+    hooks.Link = [&session, &names, &linkedSoFar](std::string const& line)
     {
         std::size_t consumed = 0;
-        std::string linked = Linkify(line, session.Links, true, consumed, nullptr, session.Shown + linkedSoFar);
+        std::string linked = Linkify(line, names, true, consumed, nullptr, session.Shown + linkedSoFar);
         linkedSoFar += linked + "\n";
         return linked;
     };
@@ -2148,7 +2172,7 @@ LinkNames const& LinkListOf(Session const& session, Job& job)
     if (job.ListStale)
     {
         // The names Linkify knows first: the thing a name stands for there stays the one it links to.
-        job.List = session.Links;
+        job.List = QuestionLinks(session, job);
         MergeLinkNames(job.List, job.RowLinks);
         job.HeldWords = std::clamp(LongestNameWords(job.List), MinHeldWords, MaxHeldWords);
         job.LongNames.clear();
