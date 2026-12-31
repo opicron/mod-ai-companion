@@ -4,7 +4,10 @@
 #include "AICompanionNames.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -149,6 +152,13 @@ bool HoldsCode(std::string_view line)
 std::string CountLine(std::size_t hidden)
 {
     return "(" + std::to_string(hidden) + " more not shown)";
+}
+
+// The same under one of several lists with a head of its own ("[boss] drops these."), saying whose it counts: two
+// bosses that share a loot table left the same "(23 more not shown)" twice in one answer.
+std::string CountLineOf(std::string const& link, std::size_t hidden)
+{
+    return "(of " + link + ": " + std::to_string(hidden) + " more not shown)";
 }
 
 // The count of the lists an answer shows no row of: they have no row of their own to stand under, so one
@@ -301,29 +311,6 @@ std::size_t WholeCap(RowBook const& rows, std::size_t row)
     return asked ? MaxAskedEntries : MaxPinnedEntries;
 }
 
-// A linked line without its place links, and the zones those lie in ("[[loc:1637:45.3:63.7:Orgrimmar]]": 1637).
-// The digits of a place are no numbers a line states (see Facts), and a zone a sentence links by its name stands at
-// its middle, another point than the row's waypoint in it: places are held against each other by their zones.
-std::string WithoutPlaces(std::string_view linked, std::set<std::string>& zones)
-{
-    std::string out;
-    for (std::size_t i = 0; i < linked.size();)
-    {
-        std::size_t const close = linked.compare(i, 6, "[[loc:") == 0 ? linked.find("]]", i) : std::string_view::npos;
-        if (close == std::string_view::npos)
-        {
-            out += linked[i++];
-            continue;
-        }
-
-        std::string_view const body = linked.substr(i + 6, close - i - 6);
-        zones.emplace(body.substr(0, body.find(':')));
-        i = close + 2;
-    }
-
-    return out;
-}
-
 // Whether an entry is about a thing that a verdict links: the verdict names it as the one to take ("Go for
 // [[item:7001]] first."). Links by an id only: a place or a styled part names no entry.
 bool LinksThingOf(std::string_view verdict, std::string_view entry)
@@ -348,6 +335,47 @@ bool LinksThingOf(std::string_view verdict, std::string_view entry)
 bool IsStyle(std::string_view kind)
 {
     return kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money";
+}
+
+// Whether every entry of a list opens with the same thing and ties it to another one of one kind ("[item] is dropped
+// by [npc]"): the others are what is listed. From four on; two or three such rows are facts about the first thing.
+bool TiesThings(RowBook const& rows, std::vector<std::size_t> const& members)
+{
+    std::string subject, kind;
+    std::set<std::string> seen;
+    for (std::size_t const member : members)
+    {
+        std::string const* const row = rows.Find(member);
+        if (!row)
+            continue;
+
+        std::size_t const close = row->compare(0, 2, "[[") == 0 ? row->find("]]") : std::string::npos;
+        if (close == std::string::npos || (!subject.empty() && row->compare(0, close, subject) != 0))
+            return false;
+
+        subject = row->substr(0, close);
+        // The next link that is no place and no styled part.
+        std::string other, otherKind;
+        for (std::size_t at = row->find("[[", close); at != std::string::npos && other.empty();
+             at = row->find("[[", at + 2))
+        {
+            std::size_t const end = row->find("]]", at);
+            std::size_t const colon = row->find(':', at);
+            if (end == std::string::npos || colon >= end)
+                return false;
+
+            otherKind = row->substr(at + 2, colon - at - 2);
+            if (otherKind != "loc" && !IsStyle(otherKind))
+                other = row->substr(at, end - at);
+        }
+
+        if (other.empty() || (!kind.empty() && otherKind != kind) || !seen.insert(other).second)
+            return false;
+
+        kind = otherKind;
+    }
+
+    return seen.size() > LeadBrings;
 }
 
 // Whether the entries of a list are different things of one kind, each opening with its own link (the vendors that
@@ -378,102 +406,339 @@ bool ListsThings(RowBook const& rows, std::vector<std::size_t> const& members)
     return !kind.empty();
 }
 
-// Whether a sentence holds a name that tells something (ComposeHooks::Telling) and that no shown row holds, in its
-// words or as the whole name of a thing it links: "Ice Mammoth" is another thing than the linked "Reins of the Ice
-// Mammoth". What the sentence links itself is not read here: links are held against the rows as facts.
-bool AddsName(std::string_view sentence, std::vector<std::string> const& shown, ComposeHooks const& hooks,
+// The name of a thing in normal form; a leading "the" does not count, as it counts in no name.
+std::string ThingName(std::string_view words)
+{
+    std::string name = NormalName(words);
+    return name.compare(0, 4, "the ") == 0 ? name.substr(4) : name;
+}
+
+bool DigitAt(std::string_view text, std::size_t at)
+{
+    return at < text.size() && std::isdigit(static_cast<unsigned char>(text[at]));
+}
+
+// Whether the comma at `at` only parts the thousands of a number ("6,000").
+bool PartsThousands(std::string_view text, std::size_t at)
+{
+    return text[at] == ',' && at && DigitAt(text, at - 1) && DigitAt(text, at + 1) && DigitAt(text, at + 2)
+        && DigitAt(text, at + 3) && !DigitAt(text, at + 4);
+}
+
+// The numbers of a text without links, each as one: "6,000" is 6000, and "40.9" stays whole. With `bare` none that
+// carries its unit ("28%", "30g").
+std::vector<std::string> NumbersIn(std::string_view text, bool bare = false)
+{
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        if (!DigitAt(text, i))
+        {
+            ++i;
+            continue;
+        }
+
+        std::string number;
+        bool decimal = false;
+        while (DigitAt(text, i))
+        {
+            number += text[i++];
+            if (decimal || i >= text.size())
+                continue;
+
+            decimal = text[i] == '.' && DigitAt(text, i + 1);
+            if (decimal)
+                number += text[i++];
+            else if (PartsThousands(text, i))
+                ++i;
+        }
+
+        if (bare && i < text.size() && (text[i] == '%' || std::isalpha(static_cast<unsigned char>(text[i]))))
+            continue;
+
+        out.push_back(std::move(number));
+    }
+
+    return out;
+}
+
+// What stands in front of the player beside a sentence of the model's (the shown rows), with what the lookup said of
+// just those rows. A fact of the sentence is new when it is not held here.
+struct Held
+{
+    std::string           Words = "|"; // in normal form, parted where a link stood
+    std::set<std::string> Things;      // the names of the things linked, whole
+    std::set<std::string> Targets;     // "item:123"
+    std::set<std::string> Zones;       // of the places linked, by their ids
+    std::set<std::string> Numbers;
+    bool                  Level = false; // a verdict was worked out for the asker's level
+};
+
+// Takes in a text with links: a row, or with `entry` the line of a lookup result behind one, which names a thing as
+// "npc:77 Umi Thorson". Of what only the entry names, a place is held (where the linked thing is), a person, an item
+// or a quest is not: "the recipe drops from [npc]" is an answer no row gives.
+void Hold(Held& held, std::string_view text, bool entry, ComposeHooks const& hooks,
     std::function<std::string(std::string const&)> const& plain)
 {
-    static constexpr std::size_t MaxNameWords = 8;
-    if (!hooks.Telling)
-        return false;
-
-    auto const nameOf = [](std::string_view words)
+    static constexpr std::array<std::string_view, 6> kinds = { "item", "quest", "npc", "object", "spell", "dungeon" };
+    std::string words;
+    auto const part = [&]()
     {
-        std::string name = NormalName(words);
-        return name.compare(0, 4, "the ") == 0 ? name.substr(4) : name;
-    };
-
-    std::string held = "|"; // the words of the rows, parted where a link stood
-    std::set<std::string> things;
-    for (std::string const& row : shown)
-    {
-        std::string words;
-        auto const part = [&]()
+        // Only the levels of an entry are taken for held (see ComposeAnswer), and a chance or a price is none.
+        for (std::string const& number : NumbersIn(words, entry))
         {
-            held += " " + NormalName(words) + " |";
-            words.clear();
-        };
-        for (std::size_t i = 0; i < row.size();)
-        {
-            std::size_t const close = row.compare(i, 2, "[[") == 0 ? row.find("]]", i) : std::string::npos;
-            if (close == std::string::npos)
-            {
-                words += row[i++];
-                continue;
-            }
-
-            std::string const marker = row.substr(i, close + 2 - i);
-            std::string const kind = marker.substr(2, marker.find(':') - 2);
-            i = close + 2;
-            if (IsStyle(kind))
-            {
-                words += plain(marker);
-                continue;
-            }
-
-            part();
-            if (kind != "loc")
-            {
-                things.insert(nameOf(plain(marker)));
-                continue;
-            }
-
-            // "loc:zone:x:y", then its label, behind the ';' of a waypoint: it says the label and its zone.
-            std::size_t at = 6;
-            for (int field = 0; field < 3 && at != std::string::npos; ++field)
-                at = marker.find(':', at + 1);
-
-            if (std::size_t const way = marker.rfind(';'); way != std::string::npos)
-                at = way;
-
-            if (at != std::string::npos)
-                words = marker.substr(at + 1, marker.size() - at - 3);
-
-            part();
-            if (hooks.ZoneName)
-                words = hooks.ZoneName(marker.substr(6, marker.find(':', 6) - 6));
-
-            part();
+            held.Numbers.insert(number);
+            // "33.2 damage per second" is 33 in a sentence.
+            if (number.find('.') != std::string::npos)
+                held.Numbers.insert(std::to_string(std::lround(std::strtod(number.c_str(), nullptr))));
         }
+
+        held.Words += " " + NormalName(words) + " |";
+        words.clear();
+    };
+    auto const thing = [&](std::string const& target)
+    {
+        part();
+        std::string name = plain("[[" + target + "]]");
+        if (name.size() > 2 && name.front() == '[' && name[1] != '[')
+            name = name.substr(1, name.size() - 2);
+
+        if (!entry || target.compare(0, 8, "dungeon:") == 0)
+        {
+            held.Targets.insert(target);
+            held.Things.insert(ThingName(name));
+        }
+
+        return name;
+    };
+    for (std::size_t i = 0; i < text.size();)
+    {
+        std::size_t const close = text.compare(i, 2, "[[") == 0 ? text.find("]]", i) : std::string_view::npos;
+        if (close == std::string_view::npos)
+        {
+            std::size_t id = i;
+            for (std::string_view const kind : kinds)
+                if ((!i || !std::isalnum(static_cast<unsigned char>(text[i - 1])))
+                    && text.compare(i, kind.size(), kind) == 0 && text.compare(i + kind.size(), 1, ":") == 0)
+                    id = i + kind.size() + 1;
+
+            if (id == i || !DigitAt(text, id))
+            {
+                words += text[i++];
+                continue;
+            }
+
+            while (DigitAt(text, id))
+                ++id;
+
+            // Its name behind it is that of the thing, and no name of its own.
+            std::string const name = thing(std::string(text.substr(i, id - i)));
+            i = id;
+            if (text.compare(i, 1, " ") == 0 && text.compare(i + 1, name.size(), name) == 0)
+                i += 1 + name.size();
+
+            continue;
+        }
+
+        std::string const marker(text.substr(i, close + 2 - i));
+        std::string const kind = marker.substr(2, marker.find(':') - 2);
+        i = close + 2;
+        if (IsStyle(kind))
+        {
+            words += plain(marker);
+            continue;
+        }
+
+        if (kind != "loc")
+        {
+            thing(marker.substr(2, marker.size() - 4));
+            continue;
+        }
+
+        // "loc:zone:x:y", then its label, behind the ';' of a waypoint: it says the label and its zone. A sentence
+        // that writes out x and y says what the link says.
+        part();
+        std::size_t at = marker.find_first_of(":]", 6);
+        std::string const zone = marker.substr(6, at - 6);
+        for (int field = 0; field < 2 && marker[at] == ':'; ++field)
+        {
+            std::size_t const next = marker.find_first_of(":]", at + 1);
+            held.Numbers.insert(marker.substr(at + 1, next - at - 1));
+            at = next;
+        }
+
+        if (std::size_t const way = marker.rfind(';'); way != std::string::npos)
+            at = way;
+
+        if (marker[at] != ']')
+            words = marker.substr(at + 1, marker.size() - at - 3);
+
+        part();
+        held.Zones.insert(zone);
+        if (hooks.ZoneName)
+            words = hooks.ZoneName(zone);
 
         part();
     }
 
-    auto const inWord = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '\'' || c == '-'; };
-    for (std::size_t i = 0; i < sentence.size();)
+    part();
+}
+
+// The line of the lookup results that carries the code of a row, without that code.
+std::string_view EntryBehind(std::string_view results, std::size_t row)
+{
+    std::string const tag = std::string(RowTag) + "R" + std::to_string(row);
+    std::size_t at = results.find(tag);
+    while (at != std::string_view::npos && DigitAt(results, at + tag.size()))
+        at = results.find(tag, at + 1);
+
+    if (at == std::string_view::npos)
+        return {};
+
+    std::string_view const before = results.substr(0, at);
+    std::size_t const begin = before.rfind('\n');
+    return begin == std::string_view::npos ? before : before.substr(begin + 1);
+}
+
+// Whether the first thing a line of a lookup result names is an NPC, an item or a quest ("- npc:77 Umi Thorson").
+bool OpensWithLevelled(std::string_view entry)
+{
+    std::string_view kind = entry.substr(0, entry.find(':'));
+    kind.remove_prefix(std::min(kind.size(), kind.find_first_not_of(" -")));
+    return kind == "npc" || kind == "item" || kind == "quest";
+}
+
+// Whether a number is one of `held`, rounded where its zeros begin: "about 1400 points" beside 1422. From a thousand
+// on, and never by more than a twentieth: a skill of 300 beside one of 290 is another number.
+bool Rounds(std::string const& number, std::set<std::string> const& held)
+{
+    std::size_t const last = number.find_last_not_of('0');
+    if (number.size() < 4 || number.size() > 9 || last == std::string::npos || last + 1 == number.size()
+        || number.find('.') != std::string::npos)
+        return false;
+
+    double const value = std::strtod(number.c_str(), nullptr);
+    double const step = std::pow(10.0, static_cast<double>(number.size() - 1 - last));
+    return std::any_of(held.begin(), held.end(), [value, step](std::string const& other)
     {
-        if (sentence.compare(i, 2, "[[") == 0)
+        double const exact = std::strtod(other.c_str(), nullptr);
+        return std::round(exact / step) * step == value && std::abs(exact - value) * 20 <= value;
+    });
+}
+
+// Whether a sentence says something that is not held: a link, a place, a number, or a name that tells something
+// (ComposeHooks::Telling).
+bool AddsFact(std::string_view linked, Held const& held, ComposeHooks const& hooks,
+    std::function<std::string(std::string const&)> const& plain)
+{
+    static constexpr std::size_t MaxNameWords = 8;
+    auto const says = [&held](std::string const& name)
+    {
+        return held.Things.count(name) || held.Words.find(" " + name + " ") != std::string::npos;
+    };
+
+    // The sentence in words, and its links.
+    std::string words;
+    bool facts = false; // it states a fact that is held
+    for (std::size_t i = 0; i < linked.size();)
+    {
+        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? linked.find("]]", i) : std::string_view::npos;
+        if (close == std::string_view::npos)
         {
-            std::size_t const close = sentence.find("]]", i);
-            i = close == std::string_view::npos ? sentence.size() : close + 2;
+            if (!PartsThousands(linked, i))
+                words += linked[i];
+
+            ++i;
             continue;
         }
 
-        if (!inWord(sentence[i]))
+        std::string const marker(linked.substr(i, close + 2 - i));
+        std::string const kind = marker.substr(2, marker.find(':') - 2);
+        i = close + 2;
+        if (IsStyle(kind))
+        {
+            words += plain(marker);
+            continue;
+        }
+
+        // A zone a sentence links by its name stands at its middle, another point than the row's place in it: places
+        // are held against each other by their zones.
+        words += '|';
+        bool const known = kind == "loc"
+            ? held.Zones.count(marker.substr(6, marker.find_first_of(":]", 6) - 6))
+                || says(ThingName(marker.substr(marker.find_last_of(":;") + 1)))
+            : held.Targets.count(marker.substr(2, marker.size() - 4)) || says(ThingName(plain(marker)));
+        if (!known)
+            return true;
+
+        facts = true;
+    }
+
+    // How far off a thing stands is said by the link of its place, and is no reason to keep a sentence.
+    words = WithoutDistances(words);
+
+    // The asker's level and what the question gives are known to the player. Beside no other number that is held
+    // they are set against one the rows lack: "Felwood is well above your level 26".
+    std::vector<std::string> const given = NumbersIn(hooks.Question);
+    bool numbers = false;
+    bool againstUnsaid = false;
+    for (std::string const& number : NumbersIn(words))
+    {
+        bool const level = hooks.Level && number == std::to_string(hooks.Level);
+        if (held.Numbers.count(number) || (level && held.Level) || Rounds(number, held.Numbers))
+            numbers = true;
+        else if (level || std::find(given.begin(), given.end(), number) != given.end())
+            againstUnsaid = true;
+        else
+            return true;
+    }
+
+    if (againstUnsaid && !numbers)
+        return true;
+
+    facts = facts || numbers;
+    if (!hooks.Telling)
+        return false;
+
+    // Whether the question holds a name, other than as a part of the name of a thing the rows link.
+    auto const asked = [&](std::string const& name)
+    {
+        std::string question = " " + NormalName(hooks.Question) + " ";
+        for (std::string const& other : held.Things)
+            if (other.size() > name.size())
+                if (std::size_t const at = question.find(" " + other + " "); at != std::string::npos)
+                    question.replace(at, other.size() + 2, " | ");
+
+        return question.find(" " + name + " ") != std::string::npos;
+    };
+    // "Whirlwind" is short for the linked [Glyph of Whirlwind] in a sentence that also states a fact of the rows.
+    // Without one nothing ties it to them: "The Ice Mammoth is a mount" beside [Reins of the Ice Mammoth] is about
+    // another thing.
+    auto const shortened = [&](std::string const& name)
+    {
+        return facts && std::any_of(held.Things.begin(), held.Things.end(), [&name](std::string const& other)
+        {
+            return (" " + other + " ").find(" " + name + " ") != std::string::npos;
+        });
+    };
+
+    auto const inWord = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '\'' || c == '-'; };
+    for (std::size_t i = 0; i < words.size();)
+    {
+        if (!inWord(words[i]))
         {
             ++i;
             continue;
         }
 
         std::vector<std::size_t> ends; // where each word of the run from here ends
-        for (std::size_t at = i; at < sentence.size() && inWord(sentence[at]) && ends.size() < MaxNameWords; ++at)
+        for (std::size_t at = i; at < words.size() && inWord(words[at]) && ends.size() < MaxNameWords; ++at)
         {
-            while (at < sentence.size() && inWord(sentence[at]))
+            while (at < words.size() && inWord(words[at]))
                 ++at;
 
             ends.push_back(at);
-            if (at >= sentence.size() || sentence[at] != ' ')
+            if (at >= words.size() || words[at] != ' ')
                 break;
         }
 
@@ -481,12 +746,12 @@ bool AddsName(std::string_view sentence, std::vector<std::string> const& shown, 
         std::size_t end = ends.front();
         for (auto last = ends.rbegin(); last != ends.rend(); ++last)
         {
-            std::string const words(sentence.substr(i, *last - i));
-            if (!hooks.Telling(words))
+            std::string const written = words.substr(i, *last - i);
+            if (!hooks.Telling(written))
                 continue;
 
-            std::string const name = nameOf(words);
-            if (!things.count(name) && held.find(" " + name + " ") == std::string::npos)
+            std::string const name = ThingName(written);
+            if (!says(name) && !shortened(name) && !asked(name))
                 return true;
 
             end = *last;
@@ -1297,7 +1562,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         // rest, two herbs of three read as all there are. Not the nearest few of many (NoteNearest).
         bool const nearest = list.Lookup && rows.Lookups()[list.Lookup - 1].Nearest;
         bool const picked = !nearest && list.Spec.Countable && use.Shown.size() >= 2
-            && ListsThings(rows, list.Members);
+            && (ListsThings(rows, list.Members) || TiesThings(rows, list.Members));
         if (hidden && (cutOf.count(id) || (list.Counted && asList) || picked))
             use.Count = hidden;
 
@@ -1340,6 +1605,22 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         else
             use.Count = 0;
     }
+
+    // The link that opens the head of a list, for a count line that has to say whose it is: with two or more such
+    // lists counted in one answer.
+    auto const headLink = [&rows](std::size_t row) -> std::string
+    {
+        std::uint16_t const list = rows.ListOf(row);
+        std::size_t const head = list ? rows.Lists()[list - 1].Head : 0;
+        std::string const* const text = head ? rows.Find(head) : nullptr;
+        std::size_t const close = text && text->compare(0, 2, "[[") == 0 ? text->find("]]") : std::string::npos;
+        if (close == std::string::npos || IsStyle(text->substr(2, text->find(':') - 2)))
+            return {};
+
+        return text->substr(0, close + 2);
+    };
+    bool const several = std::count_if(countUnder.begin(), countUnder.end(),
+        [&headLink](auto const& count) { return !headLink(count.first).empty(); }) > 1;
 
     if (listsElsewhere)
         answer.Notes.emplace_back("the budget left no row of " + std::to_string(listsElsewhere)
@@ -1612,28 +1893,32 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     bool const closes = !verdictRows.empty() || !sent.empty() || gloss;
     if (!verdictRows.empty())
     {
-        // A sentence that links, counts and places nothing the shown rows do not restates them ("Your gear is fine
-        // for level 34; the only real upgrade is [Sickle Axe]" under the verdict and the axe's row; "The nearest
-        // anvil is in Stonard" under the anvil's row): every fact of it stands in the verdict or another shown row,
-        // and the places it links lie in their zones. One with no fact at all can only restate the verdict. One
-        // that adds a link, number, place or name stays, and is read part by part below.
-        std::set<std::string> rowPlaced;
-        std::string rowsShown;
-        std::vector<std::string> shownTexts;
+        // A sentence that states nothing the shown rows and the entries behind them do not hold restates them ("Your
+        // gear is fine for level 34; the only real upgrade is [Sickle Axe] from Maraudon" under the verdict and the
+        // axe's row, whose entry says where it drops). One with no fact at all can only restate the verdict. One that
+        // adds a link, number, place or name stays, and is read part by part below.
+        Held held;
         for (std::size_t const row : shownRows)
         {
-            shownTexts.push_back(asShown(row));
-            rowsShown += WithoutPlaces(shownTexts.back(), rowPlaced) + "\n";
+            std::string_view const behind = EntryBehind(hooks.Results, row);
+            bool const verdict = Leads(rows.KindOf(row));
+            Held entry;
+            Hold(entry, behind, true, hooks, plain);
+            held.Level = held.Level || (verdict && entry.Numbers.count(std::to_string(hooks.Level)));
+            // The link of an NPC, an item or a quest shows the level its entry gives. What a verdict counted and the
+            // levels of a dungeon's enemies stand nowhere the player looks: a sentence that says them adds them.
+            if (verdict || !OpensWithLevelled(behind))
+                entry.Numbers.clear();
+
+            held.Words += entry.Words;
+            held.Things.merge(entry.Things);
+            held.Targets.merge(entry.Targets);
+            held.Zones.merge(entry.Zones);
+            held.Numbers.merge(entry.Numbers);
+            Hold(held, asShown(row), false, hooks, plain);
         }
 
-        auto const addsNothing = [&](std::string const& words)
-        {
-            std::set<std::string> placed;
-            std::string const bare = WithoutPlaces(words, placed);
-            return (Facts(bare).empty() || RepeatsRow(bare, rowsShown))
-                && std::includes(rowPlaced.begin(), rowPlaced.end(), placed.begin(), placed.end())
-                && !AddsName(words, shownTexts, hooks, plain);
-        };
+        auto const addsNothing = [&](std::string const& words) { return !AddsFact(words, held, hooks, plain); };
         if (haveSentence)
         {
             if (addsNothing(sentence))
@@ -1730,7 +2015,8 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             countLine.Kind = AnswerLine::Type::Count;
             countLine.Hidden = count->second;
             countLine.List = rows.ListOf(row);
-            countLine.Text = CountLine(count->second);
+            std::string const whose = several ? headLink(row) : std::string();
+            countLine.Text = whose.empty() ? CountLine(count->second) : CountLineOf(whose, count->second);
             answer.Lines.push_back(std::move(countLine));
         }
 
@@ -2129,6 +2415,54 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             && cut.Lists[4].Count == 5 && cut.Lists[5].Count == 5,
             "rows past the budget go from the end of the answer; the lists left without a row are counted in one "
             "line of their own, each with its data, and never under another list's number");
+
+        // "[item] is dropped by [npc]" on every row: the creatures are the list, and what the lookup itself did not
+        // write of them counts too. The rows are outside the budget, as every row about one thing.
+        RowBook sources;
+        sources.BeginLookup("explain item", "{}");
+        listing = "Dropped by (16 creatures):\n";
+        for (int i = 1; i <= 9; ++i)
+            listing += Entry(sources, "- npc " + std::to_string(i), "[[item:7]] is dropped by [[npc:"
+                + std::to_string(i) + "]] [[loc:3:1.0:2.0:>9 yd N]]([[dim:level 9]]), [[dim:1%]].");
+
+        sources.EndLookup(listing + "- (7 more not listed)\n", true);
+        expect(brief("R1\nR2\nR3\n", sources) == "R1 R2 R3 (13)" && brief("R1\n", sources) == "R1"
+            && brief("R1\nR2\nR3\nR4\nR5\nR6\nR7\nR8\nR9\n", sources) == "R1 R2 R3 R4 R5 R6 R7 R8 R9 (7)"
+            && !sources.Lists()[0].Counted,
+            "the sources of one item are a list: shown and counted come to all there are");
+
+        RowBook gated;
+        gated.BeginLookup("me", "{}");
+        listing = "Quests that give standing:\n"
+            + Entry(gated, "Verdict (worked out by the server): 30 quests.", "30 quests give standing.");
+        for (int i = 1; i <= 3; ++i)
+            listing += Entry(gated, "- quest " + std::to_string(i), "[[quest:" + std::to_string(i) + "]] gives 5.");
+
+        gated.EndLookup(listing + "- (27 more not listed; the first by level)\n", true);
+        expect(brief("R1\nR2\nR3\nR4\n", gated) == "R1 R2 R3 R4 (27)" && brief("R2\nR3\n", gated) == "R1 R2 R3 (28)",
+            "a list its lookup cut without a word to the row book counts what the lookup says it left out");
+
+        RowBook bosses;
+        bosses.BeginLookup("explain loot", "{}");
+        listing.clear();
+        for (int boss = 1; boss <= 2; ++boss)
+        {
+            std::string const id = std::to_string(boss);
+            listing += "- npc:" + id + ":\n" + Entry(bosses, "Verdict (worked out by the server): the entries are the "
+                "loot of npc:" + id + "; show this entry first.", "[[npc:" + id + "]] drops these.");
+            for (int i = 1; i <= 5; ++i)
+                listing += Entry(bosses, "  - drop", "[[item:" + id + std::to_string(i) + "]]");
+
+            listing += "  - (4 more not listed; repeat the lookup with all true for the rest)\n";
+        }
+
+        bosses.EndLookup(KeepTopRows(listing, 3, bosses), true);
+        ComposedAnswer const both = ComposeAnswer("R1\nR2\nR3\nR7\nR8\nR9\n", bosses, {}, hooks);
+        ComposedAnswer const only = ComposeAnswer("R1\nR2\nR3\n", bosses, {}, hooks);
+        expect(both.Lines.size() == 8 && both.Lines[3].Text == "(of [[npc:1]]: 7 more not shown)"
+            && both.Lines[7].Text == "(of [[npc:2]]: 7 more not shown)" && only.Lines.size() == 4
+            && only.Lines[3].Text == "(7 more not shown)",
+            "two bosses with as much more to drop each: every count line says whose it is, one alone does not");
     }
 
     // Verdicts adopted from marker text.
@@ -2646,6 +2980,117 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             && under("Engineering gives the most: 96 of 304.", "Cooking: 51 of 169.",
                 "Engineering is best.") == "R1 R2",
             "names the shown rows hold, a place's zone among them, are nothing new");
+    }
+
+    // The same with what the lookup said behind the shown rows, the question and the asker's level.
+    {
+        ComposeHooks known;
+        known.Telling = [](std::string const& words)
+        {
+            static std::set<std::string> const names = { "Mining", "Blacksmithing", "Azuremyst Isle", "paladin",
+                "Ice Mammoth", "Wrath of the Lich King", "Engineering", "Sen'jin Village", "Maraudon", "Whirlwind",
+                "Shield Wall", "Felwood", "Geen" };
+            return names.count(words) != 0;
+        };
+        known.Plain = [](std::string const& linked)
+        {
+            static std::map<std::string, std::string> const names = {
+                { "[[item:44080]]", "[Reins of the Ice Mammoth]" }, { "[[item:43432]]", "[Glyph of Whirlwind]" },
+                { "[[item:45797]]", "[Glyph of Shield Wall]" }, { "[[npc:10369]]", "[Trayexir]" },
+                { "[[npc:31910]]", "[Geen]" }, { "[[dungeon:26]]", "[Maraudon]" }, { "[[money:7500000]]", "750g" } };
+            auto const name = names.find(linked);
+            return name == names.end() ? StyledAsWords(linked) : name->second;
+        };
+        // Two shown rows, a verdict and an entry, each with the line of the lookup it stands for.
+        struct Case
+        {
+            std::string Question, Verdict, VerdictLine, Row, RowLine;
+        };
+        auto const beside = [&known](Case const& told, std::uint32_t level, std::string const& sentence)
+        {
+            RowBook book;
+            book.BeginLookup("explain", "{}");
+            std::string result = told.VerdictLine + book.Add(told.Verdict, RowKind::Verdict) + "\n";
+            result += told.RowLine + book.Add(told.Row) + "\n";
+            ComposeHooks asked = known;
+            asked.Results = book.EndLookup(std::move(result), true);
+            asked.Question = told.Question;
+            asked.Level = level;
+            return Brief(ComposeAnswer("R1\nR2\n\n" + sentence + "\n", book, {}, asked));
+        };
+
+        Case const gear = { "what should i upgrade first",
+            "Your gear is behind in two-hand. Go for [[item:2493]] first; it is sold by [[npc:10369]].",
+            "Verdict (worked out by the server) for level 34: behind in 1 slot; item:2493 Wooden Mallet | from: "
+            "npc:10369 Trayexir, Durotar (Sen'jin Village) [[loc:14:56.5:73.1]], 712 yards away",
+            "Off hand: [[item:17752]] drops from [[npc:12236]].",
+            "- item:17752 Satyr's Lash | from: npc:12236 Lord Vyletongue, level 47 elite, Maraudon - 28% chance" };
+        expect(beside(gear, 34, "Go for [[item:2493]] from [[npc:10369]] in Sen'jin Village first.") == "R1 R2"
+            && beside(gear, 34, "[[item:17752]] from [[npc:12236]] in [[dungeon:26]] comes next.") == "R1 R2",
+            "where a linked person stands, as its entry says it, is no reason to keep a sentence");
+        expect(beside(gear, 34, "Your gear is fine for level 34 except the two-hand.") == "R1 R2",
+            "the asker's level, which the verdict was worked out for, is nothing new");
+        expect(beside(gear, 34, "The nearest thing is [[item:2493]], about 6,000 yards away.") == "R1 R2"
+            && beside({ "where is trayexir", "[[npc:10369]] stands in [[loc:14:56.5:73.1:Sen'jin Village]].", "Verdict",
+                "He repairs.", "- repairs" }, 34, "[[npc:10369]] is at 56.5, 73.1.") == "R1 R2",
+            "a distance in yards and a place's own coordinates are no reason to keep a sentence");
+        expect(beside({ "what glyphs should a warrior take", "This list is for a level 36 Warrior.", "Verdict",
+                "[[item:43432]] and [[item:45797]] are crafted.", "- glyphs" }, 20,
+                "For a level 36 Warrior the top ones are Whirlwind and Shield Wall.") == "R1 R2",
+            "a short name of a linked thing is that thing in a sentence that states a fact of the rows");
+        expect(beside({ "what reputations am i close to leveling", "Ogri'la is the closest: 1350 points to Honored.",
+                "Verdict", "The Sunreavers: 1422 to Honored.", "- The Sunreavers" }, 27,
+                "The closest are Ogri'la and The Sunreavers, both about 1400 points from Honored.") == "R1 R2",
+            "a number that only rounds one of the rows is that number");
+        expect(beside({ "who gives the quest", "[[npc:25809]] gives [[quest:11892]].", "Verdict",
+                "[[quest:11892]] is level 72, elite.", "- quest:11892 The Assassination" }, 10,
+                "It is a level 72 elite quest, far above your level 10.") == "R1 R2"
+            && beside({ "can i afford it", "You have [[money:7500000]].", "Verdict", "It costs 750g.", "- price" }, 10,
+                "You have 750g.") == "R1 R2",
+            "a level of the rows set against the asker's own is nothing new, nor is money written as its coins");
+
+        expect(beside({ "should i learn mining", "Engineering gives the most: 96 of its 304 recipes.",
+                "Verdict (worked out by the server): Engineering gives the most", "Cooking: 51 of its 169 recipes.",
+                "- Cooking: 169 recipes" }, 11,
+                "Mining is a gathering profession; it feeds Blacksmithing and Engineering.") == "R1 R2 S",
+            "with the entries at hand a sentence about a profession no row names still stays");
+        expect(beside({ "can a horde player go into the exodar", "This is the way for a Horde character.",
+                "Verdict (worked out by the server): the way for a Horde character, from Thunder Bluff", "Go on foot.",
+                "- on foot" }, 11, "Yes, it is open to both sides and lies on Azuremyst Isle.") == "R1 R2 S",
+            "with the entries at hand a sentence that names a zone none of them names still stays");
+        expect(beside({ "where do i get the set redemption plate", "The closest set is Redemption Armor.",
+                "Verdict (worked out by the server): the closest name is Redemption Armor",
+                "Redemption Plate has 5 pieces up to level 80.", "- Redemption Plate (5 pieces, up to level 80)" }, 7,
+                "The set you mean is Redemption Plate, a level 80 paladin set.") == "R1 R2 S",
+            "with the entries at hand a sentence that names a class none of them names still stays");
+        expect(beside({ "can i afford reins of the ice mammoth", "[[item:44080]] is not listed.",
+                "Verdict (worked out by the server): item:44080 Reins of the Ice Mammoth is not listed",
+                "[[npc:15683]] is an auctioneer.", "npc:15683 Auctioneer Naxxremis, Undercity" }, 7,
+                "The Ice Mammoth is a bind-on-pickup mount; you buy it from a vendor.") == "R1 R2 S",
+            "a part of a linked thing's name is another thing, also where the question holds the whole name");
+        expect(beside({ "where does a monk train", "[[npc:3963]] is the nearest hunter trainer.",
+                "Verdict (worked out by the server): the nearest is npc:3963 Danlaar Nightstride",
+                "[[npc:5501]] is another.", "- npc:5501 Kaerbrus" }, 39,
+                "Monks don't exist in Wrath of the Lich King; the nearest is [[npc:3963]].") == "R1 R2 S",
+            "with the entries at hand a sentence that names an expansion still stays");
+
+        expect(beside({ "what quests can i pick up", "None of the 62 quests can be taken now, the first at level 29.",
+                "Verdict (worked out by the server): 40 need a higher level (at least 29), 22 are for the other side",
+                "[[quest:1387]] needs level 30.", "- quest:1387 Centaur Bounty (level 31)" }, 11,
+                "The earliest needs level 29, and 22 are Horde-only.") == "R1 R2 S",
+            "what a verdict counted and its row does not say stays");
+        expect(beside({ "how much is it", "You cannot use [[item:44110]].", "Verdict", "[[item:44110]] costs 30 gold.",
+                "- item:44110 Sharkjaw Cap, sold by npc:31910 Geen" }, 73,
+                "It costs 30 gold from Geen.") == "R1 R2 S",
+            "a person only the entry names is something new");
+        expect(beside({ "can i mine it", "Your skill is 290.", "Verdict", "It needs 275.", "- ore" }, 60,
+                "The next one asks for 300.") == "R1 R2 S",
+            "a skill near one of the rows is another number, not that one rounded");
+        expect(beside(gear, 34, "[[item:17752]] drops from [[npc:12236]] 28% of the time.") == "R1 R2 S",
+            "a chance only the entry gives is something new");
+        expect(beside({ "how do i get there", "It is a part of Felwood.", "Verdict", "Go on foot.", "- on foot" }, 26,
+                "It lies in Felwood, well above your level 26.") == "R1 R2 S",
+            "the asker's level alone is set against a level the rows do not say");
     }
 
     // A list of different things says what it leaves out from two shown entries on; facts about one thing do not.

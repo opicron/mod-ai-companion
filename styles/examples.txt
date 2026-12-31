@@ -119,10 +119,7 @@ how does a horde player get from orgrimmar to undercity, how does an alliance pl
 can a paladin use two-handed axes => class_spells {"class":"paladin","can_use":"two_hand_axe"}
 what armor can a shaman wear, which weapons can a druid use (every kind) => class_spells {"class":"shaman","min_level":80}
 what quests do i have in this zone, do i have any quests here, which of my quests are here ("i have" and "my" mean the log, also when it is empty; the zone is the one from the character state) => find_quests {"in_log":true,"zone":"Durotar"}
-what is linen cloth used for, what do i need copper ore for, which quests need this item => lookup_item {"query":"Linen Cloth"}
-what does this item disenchant into, what do i get from prospecting copper ore or milling peacebloom => lookup_item {"query":"Copper Ore"}
 where does strange dust come from, what do i disenchant for it, which ore gives tigerseye => item_sources {"query":"Strange Dust"}
-what can i buy with emblems of heroism, what are these badges for => lookup_item {"query":"Emblem of Heroism"}
 what does honor buy, what can i get for arena points => find_items {"currency":"honor points"}
 what pieces are in the set X, what is the X set => find_items {"set":"Battlegear of Might"}
 show all, show the rest, more of those (after a list) => the lookup behind the earlier answer again, with "all":true
@@ -172,7 +169,7 @@ is there a portal to stormwind, where is the portal to shattrath, which portal l
 which boat goes to auberdine, is there a boat to X, what zeppelins leave from X => flight_paths {"transports_at":"Auberdine"}
 is there a boat from menethil to theramore => flight_paths {"transports_at":"Menethil Harbor","transports_and":"Theramore"}
 how many sockets does this item have, what is its socket bonus, what stats does this gem give, what does this meta gem need to work => lookup_item {"query":"Relentless Earthsiege Diamond"}
-is this a group, elite or dungeon quest, is it timed, what skill or reputation do i need to take it, why can't i take it, can i do this daily again today, how much xp and reputation does it give => lookup_quest {"query":"Drag and Drop"}
+is this quest timed, what skill or reputation do i need to take it, why can't i take it, can i do this daily again today, how much xp and reputation does it give => lookup_quest {"query":"Drag and Drop"}
 what does a level 40 horde mage learn, which portals does an alliance mage get at 40 (the spells of another class, and a side is named) => class_spells {"class":"mage","min_level":40,"max_level":40,"for_faction":"horde"}
 where are the horde flight points in ashenvale, which flight points does the alliance have in the barrens (the flight points of a side the question names: the zone and the side) => flight_paths {"zone":"Ashenvale","for_faction":"horde"}
 what can a level 70 rogue buy with honor, arena gear for a horde warrior (honor or arena points for a class, level or side that is not mine) => find_items {"currency":"honor points","for_class":"rogue","for_level":70}
@@ -213,7 +210,7 @@ who holds wintergrasp, when is the next wintergrasp battle, which side has the k
 what enchants should a rogue get at 80 (a class or level that is not mine) => no lookup: none judges enchants for another character; say so in one sentence, never a comparison of professions
 which classes can use shields => class_spells {"can_use":"shield"}
 what do i get for a random heroic at 80, reward for the daily random dungeon, what does the random dungeon give (the level only when the question names one) => lookup_dungeon {"random":true,"level":80}
-when can a level 30 get a mount, how much is epic or cold weather flying, how fast is each riding rank (someone else, or in general) => class_spells {"riding":true}
+when can a level 30 get a mount, how fast is each riding rank (someone else, or in general) => class_spells {"riding":true}
 when can a death knight or a night elf hunter get a mount (a class is named) => class_spells {"riding":true,"class":"death knight"}
 what does war stomp do, what level is shadowmeld, what does stoneform remove, what does this racial trait do (never from memory) => lookup_spell {"query":"War Stomp"}
 are there cooking dailies, fishing daily in Grizzly Hills, which jewelcrafting quests are there => find_quests {"profession":"Cooking","repeat":"daily"}
@@ -248,3 +245,8 @@ can i afford the tome of cold weather flight, do i have enough money for this it
 is there an auction house in felwood, is there a bank in ratchet, does moonglade have an inn (a service and a place are named, yes or no: never from memory) => find_nearby {"role":"auctioneer","zone":"Felwood"}
 is there a flight master in burning steppes, wheres the fp in caverns of time (the place as the player named it, not the zone it lies in) => find_nearby {"role":"flight master","zone":"Caverns of Time"}
 what level can a blood elf mage get a mount, when does a tauren hunter learn to ride (a race and a class are named: both) => class_spells {"riding":true,"race":"blood elf","class":"mage"}
+who sells reins of the grand ice mammoth, which vendor has this mount or item (a named item, wherever it is sold) => lookup_item {"query":"Reins of the Grand Ice Mammoth","fact":"seller"}
+what can i make with fiery ink, what is linen cloth used for, which quests need this item, what can i buy with champion's seal or emblems of heroism => lookup_item {"query":"Fiery Ink","fact":"used_in"}
+what do i get if i disenchant sidegunner shottie, what does it disenchant into, what do i get from prospecting copper ore or milling peacebloom => lookup_item {"query":"Sidegunner Shottie","fact":"disenchant"}
+is searching for the lost satchel a group quest, is this an elite or a dungeon quest => lookup_quest {"query":"Searching for the Lost Satchel","fact":"group"}
+how much is apprentice riding and what level does it need, what does journeyman, epic or cold weather flying cost (one riding rank by its name) => class_spells {"riding":true}

@@ -1886,7 +1886,10 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
         hooks.Unbacked = [given = std::move(given)](std::string const& line) { return UnbackedNames(line, given); };
     }
 
-    // A name in the model's sentence that the rows beside it lack counts as something it adds.
+    // What the model's sentence is held against beside the shown rows, and the names in it that count as a fact.
+    hooks.Results = job.Given;
+    hooks.Question = job.UserText;
+    hooks.Level = job.Level;
     hooks.Telling = [question = " " + NormalName(job.UserText) + " ",
                      character = " " + NormalName(job.Snapshot) + " "](std::string const& words)
     {

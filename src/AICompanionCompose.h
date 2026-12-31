@@ -30,11 +30,16 @@ struct ComposeHooks
     // The things a linked line names that the game knows and that nothing the model was shown for the question
     // holds (UnbackedNames on the server), as the line writes them. Without it no line is held against the lookups.
     std::function<std::vector<std::string>(std::string const& linked)> Unbacked;
-    // Whether these words are, as a whole, a name of the game's data that tells the asker something when no shown
-    // row holds it (IsTellingName on the server). Without it only links, places and numbers count as facts.
+    // Whether these words are, as a whole, a name of the game's data that tells the asker something when nothing it
+    // has before it holds it (IsTellingName on the server). Without it only links, places and numbers count as facts.
     std::function<bool(std::string const& words)> Telling;
     // The name of the zone a place link lies in, from its id as the link writes it. Without it a place says its label.
     std::function<std::string(std::string const& zone)> ZoneName;
+    // What the model's sentence is held against beside the shown rows: the texts of the question's lookups with
+    // their row codes (of them the entry behind a shown row), the question, and the asker's level (0: not known).
+    std::string   Results;
+    std::string   Question;
+    std::uint32_t Level = 0;
 };
 
 // One line of the answer.
@@ -86,7 +91,9 @@ struct ComposedAnswer
 // 2. What opens: the "no" rows that still stand and the verdicts registered for the whole of the only lookup
 //    (RowBook::Certain). With no verdict row shown the model's sentence opens the answer; under one it is the
 //    closing line, without the parts that restate two or more numbers of the verdict rows. It is left out when
-//    all its links, places and numbers stand in the shown rows and it holds no name they lack (Telling hook).
+//    every link, place, number and name (Telling hook) in it stands in a shown row or in the question, or a place
+//    or a level in the lookup's entry behind such a row. A distance is no reason to keep it, and the asker's own
+//    level is one only beside no other number the rows hold.
 // 3. Order: the lookups in the order the model first wrote a code of each, the rows of a lookup in handle order.
 //    A lookup that opened its lists itself has them in the order the model wrote of them, and its verdicts in
 //    front of the first shown row they stand over; a verdict adopted from marker text keeps the place its
@@ -97,7 +104,9 @@ struct ComposedAnswer
 // 5. One count line a list, directly under its last row: for a list its lookup cut when the answer shows all
 //    the lookup kept of it, three or more, or the verdict that stands over it, and for any list the budget cut.
 //    Rows cut from a list the answer shows nothing of are counted under the last row. A list of different things
-//    is counted whatever its length once two of them are shown: one row alone is a pick.
+//    is counted whatever its length once two of them are shown: one row alone is a pick. So is one of four or more
+//    rows that each tie the same thing to another ("[item] is dropped by [npc]"). Where two or more counted lists
+//    have a head that opens with a link, each line says whose it is ("(of [npc]: 23 more not shown)").
 // 6. A row is shown once, and so is a text two rows share; two different rows about one thing both stay.
 // 7. The names in a row become links (the Link hook), but for the words the row writes its own place in: the name
 //    its waypoint carries is the name of that place, whatever else is called so.

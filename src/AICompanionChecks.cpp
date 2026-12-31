@@ -1436,9 +1436,32 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
     return out;
 }
 
+namespace
+{
+// How many entries a lookup says it did not write of the list above this line: "- (14 more not listed)", with a
+// remark behind a semicolon in some. 0 for any other line, also for one that counts entries of another kind ("- (3
+// more not listed, no way to the item ...)").
+std::size_t UnlistedOn(std::string_view line)
+{
+    constexpr std::string_view Open = "- (";
+    constexpr std::string_view Unlisted = " more not listed";
+    line = Trimmed(line);
+    if (!StartsWith(line, Open))
+        return 0;
+
+    line.remove_prefix(Open.size());
+    std::size_t const digits = std::min(line.find_first_not_of("0123456789"), line.size());
+    std::size_t const end = digits + Unlisted.size();
+    if (!digits || digits > 6 || line.compare(digits, Unlisted.size(), Unlisted) != 0 || end >= line.size()
+        || (line[end] != ')' && line[end] != ';'))
+        return 0;
+
+    return std::stoul(std::string(line.substr(0, digits)));
+}
+}
+
 void NoteWholeLists(std::string_view result, RowBook& rows)
 {
-    constexpr std::string_view Unlisted = " more not listed)"; // "- (14 more not listed)" under a list cut short
     std::vector<std::size_t> kept;
     std::size_t unlisted = 0;
     auto const close = [&]
@@ -1461,13 +1484,8 @@ void NoteWholeLists(std::string_view result, RowBook& rows)
             // A line without an entry that ends in a colon opens the next section.
             if (!line.empty() && line.back() == ':')
                 close();
-            else if (line.starts_with("- (") && line.ends_with(Unlisted))
-            {
-                std::string_view const count = line.substr(3, line.size() - 3 - Unlisted.size());
-                if (!count.empty() && count.size() < 7
-                    && count.find_first_not_of("0123456789") == std::string_view::npos)
-                    unlisted = std::stoul(std::string(count));
-            }
+            else if (std::size_t const count = UnlistedOn(line))
+                unlisted = count;
 
             continue;
         }
@@ -1527,6 +1545,7 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     std::size_t shown = 0;
     std::size_t hidden = 0;
     std::size_t hiddenHere = 0; // in the section being read
+    std::size_t unlistedHere = 0; // entries of it the lookup itself did not write
     std::vector<std::size_t> kept;
 
     // Each section is a list of its own: an answer that shows all of one says how many more that
@@ -1535,8 +1554,9 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     {
         // The lookup's own total counts what it did not list at all and leaves out entries of
         // another kind at the end of the list (the known flight points after the missing ones).
-        std::size_t const more = total && sections <= 1 ? (total > kept.size() ? total - kept.size() : 0) : hiddenHere;
-        if (countable && more && hiddenHere)
+        std::size_t const more = total && sections <= 1 ? (total > kept.size() ? total - kept.size() : 0)
+                                                        : hiddenHere + unlistedHere;
+        if (countable && more && (hiddenHere || (unlistedHere && !kept.empty())))
             rows.NoteCut(kept, more);
         // A list short enough to keep whole: an answer that shows a good part of it and not all still says
         // how many it left out (five of eight quests in the log, with no word about the other three).
@@ -1545,6 +1565,7 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 
         kept.clear();
         hiddenHere = 0;
+        unlistedHere = 0;
     };
 
     for (std::size_t start = 0; start < result.size();)
@@ -1597,6 +1618,8 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
             if (ReadHandle(line.substr(tag + RowTag.size()), number, length))
                 kept.push_back(number);
         }
+        else
+            unlistedHere += UnlistedOn(line);
 
         out.append(line);
         out += '\n';
@@ -2272,6 +2295,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
         std::vector<std::size_t> Leads;
         std::vector<std::size_t> Others;
         std::size_t              Head = 0; // the verdict row marked as the head of its entries
+        std::size_t              Unlisted = 0; // entries its lookup says it did not write (UnlistedOn)
         bool                     Headed = false;
     };
     std::vector<Section> sections(1);
@@ -2293,6 +2317,8 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
 
                 sections.back().Headed = true;
             }
+            else
+                sections.back().Unlisted += UnlistedOn(line);
 
             continue;
         }
@@ -2355,6 +2381,8 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
             list.Lookup = number;
             list.Head = section.Head;
             list.Members = section.Others;
+            // Held back, and no more than that: whether the list is counted against the budget is for the cuts below.
+            list.Hidden = section.Unlisted;
             std::sort(list.Members.begin(), list.Members.end());
             _lists.push_back(std::move(list));
             std::uint16_t const id = static_cast<std::uint16_t>(_lists.size());
@@ -2511,7 +2539,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
 
         // Two cuts noted for one list are one count, as the old assembly added them up under one row.
         List& list = _lists[best - 1];
-        list.Hidden = list.Counted ? list.Hidden + cut.Hidden : cut.Hidden;
+        list.Hidden = list.Counted ? list.Hidden + cut.Hidden : std::max(list.Hidden, cut.Hidden);
         list.Counted = true;
     }
 
