@@ -2271,6 +2271,12 @@ void RowBook::NoteReadFirst(std::size_t entries)
         _lookups[_openLookup - 1].ReadFirst = entries;
 }
 
+void RowBook::NoteOffer()
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].Offer = true;
+}
+
 std::string RowBook::EndLookup(std::string result, bool usable)
 {
     if (!_openLookup)
@@ -2661,7 +2667,7 @@ bool RowBook::Standing(std::size_t noRow) const
     return true;
 }
 
-std::vector<std::size_t> RowBook::Certain() const
+std::vector<std::size_t> RowBook::Certain(bool pastOffers) const
 {
     std::vector<std::size_t> out;
     for (std::size_t row = 1; row <= _rows.size(); ++row)
@@ -2674,7 +2680,7 @@ std::vector<std::size_t> RowBook::Certain() const
     std::uint16_t only = 0;
     bool several = false;
     for (std::size_t row = 1; row <= _rows.size(); ++row)
-        if (Find(row) && LookupOf(row))
+        if (Find(row) && LookupOf(row) && !(pastOffers && _lookups[LookupOf(row) - 1].Offer))
         {
             several = several || (only && only != LookupOf(row));
             only = LookupOf(row);
@@ -2683,7 +2689,7 @@ std::vector<std::size_t> RowBook::Certain() const
     if (only && !several)
         for (std::size_t row = 1; row <= _rows.size(); ++row)
         {
-            if (!Find(row) || KindOf(row) != RowKind::Verdict || Adopted(row)
+            if (!Find(row) || KindOf(row) != RowKind::Verdict || Adopted(row) || LookupOf(row) != only
                 || std::find(out.begin(), out.end(), row) != out.end())
                 continue;
 
@@ -2769,6 +2775,9 @@ nlohmann::json RowBook::Meta() const
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
         if (lookup.ReadFirst)
             lookups.back()["read_first"] = *lookup.ReadFirst;
+
+        if (lookup.Offer)
+            lookups.back()["offer"] = true;
     }
 
     nlohmann::json lists = nlohmann::json::array();
@@ -2897,6 +2906,8 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             lookup.Nearest = flag(entry, "nearest", false);
             if (field(entry, "read_first"))
                 lookup.ReadFirst = number(entry, "read_first");
+
+            lookup.Offer = flag(entry, "offer", false);
 
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {

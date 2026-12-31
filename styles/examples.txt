@@ -188,7 +188,7 @@ how many more do i need for this quest, how far am i with it, what is left on a 
 how do i start this quest, which item starts it, nobody seems to give this quest => lookup_quest {"query":"Mages Deck"}
 what level for travel to astranaar, is the smoldering ruins of thaurissan worth doing (a quest's title that holds the name of a place) => lookup_quest {"query":"Travel to Astranaar"}
 which quest do i have to do first for this one, is this quest a lead-in, is it one of several alternatives => lookup_quest {"query":"Big Game Hunter"}
-what is the hit cap, the expertise cap for melee, how much defense does a tank need at 80 (a rule or number of the game that no lookup and no part of the character state holds) => general_knowledge {}
+what is the expertise cap for melee, how much defense does a tank need at 80 (a rule or number of the game that no lookup and no part of the character state holds) => general_knowledge {}
 when does Brewfest start, when is Hallow's End, how long until Children's Week, how long does the Lunar Festival last (a holiday named in the question: the character state lists only what runs and the nearest to start) => find_quests {"holiday":"Brewfest"}
 when is the next Warsong Gulch weekend, when is the Alterac Valley call to arms, when is the Darkmoon Faire in Elwynn Forest (one battleground's weekend or one faire's place: the event's own name as the holiday) => find_quests {"holiday":"Call to Arms: Warsong Gulch"}
 what winter veil toys are there; for all its goods the holiday alone => find_items {"holiday":"Winter Veil","name":"toy"}
@@ -255,3 +255,6 @@ what weapons can a new warlock use right away, which weapons does a new rogue ha
 what does this sign, book, plaque or tombstone say, what is written on it (its name) => lookup_object {"query":"Monument to Grom Hellscream"}
 where do i pick up the daily no rest for the wicked, who gives the daily drag and drop (the question calls the quest a daily, weekly or repeatable one; another quest may have the same title) => lookup_quest {"query":"No Rest For The Wicked","repeat":"daily","fact":"giver"}
 where is the portal to inner maraudon, is there a portal into a dungeon or raid (a portal object by its own name, or by the dungeon it leads into) => flight_paths {"to":"Inner Maraudon","portals":true}
+what is the hit cap for a death knight, how much hit does a mage need so no spell misses a boss (for_class only when a class is named; the hit cap alone, no expertise or defense cap) => character_stats {"caps":true,"for_class":"death knight"}
+which hunter pets are exotic, what level do i need for an exotic pet => zone_creatures {"exotic":true}
+is a free lunch part of a chain, what comes after a strange request, is the missing courier part of a chain (plain words, also with a, an or the in front, may be a quest's title: look them up, do not ask which quest is meant) => quest_chain {"query":"A Free Lunch"}

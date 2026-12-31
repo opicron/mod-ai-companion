@@ -1068,6 +1068,36 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
 
     auto const onTop = [&top](std::size_t row) { return std::find(top.begin(), top.end(), row) != top.end(); };
 
+    // The quests to pick up are looked up beside "where should I level next", and their "You can hand in 1 of your
+    // quests" opened that answer. The verdict of the other lookup opens it, and the offer stands behind that lookup's
+    // rows, where the answer shows one of these or the verdict of the offer (RowBook::NoteOffer). Where the model's
+    // sentence only names one of them, that sentence is the answer and the verdict stays out.
+    auto const offered = [&rows](std::size_t row)
+    {
+        std::uint16_t const lookup = rows.LookupOf(row);
+        return lookup && rows.Lookups()[lookup - 1].Offer;
+    };
+    bool offersLast = false;
+    std::set<std::size_t> staysOut;
+    for (std::size_t const row : rows.Certain(true))
+    {
+        if (onTop(row) || !rows.Find(row))
+            continue;
+
+        bool opens = std::any_of(wanted.begin(), wanted.end(),
+            [&](auto const& entry) { return rows.LookupOf(entry.first) == rows.LookupOf(row); });
+        for (std::size_t lead = 1; !opens && lead <= rows.Size(); ++lead)
+            opens = offered(lead) && Leads(rows.KindOf(lead)) && rows.Find(lead) && shownSoFar(lead);
+
+        if (opens)
+        {
+            top.push_back(row);
+            offersLast = true;
+        }
+        else
+            staysOut.insert(row);
+    }
+
     // The verdicts and headers the model listed by their own code.
     std::vector<std::size_t> listedLeads;
     for (auto const& [row, how] : wanted)
@@ -1233,6 +1263,9 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     {
         Block const& a = blocks[left];
         Block const& b = blocks[right];
+        if (offersLast && offered(a.Low) != offered(b.Low))
+            return offered(b.Low);
+
         std::size_t const mentionA = ownLists(a.Low) ? a.Mention : lookupMention[rows.LookupOf(a.Low)];
         std::size_t const mentionB = ownLists(b.Low) ? b.Mention : lookupMention[rows.LookupOf(b.Low)];
         return mentionA != mentionB ? mentionA < mentionB : a.Low < b.Low;
@@ -1313,13 +1346,16 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     }
 
     // Whether a row says what a row seen before says, in words or as the same text: two lookups write "Your quest
-    // log is empty" once as a verdict and once as an entry, and those two are read differently above.
+    // log is empty" once as a verdict and once as an entry, and those two are read differently above. An entry under a
+    // head of its own says it of that head: a recipe with the same small chance from two bosses is two statements, and
+    // the boss whose rows had all been said of another one was left out without a word.
     auto const seenBefore = [&](std::set<std::string>& seen, std::size_t row)
     {
-        std::string const& text = *rows.Find(row);
-        bool const before = seen.count(words(row)) || seen.count(text);
-        seen.insert(words(row));
-        seen.insert(text);
+        std::uint16_t const list = rows.KindOf(row) == RowKind::Plain ? rows.ListOf(row) : 0;
+        std::string const within = list && rows.Lists()[list - 1].Head ? std::to_string(list) + "\n" : std::string();
+        bool const before = seen.count(within + words(row)) || seen.count(within + *rows.Find(row));
+        seen.insert(within + words(row));
+        seen.insert(within + *rows.Find(row));
         return before;
     };
 
@@ -1372,6 +1408,14 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             for (auto it = order.rbegin(); it != order.rend(); ++it)
                 if (open[*it].size() > LeadBrings && (!from || open[*it].size() > open[*from].size()))
                     from = &*it;
+
+            // Lists under heads of their own (the loot of each boss) then give way evenly, down to one entry each:
+            // cut from the end, the last bosses of a dungeon went whole.
+            if (!from)
+                for (auto it = order.rbegin(); it != order.rend(); ++it)
+                    if (open[*it].size() > 1 && !it->first && it->second && rows.Lists()[it->second - 1].Head
+                        && (!from || open[*it].size() > open[*from].size()))
+                        from = &*it;
 
             for (auto it = order.rbegin(); !from && it != order.rend(); ++it)
                 if (!open[*it].empty())
@@ -1483,7 +1527,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             if (auto const found = named.find(member); found != named.end())
                 mention = mention ? std::min(mention, found->second) : found->second;
 
-        if (mention)
+        if (mention && !staysOut.count(row))
         {
             want(row, mention);
             alone.emplace_back(mention, row);
@@ -1650,6 +1694,22 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             lastOf[list] = row;
     }
 
+    // Two or more lists under heads of their own out of one lookup (some of a dungeon's bosses): the others of that
+    // lookup are left out as well, whether the model listed a row of them or not.
+    {
+        std::map<std::uint16_t, std::size_t> headed;
+        for (std::uint16_t const list : listsUsed)
+            if (rows.Lists()[list - 1].Head)
+                ++headed[rows.Lists()[list - 1].Lookup];
+
+        for (std::size_t i = 0; i < rows.Lists().size(); ++i)
+            if (RowBook::List const& list = rows.Lists()[i];
+                list.Head && list.Lookup && !list.Members.empty() && headed.count(list.Lookup)
+                && headed[list.Lookup] > 1
+                && std::find(listsUsed.begin(), listsUsed.end(), i + 1) == listsUsed.end())
+                cutOf.try_emplace(static_cast<std::uint16_t>(i + 1), 0);
+    }
+
     // Then the lists it shows nothing of because the budget took every row the model listed of them.
     for (auto const& [list, cut] : cutOf)
         if (std::find(listsUsed.begin(), listsUsed.end(), list) == listsUsed.end())
@@ -1714,6 +1774,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     std::map<std::size_t, std::size_t> countUnder; // the row a count line stands under, and what it says
     std::size_t elsewhere = 0;                      // what the closing line says
     std::size_t listsElsewhere = 0;
+    std::vector<std::size_t> membersElsewhere;      // an entry of each of those lists
     for (ListUse& use : answer.Lists)
     {
         if (!use.Count)
@@ -1725,6 +1786,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         {
             elsewhere += use.Count;
             ++listsElsewhere;
+            membersElsewhere.push_back(rows.Lists()[use.List - 1].Members.front());
         }
         else
             use.Count = 0;
@@ -1745,6 +1807,20 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     };
     bool const several = std::count_if(countUnder.begin(), countUnder.end(),
         [&headLink](auto const& count) { return !headLink(count.first).empty(); }) > 1;
+
+    // The closing line for the lists without a row names them where each has such a head: which bosses are left out.
+    std::string headsElsewhere;
+    for (std::size_t const member : membersElsewhere)
+    {
+        std::string const head = headLink(member);
+        if (head.empty())
+        {
+            headsElsewhere.clear();
+            break;
+        }
+
+        headsElsewhere += (headsElsewhere.empty() ? "" : ", ") + head;
+    }
 
     if (listsElsewhere)
         answer.Notes.emplace_back("the budget left no row of " + std::to_string(listsElsewhere)
@@ -2014,7 +2090,13 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     // The sentence closes the answer under a verdict of the server and under rows the player was sent already.
     // So does a gloss: said of one row, it does not open an answer ("Costs 13000 honor points, not gold." above
     // the row that names who sells the thing).
-    bool const closes = !verdictRows.empty() || !sent.empty() || gloss;
+    // An offer's verdict beside another lookup with rows does not answer: the sentence opens above it ("You're in
+    // Everlook, which fits your level" above the quests to pick up there, for "im lost").
+    bool const beside = std::any_of(rows.Lookups().begin(), rows.Lookups().end(),
+        [](RowBook::Lookup const& lookup) { return !lookup.Offer && lookup.Usable && !lookup.Rows.empty(); });
+    bool const answered = std::any_of(verdictRows.begin(), verdictRows.end(),
+        [&](std::size_t row) { return !beside || !offered(row); });
+    bool const closes = answered || !sent.empty() || gloss;
     // The only row opens the answer itself when it holds all the sentence says ("[Dreamfoil] needs Herbalism 270 and
     // grows most in Azshara" above the row that says just that). Above more rows a sentence picks one or sums them up
     // ("[npc] has the best chance"), also where all it names stands in the first of them. So it does above the one
@@ -2186,7 +2268,8 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             AnswerLine countLine;
             countLine.Kind = AnswerLine::Type::Count;
             countLine.Hidden = elsewhere;
-            countLine.Text = OtherListsLine(elsewhere, listsElsewhere);
+            countLine.Text = headsElsewhere.empty() ? OtherListsLine(elsewhere, listsElsewhere)
+                                                    : CountLineOf(headsElsewhere, elsewhere);
             answer.Lines.push_back(std::move(countLine));
         }
 
@@ -2736,6 +2819,72 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         bosses.EndLookup(Entry(bosses, "- dungeon:1", "[[dungeon:1]]"), true);
         expect(brief("R1\nR4\n", bosses) == "R7 R1 R2 R4 R5",
             "a verdict over a whole lookup stands above the heads of its lists beside another lookup as well");
+
+        // Ten bosses with three entries each, the first of them the same from every boss.
+        RowBook raid;
+        raid.BeginLookup("explain loot", "{}");
+        std::string all;
+        std::string every;
+        for (int boss = 1; boss <= 10; ++boss)
+        {
+            std::string const id = std::to_string(boss);
+            all += "- npc:" + id + ":\n" + Entry(raid, "Verdict (worked out by the server): the entries are the loot "
+                "of npc:" + id + "; show this entry first.", "[[npc:" + id + "]] drops these.");
+            all += Entry(raid, "  - item", "[[item:7]]  [[dim:0.13%]]");
+            all += Entry(raid, "  - item", "[[item:" + id + "1]]");
+            all += Entry(raid, "  - item", "[[item:" + id + "2]]");
+            raid.NoteCut({ raid.Size() - 2, raid.Size() - 1, raid.Size() }, 0);
+            every += "R" + std::to_string(raid.Size() - 2) + "\nR" + std::to_string(raid.Size() - 1) + "\n";
+        }
+
+        raid.EndLookup(all, true);
+        ComposedAnswer const each = ComposeAnswer(every, raid, {}, hooks);
+        ComposedAnswer const some = ComposeAnswer("R2\nR3\nR6\n", raid, {}, hooks);
+        expect(Brief(each).compare(0, 24, "R1 R2 (2) R5 R6 (2) R9 R") == 0
+            && each.Lines.back().Text == "(of [[npc:9]], [[npc:10]]: 6 more not shown)"
+            && some.Lines.back().Text.compare(0, 15, "(of [[npc:3]], ") == 0,
+            "the lists of several heads give way evenly, an entry each of them has is shown under each, and those "
+            "with no row are named");
+    }
+
+    // An offer beside another lookup.
+    {
+        RowBook next;
+        next.BeginLookup("find quests", "{}");
+        next.NoteOffer();
+        std::string quests = Entry(next, "Verdict (worked out by the server): one to hand in.", "You can hand in one.");
+        quests += Entry(next, "- quest:2", "[[quest:2]]");
+        quests += Entry(next, "- quest:3", "[[quest:3]]");
+        next.EndLookup(quests, true);
+        expect(brief("R2\n", next) == "R1 R2", "the verdict of an offer opens an answer that rests on it alone");
+
+        RowBook placed = next;
+        placed.BeginLookup("explain zone", "{}");
+        placed.EndLookup(Entry(placed, "- zone", "[[loc:618:50.0:50.0:Winterspring]] is for levels 54-60."), true);
+        expect(brief("R2\nYou are in Everlook, near [[npc:7]].\n", placed) == "S R1 R2",
+            "beside another lookup the sentence opens above the verdict of an offer");
+
+        next.BeginLookup("explain zone", R"({"level":18})");
+        next.Add("Stay in [[loc:17:50.0:50.0:The Barrens]].", RowKind::Verdict);
+        next.EndLookup("Zones:\n" + Entry(next, "- zone", "[[loc:17:50.0:50.0:The Barrens]] is for levels 11-25."),
+            true);
+        nlohmann::json const meta = next.Meta();
+        RowBook again;
+        again.Load(next.All());
+        again.LoadMeta(meta);
+        expect(brief("R1\nR2\n", next) == "R4 R1 R2" && brief("R2\nR5\n", next) == "R4 R5 R1 R2"
+            && brief("R2\nR5\n", again) == "R4 R5 R1 R2",
+            "the verdict of the other lookup opens in front of an offer, whose rows go behind it");
+
+        RowBook open;
+        open.BeginLookup("find quests", "{}");
+        open.NoteOffer();
+        open.EndLookup(Entry(open, "- quest:2", "[[quest:2]]"), true);
+        open.BeginLookup("explain zone", R"({"level":18})");
+        open.Add("Stay in [[loc:17:50.0:50.0:The Barrens]].", RowKind::Verdict);
+        open.EndLookup("Zones:\n" + Entry(open, "- zone", "[[loc:10:50.0:50.0:Duskwood]] is for levels 21-30."), true);
+        expect(brief("R1\nR3 is next, near [[npc:7]].\n", open) == "S R1" && brief("R1\nR3\n", open) == "R2 R3 R1",
+            "an offer without a verdict leaves the opening to the sentence until a row of the other lookup is shown");
     }
 
     // What the model writes itself.

@@ -1593,6 +1593,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
     if (auto const first = recorded.find("read_first"); first != recorded.end() && first->is_number_unsigned())
         job.Rows.NoteReadFirst(first->get<std::size_t>());
 
+    if (auto const offer = recorded.find("offer"); offer != recorded.end() && offer->is_boolean() && offer->get<bool>())
+        job.Rows.NoteOffer();
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
@@ -1751,6 +1754,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                                                      && job.Rows.Lookups().back().Nearest } });
             if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().ReadFirst)
                 job.Lookups.back()["read_first"] = *job.Rows.Lookups().back().ReadFirst;
+
+            if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().Offer)
+                job.Lookups.back()["offer"] = true;
         }
     }
 

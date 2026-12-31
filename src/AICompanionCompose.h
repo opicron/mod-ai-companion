@@ -97,20 +97,26 @@ struct ComposedAnswer
 //    As the opening it is left out above an only row that reads as a sentence, when each of its parts states such a
 //    fact, the row alone holds them all, and next to no word of it is new. Above more rows, and above one row of a
 //    list of different things, it stays: it picks one or sums them up.
+//    A lookup that only offers something (RowBook::NoteOffer: the quests to pick up) does not open an answer beside
+//    another lookup: the verdict registered for the whole of that one does, when the answer shows a row of it or a
+//    verdict of the offer, and else the model's sentence, above the offer's verdict.
 // 3. Order: the lookups in the order the model first wrote a code of each, the rows of a lookup in handle order.
 //    A lookup that opened its lists itself has them in the order the model wrote of them, and its verdicts in
 //    front of the first shown row they stand over; a verdict adopted from marker text keeps the place its
-//    lookup gave it.
+//    lookup gave it. Under the verdict of another lookup the rows of an offer come last.
 // 4. Budget: eight entries over the lists that hold more than an answer shows (RowBook::List::Counted). A list
-//    shown with more than three rows loses its tail first, the longest before the others; then the answer loses
-//    rows from its end. Verdicts, whole lists and the rows of a lookup about one thing are outside it.
+//    shown with more than three rows loses its tail first, the longest before the others; then lists under heads of
+//    their own (the loot of each boss) give way evenly, down to one entry; then the answer loses rows from its end.
+//    Verdicts, whole lists and the rows of a lookup about one thing are outside it.
 // 5. One count line a list, directly under its last row: for a list its lookup cut when the answer shows all
 //    the lookup kept of it, three or more, or the verdict that stands over it, and for any list the budget cut.
 //    Rows cut from a list the answer shows nothing of are counted under the last row. A list of different things
 //    is counted whatever its length once two of them are shown: one row alone is a pick. So is one of four or more
 //    rows that each tie the same thing to another ("[item] is dropped by [npc]"). Where two or more counted lists
-//    have a head that opens with a link, each line says whose it is ("(of [npc]: 23 more not shown)").
-// 6. A row is shown once, and so is a text two rows share; two different rows about one thing both stay.
+//    have a head that opens with a link, each line says whose it is ("(of [npc]: 23 more not shown)"), and the lists
+//    of that lookup without a shown row are named in the closing line.
+// 6. A row is shown once, and so is a text two rows share, but for entries under two different heads; two different
+//    rows about one thing both stay.
 // 7. The names in a row become links (the Link hook), but for the words the row writes its own place in: the name
 //    its waypoint carries is the name of that place, whatever else is called so.
 // 8. Words alone: when the answer has no row at all and every lookup that gave rows explained one thing

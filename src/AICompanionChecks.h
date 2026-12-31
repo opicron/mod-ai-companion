@@ -277,6 +277,7 @@ public:
         bool                     Scored = false; // its list is ranked by a score for the character (NoteScored)
         bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
+        bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         Adoption                 Adopted;
     };
 
@@ -318,6 +319,9 @@ public:
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
     // later only the entries with a row, however short the list is (CodelessView).
     void NoteReadFirst(std::size_t entries);
+    // The lookup that is running lists what the character could do next (the quests to pick up), which is looked up
+    // beside many questions: next to another lookup its verdict does not open the answer (see ComposeAnswer).
+    void NoteOffer();
 
     RowKind KindOf(std::size_t row) const;
     // Whether the kind of a row was read from marker text, not registered by its lookup.
@@ -342,8 +346,9 @@ public:
     bool Standing(std::size_t noRow) const;
 
     // The rows that open the answer whatever the model writes: the "no" rows that stand, then the verdicts
-    // registered for the whole of the only lookup that has rows. In handle order within each.
-    std::vector<std::size_t> Certain() const;
+    // registered for the whole of the only lookup that has rows. In handle order within each. With `pastOffers`
+    // the lookups that only offer something (NoteOffer) are not counted among those that have rows.
+    std::vector<std::size_t> Certain(bool pastOffers = false) const;
 
     // The one place that still reads marker text. For a lookup that does not say what its rows are: a row
     // on a line that begins with VerdictPrefix becomes a Verdict (a No with the "says no" mark), lines that
