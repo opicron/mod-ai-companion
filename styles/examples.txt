@@ -207,7 +207,7 @@ best red gem for me, which yellow gems can i use, a blue gem for my spec (a sock
 what is my item level, am i hit capped, how much crit, haste, expertise, defense or dodge do i have, how damaged is my gear, what will my repair cost, do i need to repair => character_stats {}
 where is the guild master, the tabard designer, the arena organizer, the spirit healer, a poison or reagent vendor (a service named in the question) => find_nearby {"role":"guild master"}
 who holds wintergrasp, when is the next wintergrasp battle, which side has the keep (wintergrasp is named) => lookup_dungeon {"name":"Wintergrasp"}
-what enchants should a rogue get at 80 (a class or level that is not mine) => no lookup: none judges enchants for another character; say so in one sentence, never a comparison of professions
+what enchants should a rogue get at 80, which enchants for a level 70 horde warrior, best weapon enchant for a priest (a class or level that is not mine: never my own gear) => find_enchants {"for_class":"rogue","for_level":80}
 which classes can use shields => class_spells {"can_use":"shield"}
 what do i get for a random heroic at 80, reward for the daily random dungeon, what does the random dungeon give (the level only when the question names one) => lookup_dungeon {"random":true,"level":80}
 when can a level 30 get a mount, how fast is each riding rank (someone else, or in general) => class_spells {"riding":true}
@@ -250,3 +250,6 @@ what can i make with fiery ink, what is linen cloth used for, which quests need 
 what do i get if i disenchant sidegunner shottie, what does it disenchant into, what do i get from prospecting copper ore or milling peacebloom => lookup_item {"query":"Sidegunner Shottie","fact":"disenchant"}
 is searching for the lost satchel a group quest, is this an elite or a dungeon quest => lookup_quest {"query":"Searching for the Lost Satchel","fact":"group"}
 how much is apprentice riding and what level does it need, what does journeyman, epic or cold weather flying cost (one riding rank by its name) => class_spells {"riding":true}
+what is my off-spec, do i have dual spec, how are the points of my second spec spent => talents {}
+what weapons can a new warlock use right away, which weapons does a new rogue have to train first (a class is named) => class_spells {"class":"warlock","min_level":1}
+what does this sign, book, plaque or tombstone say, what is written on it (its name) => lookup_object {"query":"Monument to Grom Hellscream"}

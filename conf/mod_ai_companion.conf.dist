@@ -118,6 +118,21 @@ AICompanion.ThinkingFirstCallOnly = 0
 #     Default:     0
 AICompanion.PrimeCache = 0
 
+# AICompanion.PrimeCacheIdleSeconds
+#     Description: When no question of anybody follows an answer for this many
+#                  seconds, send the part of the request that never changes
+#                  (tool definitions and instructions) once on its own, asking
+#                  for one token, so that the next question finds it in the
+#                  prompt cache of the model server, also when it comes minutes
+#                  later. A question that comes while this request runs waits
+#                  for it. Not sent again until another question was asked. For
+#                  the same model servers as AICompanion.PrimeCache; it works
+#                  with that setting on or off. One small extra request per
+#                  pause between questions.
+#     Range:       0 (never) - 3600; 2 is a good value where it is needed
+#     Default:     0
+AICompanion.PrimeCacheIdleSeconds = 0
+
 # AICompanion.Workers
 #     Description: Number of worker threads doing HTTP. This is the number of
 #                  replies that can stream at the same time. Read at startup only.

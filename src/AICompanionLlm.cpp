@@ -318,7 +318,7 @@ void Apply(Corrections const& corrections, nlohmann::json& body)
 }
 
 StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
-    uint32_t totalSeconds)
+    uint32_t totalSeconds, uint32_t connectSeconds)
 {
     auto const began = std::chrono::steady_clock::now();
     auto const stopAt = began + std::chrono::seconds(totalSeconds);
@@ -355,9 +355,27 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
         Apply(CorrectionsFor(correctionsKey), request);
 
         httplib::Client client((url.Secure ? "https://" : "http://") + url.Host + ":" + std::to_string(url.Port));
-        client.set_connection_timeout(std::min<time_t>(timeoutSeconds, 10));
+        client.set_connection_timeout(std::min<time_t>(timeoutSeconds, connectSeconds));
         client.set_read_timeout(timeoutSeconds);
         client.set_write_timeout(timeoutSeconds);
+
+        // Takes the way to interrupt the request back before the client it closes is gone.
+        struct OpenRequest
+        {
+            StreamSink& Sink;
+            ~OpenRequest()
+            {
+                std::lock_guard<std::mutex> guard(Sink.Mutex);
+                Sink.Interrupt = nullptr;
+            }
+        } const opened{ sink };
+        {
+            std::lock_guard<std::mutex> guard(sink.Mutex);
+            sink.Interrupt = [&client] { client.stop(); };
+        }
+
+        if (sink.Cancel.load())
+            return out;
 
         SseReader reader(sink);
         bool timedOut = false;

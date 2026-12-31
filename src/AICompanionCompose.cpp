@@ -1453,6 +1453,28 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
                 twice.insert(row);
     }
 
+    // A row that a later one begins with, word for word ("[npc] sells [item], 1000g." and the same with "You have
+    // 806g: not enough for it."), is that later row told in part: the whole of it is shown in the first one's place.
+    std::map<std::size_t, std::size_t> fuller;
+    for (auto at = sequence.begin(); at != sequence.end(); ++at)
+    {
+        std::string const& part = *rows.Find(*at);
+        if (twice.count(*at) || sentRows.count(*at) || part.empty() || part.back() != '.')
+            continue;
+
+        auto const whole = std::find_if(at + 1, sequence.end(), [&](std::size_t row)
+        {
+            std::string const& text = *rows.Find(row);
+            return !twice.count(row) && !sentRows.count(row) && text.size() > part.size() + 1
+                && text.compare(0, part.size(), part) == 0 && text[part.size()] == ' ';
+        });
+        if (whole != sequence.end())
+        {
+            fuller[*at] = *whole;
+            twice.insert(*whole);
+        }
+    }
+
     // With no entry named by either, the first shown one that has more to say is the one shown in full. What
     // the player was sent already stands as it was sent.
     if (!pick)
@@ -1476,9 +1498,11 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             continue;
         }
 
-        std::string text = *rows.Find(row);
-        if (row == pick)
-            text += rows.MoreOf(row);
+        auto const told = fuller.find(row);
+        std::size_t const source = told == fuller.end() ? row : told->second;
+        std::string text = *rows.Find(source);
+        if (source == pick)
+            text += rows.MoreOf(source);
 
         if (auto const how = wanted.find(row); how != wanted.end() && !how->second.Note.empty())
         {
@@ -2623,6 +2647,17 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         twice += Entry(same, "- c", "minimum level 80  [[bad:too low]]");
         same.EndLookup(twice, true);
         expect(brief("R1\nR2\nR3\n", same) == "R1 R2", "a text two rows share is shown once");
+
+        RowBook priced;
+        priced.BeginLookup("explain item", "{}");
+        priced.Add("[[npc:9]] sells [[item:1]], [[money:100]].", RowKind::Verdict);
+        std::string sold = Entry(priced, "- bag", "[[item:1]] is a bag.");
+        sold += Entry(priced, "- price", "[[npc:9]] sells [[item:1]], [[money:100]]. You have [[money:5]].");
+        priced.EndLookup(sold, true);
+        ComposedAnswer const once = ComposeAnswer("R1\nR2\nR3\n", priced, {}, hooks);
+        expect(Brief(once) == "R1 R2" && once.Lines[0].Text.find("You have") != std::string::npos
+            && brief("R1\nR2\n", priced) == "R1 R2",
+            "of two rows of which one begins with the other the longer is shown, in the place of the first");
 
         RowBook log;
         log.BeginLookup("find quests", "{}");

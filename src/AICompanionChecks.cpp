@@ -249,6 +249,57 @@ std::string RejectedParameter(std::string_view errorBody)
     return {};
 }
 
+nlohmann::json PrimerRequest(nlohmann::json request)
+{
+    nlohmann::json start = std::move(request["messages"][0]);
+    request["messages"] = nlohmann::json::array({ std::move(start), { { "role", "user" }, { "content", "." } } });
+    request["max_tokens"] = 1;
+    // No part of the prompt, and one token is no whole call where a call is required.
+    request.erase("tool_choice");
+    return request;
+}
+
+PrimerGate::Time::duration PrimerGate::Begin(Time now)
+{
+    return _questions++ || _ended == Time{} ? Time::duration::zero() : now - _ended;
+}
+
+bool PrimerGate::Claim(bool wants, bool same)
+{
+    // Right behind a primer of the same start another one has nothing to add.
+    bool const send = wants && !_sending && (_asked || !_worked || !same);
+    _asked = true;
+    _sending = _sending || send;
+    return send;
+}
+
+void PrimerGate::End(Time now, bool failed)
+{
+    --_questions;
+    _ended = now;
+    _failed = failed;
+}
+
+std::optional<PrimerGate::Time> PrimerGate::Due(bool queued, std::chrono::seconds idle) const
+{
+    if (queued || _questions || _sending || !_asked || _failed || idle == std::chrono::seconds::zero())
+        return std::nullopt;
+
+    return _ended + idle;
+}
+
+void PrimerGate::SendIdle()
+{
+    _sending = true;
+    _asked = false;
+}
+
+void PrimerGate::Sent(bool worked)
+{
+    _sending = false;
+    _worked = worked;
+}
+
 std::string ArgumentProblem(nlohmann::json const& parameters, nlohmann::json const& arguments)
 {
     if (!arguments.is_object())
@@ -2214,6 +2265,12 @@ void RowBook::NoteNearest()
         _lookups[_openLookup - 1].Nearest = true;
 }
 
+void RowBook::NoteReadFirst(std::size_t entries)
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].ReadFirst = entries;
+}
+
 std::string RowBook::EndLookup(std::string result, bool usable)
 {
     if (!_openLookup)
@@ -2704,11 +2761,15 @@ nlohmann::json RowBook::Meta() const
 
     nlohmann::json lookups = nlohmann::json::array();
     for (Lookup const& lookup : _lookups)
+    {
         lookups.push_back({ { "kind", lookup.Kind }, { "arguments", lookup.Arguments }, { "usable", lookup.Usable },
             { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows }, { "subject", lookup.Subject },
             { "scored", lookup.Scored }, { "nearest", lookup.Nearest },
             { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
+        if (lookup.ReadFirst)
+            lookups.back()["read_first"] = *lookup.ReadFirst;
+    }
 
     nlohmann::json lists = nlohmann::json::array();
     for (List const& list : _lists)
@@ -2834,6 +2895,8 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
 
             lookup.Scored = flag(entry, "scored", false);
             lookup.Nearest = flag(entry, "nearest", false);
+            if (field(entry, "read_first"))
+                lookup.ReadFirst = number(entry, "read_first");
 
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {
@@ -3577,66 +3640,136 @@ std::string NamedPlaces(std::string const& row)
     return out;
 }
 
-// How a list KeepTopRows cut is given to a model that writes the whole answer itself.
+// How a result KeepTopRows cut is given to a model that writes the whole answer itself.
 struct ListRead
 {
-    bool        Single = false;    // the result is one list, not sections
-    bool        Nearest = false;   // it holds the nearest few of many (RowBook::NoteNearest)
-    bool        PicksOnly = false; // the entries that have a row are given, the ones behind them are not
-    std::size_t LastPick = 0;      // where the line of the last of those begins
+    bool                  Single = false;    // the result is one list, not sections
+    bool                  Nearest = false;   // it holds the nearest few of many (RowBook::NoteNearest)
+    bool                  PicksOnly = false; // no list of it is given further than its last entry with a row
+    std::set<std::size_t> Unread;            // where the lines begin that are left out
+    std::size_t           UnreadEntries = 0; // how many of those are entries
+    std::size_t           Plain = 0;         // the entries without a row that a list cut so holds all the same
 };
 
-// The most entries a cut list may have for the model to read those without a row too. In 475 recorded answers the
-// lists of up to 21 (flight points, the quests of a zone) were retold well; of 26 to 46 creatures or quests every
-// one was given a line, and no such answer was good.
+// The most entries a cut list, or a section of a result, may have for the model to read those without a row too. In
+// 475 recorded answers the lists of up to 21 (flight points, the quests of a zone, the herbs and ores of one) were
+// retold well; of 26 to 46 creatures or quests every one was given a line, and no such answer was good.
 constexpr std::size_t MaxWholeListRead = 24;
 
-ListRead ReadList(std::string_view result, RowBook const& rows)
+std::size_t ThingIdLength(std::string_view text, std::size_t at);
+bool HoldsName(std::string_view text, std::vector<std::string> const& linked, std::string const& name,
+    std::string_view results = {});
+
+// `named`: whether the question names something a line links. Such an entry is read, however far down it stands.
+ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bool(std::string_view line)> const& named)
 {
     ListRead read;
     std::size_t const note = result.find(CutNote);
     if (note == std::string_view::npos)
         return read;
 
-    std::vector<std::size_t> picks;
-    std::size_t behind = 0; // the lines of entries behind the last pick
-    for (std::size_t start = 0; start < note;)
+    struct Section
     {
-        std::size_t const end = std::min(result.find('\n', start), result.size());
-        std::string_view const line = result.substr(start, end - start);
+        std::vector<std::size_t> Picks;  // the rows of its entries
+        std::vector<std::size_t> Behind; // where the lines of the entries behind the last of those begin
+    };
+    std::vector<Section> sections(1);
+    std::vector<std::size_t> entries; // where each entry of the result begins
+    bool const ranked = result.substr(note, result.find('\n', note) - note).find("they rank lower")
+        != std::string_view::npos;
+    auto const lineAt = [result](std::size_t start)
+        { return result.substr(start, std::min(result.find('\n', start), result.size()) - start); };
+    for (std::size_t start = 0; start < note; start += lineAt(start).size() + 1)
+    {
+        std::string_view const line = Trimmed(lineAt(start));
         std::size_t const tag = line.rfind(RowTag);
         std::size_t number = 0;
         std::size_t length = 0;
         if (tag != std::string_view::npos && !IsVerdictLine(line)
             && ReadHandle(line.substr(tag + RowTag.size()), number, length))
         {
-            picks.push_back(number);
-            read.LastPick = start;
-            behind = 0;
+            sections.back().Picks.push_back(number);
+            sections.back().Behind.clear();
+            entries.push_back(start);
         }
-        else if (StartsWith(Trimmed(line), "- "))
-            ++behind;
-
-        start = end + 1;
+        // Sections as KeepTopRows reads them. It ranks one list only, whatever headings stand in that.
+        else if (!ranked && tag == std::string_view::npos && line.ends_with(':'))
+            sections.emplace_back();
+        else if (StartsWith(line, "- "))
+        {
+            sections.back().Behind.push_back(start);
+            entries.push_back(start);
+        }
     }
 
-    if (picks.empty())
+    auto const first = std::find_if(sections.begin(), sections.end(),
+        [](Section const& section) { return !section.Picks.empty(); });
+    if (first == sections.end())
         return read;
 
+    // What the server counted of a section: the lists it noted, and the entries those hide.
+    auto const countOf = [&rows](Section const& section, std::size_t& lists)
+    {
+        std::size_t hidden = 0;
+        for (RowBook::Cut const& cut : rows.Cuts())
+            if (std::find_first_of(cut.Kept.begin(), cut.Kept.end(), section.Picks.begin(), section.Picks.end())
+                != cut.Kept.end())
+            {
+                ++lists;
+                hidden += cut.Hidden;
+            }
+
+        return hidden;
+    };
     std::size_t lists = 0;
-    std::size_t counted = 0;
-    for (RowBook::Cut const& cut : rows.Cuts())
-        if (std::find_first_of(cut.Kept.begin(), cut.Kept.end(), picks.begin(), picks.end()) != cut.Kept.end())
+    countOf(*first, lists);
+    std::size_t const number = rows.LookupOf(first->Picks.front());
+    RowBook::Lookup const* const lookup = number && number <= rows.Lookups().size() ? &rows.Lookups()[number - 1]
+                                                                                   : nullptr;
+    read.Single = lists <= 1 && ranked;
+    read.Nearest = read.Single && lookup && lookup->Nearest;
+    // A list that says it is the whole answer, or was asked for whole, is read whole.
+    if (SaysWhole(result) || (ranked && !read.Single))
+        return read;
+
+    bool const inTurn = lookup && lookup->ReadFirst;
+    // Behind here a list in turn is read by its rows.
+    std::size_t const later = !inTurn ? 0 : *lookup->ReadFirst < entries.size() ? entries[*lookup->ReadFirst] : note;
+    bool cut = false;
+    bool whole = false; // a list that goes on behind its picks is given whole
+    for (Section const& section : sections)
+    {
+        std::size_t noted = 0;
+        std::size_t const size = section.Picks.size() + std::max(countOf(section, noted), section.Behind.size());
+        if (section.Picks.empty() || (!read.Nearest && !inTurn && size <= MaxWholeListRead))
         {
-            ++lists;
-            counted += cut.Hidden;
+            whole = whole || !section.Behind.empty();
+            continue;
         }
 
-    std::string_view const rest = result.substr(note, result.find('\n', note) - note);
-    std::size_t const lookup = rows.LookupOf(picks.front());
-    read.Single = lists <= 1 && rest.find("they rank lower") != std::string_view::npos;
-    read.Nearest = read.Single && lookup && lookup <= rows.Lookups().size() && rows.Lookups()[lookup - 1].Nearest;
-    read.PicksOnly = read.Nearest || (read.Single && picks.size() + std::max(counted, behind) > MaxWholeListRead);
+        cut = true;
+        // The entries the question names. When those make a long list again, it names what the list is about (the
+        // worn item every line is compared with), and no entry of it.
+        std::set<std::size_t> asked;
+        for (std::size_t const start : section.Behind)
+            if (!read.Nearest && named && named(lineAt(start)))
+                asked.insert(start);
+
+        if (section.Picks.size() + asked.size() > MaxWholeListRead)
+            asked.clear();
+
+        for (std::size_t const start : section.Behind)
+            if (start < later || asked.contains(start))
+                ++read.Plain;
+            else
+            {
+                read.Unread.insert(start);
+                // (The line that says how many the lookup did not write is no entry.)
+                read.UnreadEntries += StartsWith(Trimmed(lineAt(start)), "- (") ? 0 : 1;
+            }
+    }
+
+    read.PicksOnly = cut && !whole;
     return read;
 }
 
@@ -3657,7 +3790,7 @@ std::string CountNote(std::string const& note, std::size_t picked, std::size_t c
     std::string const rest = " How many more there are than you give, the server writes under your answer: do not "
                              "write that number.)";
     if (read.PicksOnly)
-        return (counted ? total + "the " : std::string("(The ")) + std::to_string(picked)
+        return (counted ? total + "the " : std::string("(The ")) + std::to_string(picked + read.Plain)
             + " above are the server's picks for the player and all that the answer lists."
             + (counted ? rest : std::string(" The others rank lower: write no number of them.)"));
 
@@ -3679,15 +3812,17 @@ std::string CountNote(std::string const& note, std::size_t picked, std::size_t c
     };
 
     std::size_t const plainLines = numberBefore(note.find(CutNote));
+    std::size_t const given = plainLines - std::min(plainLines, read.UnreadEntries);
     std::size_t const unlisted = note.find(UnlistedNote) == std::string::npos ? 0
                                                                               : numberBefore(note.find(UnlistedNote));
     std::size_t const more = counted ? counted : plainLines + unlisted;
     // A plain line past the count is an entry of another kind, which a lookup lists behind the ones it counts.
-    std::size_t const above = std::min(plainLines, more);
+    std::size_t const above = std::min(given, more);
     return "(Counted by the server: " + std::to_string(picked + more) + " entries in all; "
         + std::to_string(picked) + " of them open with the server's line for the player, " + std::to_string(above)
         + " more are plain lines" + (note.find("they rank lower") != std::string::npos ? ", which rank lower" : "")
-        + (more > above ? ", and " + std::to_string(more - above) + " are not listed here" : std::string()) + ".)";
+        + (more > above ? ", and " + std::to_string(more - above) + " are not listed here" : std::string()) + "."
+        + (read.Unread.empty() ? std::string(")") : rest);
 }
 
 // The row of an entry in front of the entry's own line: "<the row in plain words>. Also: <the line>". The
@@ -3720,9 +3855,22 @@ std::string WithRowWords(std::string const& line, std::string const& shows)
 }
 
 std::string CodelessView(std::string_view result, RowBook const* rows,
-    std::function<std::string(std::string const& row)> const& plain)
+    std::function<std::string(std::string const& row)> const& plain, std::string_view question,
+    LinkNameOf const& nameOf)
 {
-    ListRead const read = rows ? ReadList(result, *rows) : ListRead();
+    // Whether the question holds the name of a thing that a line links: the game's names, no other word is read.
+    std::string const asked = Lowered(question);
+    auto const named = [&asked, &nameOf](std::string_view line)
+    {
+        std::string const linked = WrapBareIds(std::string(line));
+        for (std::size_t at = linked.find("[["); nameOf && at != std::string::npos; at = linked.find("[[", at + 2))
+            if (std::size_t const length = ThingIdLength(linked, at + 2);
+                length && HoldsName(asked, {}, Lowered(nameOf(std::string_view(linked).substr(at + 2, length)))))
+                return true;
+
+        return false;
+    };
+    ListRead const read = rows ? ReadList(result, *rows, named) : ListRead();
     // The row an entry's line carries the code of: as the readers before it, the last code on the line.
     auto const rowOf = [rows](std::string_view line, std::size_t& number) -> std::string const*
     {
@@ -3740,9 +3888,9 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
         std::string line(result.substr(start, end - start));
         bool const lineBreak = end < result.size();
         // An entry behind the picks of a long list, or the line that says how many the lookup did not write.
-        bool const pastPicks = read.PicksOnly && start > read.LastPick && StartsWith(Trimmed(line), "- ");
+        bool const unread = read.Unread.contains(start);
         start = end + 1;
-        if (pastPicks)
+        if (unread)
             continue;
 
         // Beside the rows' words the note stays, as the server's count: the model then need not count entries.
@@ -4822,7 +4970,7 @@ std::vector<CountedList> CountedLists(std::string_view results, RowBook const& r
     }
 
     // What two sections of a lookup both hold (an item that several bosses drop) does not tell which of them an
-    // answer shows: no section of that lookup is counted.
+    // answer shows: the sections of that lookup are counted as one list.
     std::map<std::pair<std::size_t, std::string>, std::size_t> sectionOf; // by lookup and link
     std::set<std::size_t> shared;
     for (auto const& [cut, list] : byCut)
@@ -4832,9 +4980,24 @@ std::vector<CountedList> CountedLists(std::string_view results, RowBook const& r
                 shared.insert(cut.first);
 
     std::vector<CountedList> lists;
+    std::map<std::size_t, std::size_t> together; // by lookup: where its one list stands in `lists`
     for (auto& [cut, list] : byCut)
-        if (!shared.count(cut.first))
+    {
+        auto const known = shared.count(cut.first) ? together.try_emplace(cut.first, lists.size())
+                                                   : std::pair(together.end(), true);
+        if (known.second)
+        {
             lists.push_back(std::move(list));
+            continue;
+        }
+
+        CountedList& all = lists[known.first->second];
+        auto const plain = list.Entries.begin() + static_cast<std::ptrdiff_t>(list.Picks);
+        all.Entries.insert(all.Entries.begin() + static_cast<std::ptrdiff_t>(all.Picks), list.Entries.begin(), plain);
+        all.Entries.insert(all.Entries.end(), plain, list.Entries.end());
+        all.Picks += list.Picks;
+        all.Total += list.Total;
+    }
 
     return lists;
 }
@@ -4873,10 +5036,51 @@ std::vector<std::string> LinkedNames(std::string_view text, LinkNameOf const& na
     return names;
 }
 
+// A name as an answer writes it: as it is, in the plural that is no "s" more ("Dire Wolves", "Harpies", "Sea
+// Witches", "Watchmen"), and without the comma it holds ("Waste Not Want Not").
+std::vector<std::string> NameForms(std::string const& name)
+{
+    std::vector<std::string> forms = { name };
+    auto const ending = [&name, &forms](std::size_t off, char const* on)
+        { forms.push_back(name.substr(0, name.size() - off) + on); };
+    if (name.ends_with("man"))
+        ending(2, "en");
+    else if (name.ends_with("f"))
+        ending(1, "ves");
+    else if (name.ends_with("y"))
+        ending(1, "ies");
+    else if (name.ends_with("s") || name.ends_with("x") || name.ends_with("ch") || name.ends_with("sh"))
+        ending(0, "es");
+
+    if (name.find(',') != std::string::npos)
+    {
+        forms.push_back(name);
+        std::erase(forms.back(), ',');
+    }
+
+    return forms;
+}
+
+// Whether the word in front of `at` ends the name of a place: a lookup's text has that in round brackets behind its
+// zone ("Zangarmarsh (Telredor)"). The name behind it is then one of its own ("at Telredor The Dead Mire").
+bool FollowsPlace(std::string_view text, std::size_t at, std::string_view results)
+{
+    if (at < 2 || text[at - 1] != ' ')
+        return false;
+
+    std::size_t start = at - 1;
+    while (start && (IsWord(text[start - 1]) || text[start - 1] == '\'' || text[start - 1] == '-'))
+        --start;
+
+    return start + 1 < at
+        && results.find(std::string(text.substr(start, at - 1 - start)) + ")") != std::string_view::npos;
+}
+
 // Whether a text names a thing without its link: in plain words (a short name, or a quest called as a place is,
 // gets none), or by the link of another thing of that name (the item a quest asks for, or the place). `linked`:
-// what the links of the text show.
-bool HoldsName(std::string_view text, std::vector<std::string> const& linked, std::string const& name)
+// what the links of the text show. `results`: the texts of the lookups, for the places in them.
+bool HoldsName(std::string_view text, std::vector<std::string> const& linked, std::string const& name,
+    std::string_view results)
 {
     if (name.empty())
         return false;
@@ -4885,6 +5089,7 @@ bool HoldsName(std::string_view text, std::vector<std::string> const& linked, st
             [&name](std::string const& other) { return other == name || other + "s" == name; }))
         return true;
 
+    std::vector<std::string> const forms = NameForms(name);
     for (std::size_t at = 0; at < text.size(); ++at)
     {
         if (std::size_t const close = text.compare(at, 2, "[[") == 0 ? MarkerEnd(text, at) : std::string_view::npos;
@@ -4894,12 +5099,19 @@ bool HoldsName(std::string_view text, std::vector<std::string> const& linked, st
             continue;
         }
 
+        if (at && IsWord(text[at - 1]))
+            continue;
+
         // Not a part of a longer name, at either end.
-        std::size_t const length = at && IsWord(text[at - 1]) ? 0 : NameLengthAt(text, at, name, true);
-        std::size_t const next = at + length + 1;
-        if (length && !IsTailOfLongerName(text, at)
-            && !(next < text.size() && text[next - 1] == ' ' && std::isupper(static_cast<unsigned char>(text[next]))))
-            return true;
+        for (std::string const& form : forms)
+        {
+            std::size_t const length = NameLengthAt(text, at, form, true);
+            std::size_t const next = at + length + 1;
+            if (length && (!IsTailOfLongerName(text, at) || FollowsPlace(text, at, results))
+                && !(next < text.size() && text[next - 1] == ' '
+                    && std::isupper(static_cast<unsigned char>(text[next]))))
+                return true;
+        }
     }
 
     return false;
@@ -4995,20 +5207,39 @@ ListCounts CountLists(std::string_view shown, std::string_view results, RowBook 
         std::size_t named = 0;
         std::size_t last = 0;
         bool own = false; // it holds a named entry that no list before it holds
+        // The part that names each entry last, by its link or its name. A part names one entry of a name: of two
+        // quests that are called alike an answer names both where it writes the name twice.
+        std::vector<std::size_t> namedIn(list.Entries.size(), parts.size());
+        std::set<std::pair<std::string, std::size_t>> taken; // by name and part
+        for (bool const linked : { true, false })
+            for (std::size_t i = 0; i < list.Entries.size(); ++i)
+            {
+                std::vector<std::string> const& links = list.Entries[i];
+                auto const holdsLink = [&links](Part const& part) { return HoldsLink(part.Text, links); };
+                if (std::any_of(parts.begin(), parts.end(), holdsLink) != linked)
+                    continue;
+
+                std::string const name = nameOf && !links.empty() && ThingIdLength(links.front(), 2)
+                    ? nameOf(std::string_view(links.front()).substr(2)) : std::string();
+                for (std::size_t part = parts.size(); part-- > 0 && namedIn[i] == parts.size();)
+                    if (holdsLink(parts[part]) || (!taken.contains({ name, part })
+                            && HoldsName(parts[part].Text, parts[part].Linked, name, results)))
+                    {
+                        namedIn[i] = part;
+                        taken.emplace(name, part);
+                    }
+            }
+
         for (std::size_t i = 0; i < list.Entries.size(); ++i)
         {
             std::vector<std::string> const& links = list.Entries[i];
-            std::string const name = nameOf && !links.empty() && ThingIdLength(links.front(), 2)
-                ? nameOf(std::string_view(links.front()).substr(2)) : std::string();
-            auto const holds = std::find_if(parts.rbegin(), parts.rend(), [&](Part const& part)
-                { return HoldsLink(part.Text, links) || HoldsName(part.Text, part.Linked, name); });
-            if (holds == parts.rend())
+            if (namedIn[i] == parts.size())
                 continue;
 
             ++named;
             own = (!links.empty() && counted.insert(links.front()).second) || own;
             picks += i < list.Picks ? 1 : 0;
-            last = std::max(last, static_cast<std::size_t>(parts.rend() - holds) - 1);
+            last = std::max(last, namedIn[i]);
         }
 
         // One or two entries are a pick, not a list, as in a row answer (RowBook::CountsBehind). A list asked for
@@ -5152,6 +5383,81 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "an authentication error rejects no field");
     expect(RejectedParameter("max_tokens is too large: 9000 exceeds the limit").empty(),
         "a value that is merely too large is not an unsupported field");
+
+    // Priming the model server's prompt cache: what is sent, and when.
+    {
+        nlohmann::json const question = nlohmann::json::parse(R"({"model":"m","stream":true,"max_tokens":700,)"
+            R"("temperature":0.5,"chat_template_kwargs":{"enable_thinking":true},"tool_choice":"required",)"
+            R"("tools":[{"type":"function","function":{"name":"find"}}],"messages":[)"
+            R"({"role":"system","content":"rules"},{"role":"user","content":"earlier"},)"
+            R"({"role":"assistant","content":"answer"},{"role":"user","content":"state and question"}]})");
+        nlohmann::json const primer = PrimerRequest(question);
+        bool same = primer.size() + 1 == question.size() && !primer.contains("tool_choice");
+        for (auto const& [name, value] : primer.items())
+            same = same && (name == "messages" || name == "max_tokens" || value.dump() == question[name].dump());
+
+        // The messages as they are sent: the same bytes up to where the text of the first user turn begins.
+        std::string const sent = primer["messages"].dump();
+        std::size_t const start = sent.find("\".\"");
+        expect(same && primer["max_tokens"] == 1 && primer["messages"].size() == 2 && start != std::string::npos
+            && sent.substr(0, start + 1) == question["messages"].dump().substr(0, start + 1),
+            "the primer is the start of the question's own request, byte for byte");
+
+        using std::chrono::seconds;
+        PrimerGate::Time const at{ seconds(1000) };
+        PrimerGate gate;
+        expect(!gate.Due(false, seconds(2)), "no primer in idle time before anything was asked");
+        expect(gate.Begin(at) == seconds(0) && !gate.Claim(false, false) && !gate.Due(false, seconds(2)),
+            "no primer while a question is answered");
+        gate.End(at + seconds(5), false);
+        expect(gate.Due(false, seconds(2)) == at + seconds(7), "the primer is due a while after the answer");
+        expect(!gate.Due(true, seconds(2)) && !gate.Due(false, seconds(0)),
+            "no primer while a question is queued, and none when it is switched off");
+        gate.SendIdle();
+        expect(gate.Sending() && !gate.Due(false, seconds(2)) && !gate.Claim(true, true),
+            "one primer at a time: a question that comes meanwhile sends none of its own");
+
+        PrimerGate idle;
+        idle.Begin(at);
+        idle.Claim(false, false);
+        idle.End(at, false);
+        idle.SendIdle();
+        idle.Sent(true);
+        expect(!idle.Sending() && !idle.Due(false, seconds(2)), "a primer is not repeated while nothing is asked");
+        expect(idle.Begin(at + seconds(60)) == seconds(60) && !idle.Claim(true, true),
+            "a question behind a primer of its start sends none, however long after it");
+        idle.Begin(at + seconds(61));
+        idle.End(at + seconds(62), false);
+        expect(!idle.Due(false, seconds(2)), "another question is still being answered");
+        idle.End(at + seconds(70), false);
+        expect(idle.Due(false, seconds(2)) == at + seconds(72), "the time runs from the end of the last question");
+        idle.Begin(at + seconds(71));
+        idle.End(at + seconds(71), false);
+        expect(idle.Due(false, seconds(2)) == at + seconds(73), "a question dropped unasked leaves the primer due");
+
+        PrimerGate own;
+        own.Begin(at);
+        expect(own.Claim(true, false) && own.Sending(), "a question sends its own primer when asked to");
+        own.Begin(at);
+        expect(!own.Claim(true, true), "a second question does not while the first one's runs");
+        own.Sent(true);
+        own.Begin(at);
+        expect(own.Claim(true, true), "a later question primes again once others have asked");
+        own.Sent(true);
+        own.End(at, false);
+        own.End(at, false);
+        own.End(at, true);
+        expect(!own.Due(false, seconds(2)), "no primer after the model server failed a question");
+
+        PrimerGate failed;
+        failed.Begin(at);
+        failed.Claim(false, false);
+        failed.End(at, false);
+        failed.SendIdle();
+        failed.Sent(false);
+        failed.Begin(at);
+        expect(failed.Claim(true, true), "a primer that failed primed nothing");
+    }
 
     nlohmann::json const schema = nlohmann::json::parse(R"({"type":"object","properties":{)"
         R"("zone":{"type":"string"},"level":{"type":"integer"},"all":{"type":"boolean"},)"
@@ -5815,6 +6121,19 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                     && CountLists(four + "\n\nThe Great Roc and Rocs Egg are far off.", text, book, text, nameOf).Lines
                         == std::vector<std::string>{ "(14 more not shown)" },
                 "an entry named without its link counts as named, a longer name that holds its name does not");
+            LinkNameOf const alike = [](std::string_view target)
+            {
+                return std::string(target == "npc:4" || target == "npc:5" ? "Sentry" : target == "npc:6" ? "Dire Wolf"
+                    : target == "npc:7" ? "Slay, Not Spare" : target);
+            };
+            auto const leftOf = [&](std::string const& closing, std::string const& places = {})
+                { return CountLists(four + closing, places + text, book, text, alike).Left; };
+            expect(leftOf("") == 14 && leftOf("\n\nAnother [[npc:4]] is here.") == 13,
+                "of two entries of one name an answer names both only where it writes the name twice");
+            expect(leftOf("\n\nDire Wolves are far off, and so is Slay Not Spare.") == 12
+                    && leftOf("\n\nAt Honor Hold Dire Wolves are seen.") == 14
+                    && leftOf("\n\nAt Honor Hold Dire Wolves are seen.", "- Hellfire Peninsula (Honor Hold)\n") == 13,
+                "a name counts in its plural, without its comma, and behind the name of a place");
             std::string const pick = "[[npc:1]] is near.\n\nThere are 34 more.";
             expect(CountLists(pick, text, book, text).Text == pick,
                 "one entry of a list is a pick: nothing is counted and nothing held against it");
@@ -5855,8 +6174,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                     text).Lines;
             };
             expect(linesOf(21) == std::vector<std::string>{ "(4 more not shown)", "(6 more not shown)" }
-                && linesOf(8).empty(),
-                "each section has its count, unless two of them hold the same entry");
+                && linesOf(8) == std::vector<std::string>{ "(9 more not shown)" },
+                "each section has its count, unless two of them hold the same entry: then all have one");
         }
 
         // What is held back while a line is still being written.
@@ -6014,6 +6333,65 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 && readOf(14, 0, false, true).find("item:7") == std::string::npos
                 && readOf(14, 0, false, true).find("14") == std::string::npos,
                 "of the nearest few the model reads those alone, and no number of the lines there were");
+        }
+        {
+            // A result in two sections of `first` and `second` entries; `due`: of a quest log, how many are ready.
+            auto const readOf = [&plain](int first, int second, int due, std::string const& asked = {},
+                std::string const& question = {})
+            {
+                RowBook cut;
+                cut.BeginLookup("find quests", "{}");
+                std::string text = "Ready to hand in:\n";
+                for (int i = 1; i <= first + second; ++i)
+                    text += (i == first + 1 ? "Still in progress:\n- quest:" : "- quest:") + std::to_string(i)
+                        + cut.Add("[[quest:" + std::to_string(i) + "]]") + "\n";
+
+                if (due >= 0)
+                    cut.NoteReadFirst(static_cast<std::size_t>(due));
+
+                text = cut.EndLookup(KeepTopRows(text, 6, cut) + asked, true);
+                LinkNameOf const nameOf = [](std::string_view target)
+                    { return target == "quest:15" ? std::string("Triage") : std::string(target); };
+                std::string const read = CodelessView(text, &cut, plain, question, nameOf);
+                // A recorded question is read the same.
+                RowBook again;
+                again.Load(cut.All());
+                again.LoadMeta(cut.Meta());
+                return CodelessView(text, &again, plain, question, nameOf) == read ? read : std::string();
+            };
+            std::string const parts = readOf(9, 30, -1);
+            expect(parts.find("- quest:9\nStill in progress:\n- [quest:10].") != std::string::npos
+                && parts.find("- [quest:15]. Also: quest:15\n(Counted by the server: 39 entries in all; 12 of them "
+                              "open with the server's line for the player, 3 more are plain lines, and 24 are not "
+                              "listed here. How many more") != std::string::npos,
+                "of a result in sections only the long ones are read by their picks");
+            std::string const log = readOf(8, 10, 8);
+            expect(log.find("- quest:7\n- quest:8\nStill in progress:\n") != std::string::npos
+                && log.find("- [quest:14]. Also: quest:14\n(Counted by the server: 18 entries in all; the 14 above are")
+                    != std::string::npos,
+                "of a quest log every quest to hand in is read, and of the others those with a row");
+            expect(readOf(8, 10, 8, {}, "where do i go for triage?").find("- [quest:14]. Also: quest:14\n- quest:15\n("
+                                                                          "Counted by the server: 18 entries in all; "
+                                                                          "the 15 above are") != std::string::npos,
+                "an entry the question names is read wherever it stands");
+            expect(readOf(8, 10, 8, std::string("These entries are the whole list: ") + WholeInOrder + ".\n")
+                        .find("- quest:18\n") != std::string::npos,
+                "a list that is called whole is read whole");
+        }
+        {
+            RowBook cut;
+            cut.BeginLookup("find items", "{}");
+            std::string text;
+            for (int i = 1; i <= 30; ++i)
+                text += "- item:" + std::to_string(i) + " against item:99"
+                    + cut.Add("[[item:" + std::to_string(i) + "]]") + "\n";
+
+            text = cut.EndLookup(KeepTopRows(text, 6, cut), true);
+            std::string const read = CodelessView(text, &cut, plain, "what beats my umbral wand?",
+                [](std::string_view target) { return std::string(target == "item:99" ? "Umbral Wand" : target); });
+            expect(read.find("- [item:6]. Also: item:6 against item:99\n(Counted by the server: 30 entries in all; the "
+                             "6 above are") != std::string::npos,
+                "a name on every line of a long list is no entry of it");
         }
     }
 

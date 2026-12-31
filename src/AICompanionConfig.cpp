@@ -57,6 +57,7 @@ void LoadConfig()
     c.thinkingFirstCallOnly = sConfigMgr->GetOption<bool>("AICompanion.ThinkingFirstCallOnly", false);
     c.thinkingTokens  = sConfigMgr->GetOption<uint32>("AICompanion.ThinkingTokens", 1500);
     c.primeCache      = sConfigMgr->GetOption<bool>("AICompanion.PrimeCache", false);
+    c.primeIdleSeconds = sConfigMgr->GetOption<uint32>("AICompanion.PrimeCacheIdleSeconds", 0);
     c.workers         = sConfigMgr->GetOption<uint32>("AICompanion.Workers", 2);
     c.maxQueue        = sConfigMgr->GetOption<uint32>("AICompanion.MaxQueue", 8);
     c.flushIntervalMs = sConfigMgr->GetOption<uint32>("AICompanion.FlushIntervalMs", 200);
@@ -84,6 +85,7 @@ void LoadConfig()
     c.deadlineSeconds = std::clamp<uint32_t>(c.deadlineSeconds, 10, 3600);
     c.retries         = std::min<uint32_t>(c.retries, 5);
     c.thinkingTokens  = std::min<uint32_t>(c.thinkingTokens, 16000);
+    c.primeIdleSeconds = std::min<uint32_t>(c.primeIdleSeconds, 3600);
     c.workers         = std::clamp<uint32_t>(c.workers, 1, 16);
     c.flushIntervalMs = std::clamp<uint32_t>(c.flushIntervalMs, 50, 2000);
     c.historyTurns    = std::min<uint32_t>(c.historyTurns, 50);

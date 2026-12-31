@@ -6,6 +6,7 @@
 #include "AICompanionConfig.h"
 
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -27,6 +28,10 @@ struct StreamSink
     bool        Hold = false;
     std::string Held;
     std::atomic<bool> Cancel{ false };
+
+    // Set while a request is open: closes its connection. Cancel is noticed with the next piece only, and a
+    // server still reading a long prompt sends none for seconds. Guarded by Mutex.
+    std::function<void()> Interrupt;
 };
 
 struct ToolCall
@@ -84,9 +89,9 @@ struct StreamResult
 // stream_options) is dropped or renamed and the request sent again; the
 // correction is remembered for that endpoint and model. Worker threads only.
 // `timeoutSeconds` bounds the silence between two pieces; `totalSeconds` bounds the whole call,
-// however steadily data keeps arriving.
+// however steadily data keeps arriving; `connectSeconds` bounds the wait for the connection.
 StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
-    uint32_t totalSeconds);
+    uint32_t totalSeconds, uint32_t connectSeconds = 10);
 }
 
 #endif

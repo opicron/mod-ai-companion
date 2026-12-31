@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -74,6 +75,8 @@ constexpr std::size_t MaxReasonBytes = 150;
 constexpr uint32 MaxRounds = 6;
 constexpr uint32 MinRoundSeconds = 3; // with less time left than this a model call is not started
 constexpr uint32 MaxRetryPause = 10;  // seconds
+// Of the request that primes the model server's cache: the part of it that a shutdown cannot cut short.
+constexpr uint32 MaxPrimerConnectSeconds = 2;
 constexpr uint32 MaxLookupsPerQuestion = 8;
 constexpr uint32 MaxMissedRounds = 2;  // rounds of lookups finding nothing before the server says so itself
 constexpr double SlowLookupMs = 50.0; // a lookup slower than this is logged as a warning
@@ -212,6 +215,10 @@ struct Job
     double                  PrimerMs = 0.0;
     std::string             PrimerError;
     std::vector<CallTiming> Timings;
+    double                  IdleMs = 0.0;       // how long nothing had been asked before it (PrimerGate::Begin)
+    double                  PrimerWaitMs = 0.0; // how long it waited for a primer that was running
+    nlohmann::json          LastPrimer;         // the last primer sent before its first call, its own or another
+    bool                    ServerFailed = false; // the model server failed its last call
 
     // A question answered with rows gets a second answer, written by the model alone from the same lookups: with
     // AICompanion.EvalAlsoModel a question asked from the console, for its evaluation record only; with
@@ -285,7 +292,7 @@ struct Session
     Clock::time_point LastRequest{};
 };
 
-// Guards Sessions. Lock order: SessionMutex, then QueueMutex, then a job's Sink.Mutex.
+// Guards Sessions. Lock order: SessionMutex, then QueueMutex, then a job's (or the primer's) Sink.Mutex.
 std::mutex SessionMutex;
 std::unordered_map<ObjectGuid, Session> Sessions;
 
@@ -294,6 +301,24 @@ std::condition_variable QueueSignal;
 std::deque<std::shared_ptr<Job>> Queue;
 bool Running = false;
 std::vector<std::thread> Workers;
+
+// What came of a request that primed the model server's cache.
+struct PrimerRun
+{
+    bool              Idle = false; // sent in idle time, not in front of a question
+    CallTiming        Timing;
+    std::string       Error;
+    Clock::time_point Ended{}; // unset until one is over
+};
+
+// All guarded by QueueMutex. PrimerSignal: a question or a primer is over, or the server stops.
+PrimerGate Primers;
+PrimerRun LastPrimer;             // the last one that is over
+nlohmann::json LastPrimerRequest; // what the last one sent, or the one that is running sends
+nlohmann::json NextPrimerRequest; // what the primer of idle time sends: the start of the last question
+StreamSink* PrimerSink = nullptr; // of the primer that is running, for Stop to cut it off
+std::condition_variable PrimerSignal;
+std::thread IdlePrimer;
 
 uint32 Elapsed = 0;
 
@@ -776,6 +801,111 @@ std::string NamedTarget(std::vector<ToolCall> const& calls)
     return {};
 }
 
+// Sends LastPrimerRequest, which the caller has announced as running (PrimerGate).
+PrimerRun SendPrimer(Config const& config, bool idle)
+{
+    StreamSink unseen;
+    unseen.Hold = true;
+    nlohmann::json request;
+    {
+        std::lock_guard<std::mutex> guard(QueueMutex);
+        request = LastPrimerRequest;
+        PrimerSink = &unseen;
+        // Stop has been here already and found nothing to cut off.
+        if (!Running)
+            unseen.Cancel.store(true);
+    }
+
+    Clock::time_point const began = Clock::now();
+    StreamResult primed;
+    try
+    {
+        // As much time as a question's own call gets, which would have to read the same start: a primer that is
+        // cut off while the server still reads has primed nothing.
+        primed = StreamChat(config, std::move(request), unseen, config.timeoutSeconds, config.timeoutSeconds,
+            MaxPrimerConnectSeconds);
+        if (primed.TimedOut)
+            primed.Error = "timed out";
+    }
+    catch (std::exception const& e)
+    {
+        primed.Error = std::string("internal error: ") + e.what();
+    }
+
+    Clock::time_point const ended = Clock::now();
+    PrimerRun run{ idle, { std::chrono::duration<double, std::milli>(ended - began).count(), primed.FirstTokenMs,
+        primed.PromptTokens, primed.CachedTokens, primed.CompletionTokens }, std::move(primed.Error), ended };
+    {
+        std::lock_guard<std::mutex> guard(QueueMutex);
+        PrimerSink = nullptr;
+        LastPrimer = run;
+        Primers.Sent(run.Error.empty());
+    }
+
+    PrimerSignal.notify_all();
+    return run;
+}
+
+// Before the first model call of a question, whose start `primer` holds (PrimerRequest).
+//
+// Some model servers reuse an earlier prompt only when the new one matches it almost to its end (measured
+// on a vLLM build whose cache keeps the tail of each request: every question's first call was computed
+// from nothing, 5.3 s for 8,200 tokens, though its first 7,170 tokens never change). A request that holds
+// only that unchanging start (the tool definitions and the instructions) and asks for one token makes the
+// start the end of a recent request; the first real call then reuses it (1.3 s). It costs a tenth of a
+// second when the server still has it and no more than the first call would have cost when it does not.
+//
+// A question that finds the primer of its start running waits for it: beside it, it would have the same start read
+// a second time (measured: 14 s for 25,000 tokens) on a server with room for about one such prompt, and behind it,
+// it starts warm. Even a primer that has only just begun costs it no more than reading that start itself. A primer
+// of another start (another style, a changed setting) is not worth waiting for: the question goes ahead.
+void PrimeFor(Job& job, Config const& config, nlohmann::json primer)
+{
+    bool send = false;
+    PrimerRun last;
+    {
+        std::unique_lock<std::mutex> lock(QueueMutex);
+        bool const same = LastPrimerRequest == primer;
+        bool const wait = same && Primers.Sending();
+        if (wait)
+        {
+            Clock::time_point const began = Clock::now();
+            // The primer ends by itself (SendPrimer); half of the question's time is kept for its own calls.
+            Clock::time_point const until = began + std::chrono::seconds(config.deadlineSeconds / 2);
+            // Cancel has no signal of its own, so wake up regularly to notice it.
+            while (Primers.Sending() && Running && !job.Sink.Cancel.load() && Clock::now() < until)
+                PrimerSignal.wait_for(lock, std::chrono::milliseconds(100));
+
+            job.PrimerWaitMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+        }
+
+        send = Primers.Claim(config.primeCache && !wait, same);
+        NextPrimerRequest = std::move(primer);
+        if (send)
+            LastPrimerRequest = NextPrimerRequest;
+
+        last = LastPrimer;
+    }
+
+    // Kept for the record of a test question, with or without the debug log: the answer waits for this
+    // request, and one that fails primes nothing.
+    if (send)
+    {
+        last = SendPrimer(config, false);
+        job.PrimerMs = last.Timing.Ms;
+        job.PrimerError = last.Error;
+        if (config.debug)
+            LOG_INFO("module", "mod-ai-companion: primed the model server's cache for {} in {:.2f} s{}", job.Character,
+                job.PrimerMs / 1000.0, job.PrimerError.empty() ? "" : " (failed: " + job.PrimerError + ")");
+    }
+
+    if (last.Ended != Clock::time_point{})
+        job.LastPrimer = { { "idle", last.Idle }, { "ms", last.Timing.Ms },
+                           { "first_token_ms", last.Timing.FirstTokenMs }, { "prompt", last.Timing.PromptTokens },
+                           { "cached", last.Timing.CachedTokens }, { "error", last.Error },
+                           { "ago_ms", std::chrono::duration<double, std::milli>(Clock::now() - last.Ended).count() } };
+}
+
 // The whole conversation with the model for one request: generate, answer any
 // tool calls, generate again, until the model produces a plain answer.
 //
@@ -818,39 +948,6 @@ void RunJob(Job& job)
     uint32 maxTokens = config.maxTokens + (config.thinking ? config.thinkingTokens : 0);
     Clock::time_point const deadline = Clock::now() + std::chrono::seconds(config.deadlineSeconds);
 
-    // Some model servers reuse an earlier prompt only when the new one matches it almost to its end (measured
-    // on a vLLM build whose cache keeps the tail of each request: every question's first call was computed
-    // from nothing, 5.3 s for 8,200 tokens, though its first 7,170 tokens never change). A request that holds
-    // only that unchanging start (the tool definitions and the instructions) and asks for one token makes the
-    // start the end of a recent request; the first real call then reuses it (1.3 s). It costs a tenth of a
-    // second when the server still has it and no more than the first call would have cost when it does not.
-    if (config.primeCache && job.Messages.is_array() && !job.Messages.empty())
-    {
-        nlohmann::json primer = {
-            { "model", config.model },
-            { "messages", nlohmann::json::array({ job.Messages[0], { { "role", "user" }, { "content", "." } } }) },
-            { "stream", true },
-            { "max_tokens", 1 },
-            { "temperature", config.temperature }
-        };
-        if (job.Style.Form && formTools.is_array())
-            primer["tools"] = formTools;
-        else if (tools.is_array())
-            primer["tools"] = tools;
-
-        StreamSink unseen;
-        unseen.Hold = true;
-        Clock::time_point const began = Clock::now();
-        StreamResult const primed = StreamChat(config, primer, unseen, std::min<uint32>(config.timeoutSeconds, 15), 15);
-        // Kept for the record of a test question, with or without the debug log: the answer waits for this
-        // request, and one that fails primes nothing.
-        job.PrimerMs = std::chrono::duration<double, std::milli>(Clock::now() - began).count();
-        job.PrimerError = primed.Error;
-        if (config.debug)
-            LOG_INFO("module", "mod-ai-companion: primed the model server's cache for {} in {:.2f} s{}", job.Character,
-                job.PrimerMs / 1000.0, primed.Error.empty() ? "" : " (failed: " + primed.Error + ")");
-    }
-
     for (uint32 round = 0; round < MaxRounds; ++round)
     {
         bool const lastRound = round + 1 == MaxRounds;
@@ -887,6 +984,11 @@ void RunJob(Job& job)
                 { "content", "(system note: no more lookups are available for this question. Give your final "
                              "answer now from the results above, and say plainly what you could not find.)" } });
 
+        // The request is complete here: the primer is cut from it, not built beside it, so its start cannot differ.
+        // The later calls of a question extend the first one.
+        if (!round && (config.primeCache || config.primeIdleSeconds))
+            PrimeFor(job, config, PrimerRequest(body));
+
         // Until a lookup has returned something usable, a round is kept back until it is over: its
         // text may be an answer from memory, to be checked first, or words said before a lookup,
         // which are not shown. After that the text is passed on as it arrives, line by line.
@@ -916,6 +1018,7 @@ void RunJob(Job& job)
             // to its first output tells the server reading the prompt from the server writing the reply.
             job.Timings.push_back({ std::chrono::duration<double, std::milli>(Clock::now() - began).count(),
                 result.FirstTokenMs, result.PromptTokens, result.CachedTokens, result.CompletionTokens });
+            job.ServerFailed = !result.Error.empty();
             ++job.ModelCalls;
             job.PromptTokens += result.PromptTokens;
             job.CachedTokens += result.CachedTokens;
@@ -1264,6 +1367,54 @@ ModelAnswer WriteModelAnswer(Job& job)
     return answer;
 }
 
+// A worker is through with a question, answered or dropped: the idle time counts from here (see PrimerLoop).
+void QuestionOver(Job const& job)
+{
+    {
+        std::lock_guard<std::mutex> guard(QueueMutex);
+        Primers.End(Clock::now(), job.ServerFailed);
+    }
+
+    PrimerSignal.notify_all();
+}
+
+// AICompanion.PrimeCacheIdleSeconds: when no question follows an answer, the start of the last one is sent on its
+// own, so that the next question, also one minutes later, finds it in the model server's cache. What pushes it out
+// there is the answer before it (the larger, the more often), not time, so once is enough. A thread of its own: it
+// never holds a worker that a question needs.
+void PrimerLoop()
+{
+    std::unique_lock<std::mutex> lock(QueueMutex);
+    while (Running)
+    {
+        Config const config = GetConfig();
+        std::optional<Clock::time_point> const due =
+            Primers.Due(!Queue.empty(), std::chrono::seconds(config.enabled ? config.primeIdleSeconds : 0));
+        if (!due)
+        {
+            PrimerSignal.wait(lock);
+            continue;
+        }
+
+        if (Clock::now() < *due)
+        {
+            PrimerSignal.wait_until(lock, *due);
+            continue;
+        }
+
+        Primers.SendIdle();
+        LastPrimerRequest = NextPrimerRequest;
+        lock.unlock();
+        PrimerRun const run = SendPrimer(config, true);
+        if (config.debug)
+            LOG_INFO("module.aicompanion", "mod-ai-companion: primed the model server's cache in idle time in "
+                "{:.2f} s, {} of {} prompt tokens cached{}", run.Timing.Ms / 1000.0, run.Timing.CachedTokens,
+                run.Timing.PromptTokens, run.Error.empty() ? "" : " (failed: " + run.Error + ")");
+
+        lock.lock();
+    }
+}
+
 void WorkerLoop()
 {
     for (;;)
@@ -1277,11 +1428,15 @@ void WorkerLoop()
 
             job = std::move(Queue.front());
             Queue.pop_front();
+            job->IdleMs = std::chrono::duration<double, std::milli>(Primers.Begin(Clock::now())).count();
         }
 
         job->Dequeued = Clock::now();
         if (job->Sink.Cancel.load())
+        {
+            QuestionOver(*job);
             continue;
+        }
 
         try
         {
@@ -1310,6 +1465,8 @@ void WorkerLoop()
             job->Model = std::move(answer);
             job->ModelDone = true;
         }
+
+        QuestionOver(*job);
     }
 }
 
@@ -1433,16 +1590,20 @@ std::string RecordedResult(Job& job, ToolCall& call)
         nearest != recorded.end() && nearest->is_boolean() && nearest->get<bool>())
         job.Rows.NoteNearest();
 
+    if (auto const first = recorded.find("read_first"); first != recorded.end() && first->is_number_unsigned())
+        job.Rows.NoteReadFirst(first->get<std::size_t>());
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
 // A lookup result as a model reads it that writes the whole answer itself: without row codes, and every entry
 // that has a row as that row in plain words, then the entry's own line. So it reads all a row answer's model
 // reads: what stands only in a row (a trainer's spells, a recipe's reagents) as well. World thread only: a row's
-// links are named from the game's data.
-std::string ProseView(std::string const& result, RowBook const& rows)
+// links are named from the game's data. `question`: an entry it names is read wherever it stands in its list.
+std::string ProseView(std::string const& result, RowBook const& rows, std::string const& question)
 {
-    return CodelessView(result, &rows, [](std::string const& row) { return PlainAnswer(row); });
+    return CodelessView(result, &rows, [](std::string const& row) { return PlainAnswer(row); }, question,
+        ThingNameOf);
 }
 
 // How many entry lines an answer the model writes alone may hold: the lists its lookups call whole, each as far
@@ -1551,7 +1712,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         {
             CollectAnswerLinks(call.Result, job.Rows, job.RowLinks);
             job.ListStale = true;
-            call.Alone = ProseView(call.Result, job.Rows);
+            call.Alone = ProseView(call.Result, job.Rows, job.UserText);
             // A route says how far each of its steps is, and an answer written from it told the way by those
             // yards, which such an answer is never to state (its place links lead there): it reads the route
             // without them.
@@ -1577,6 +1738,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             call.View = call.Alone;
 
         if (job.Eval)
+        {
             job.Lookups.push_back({ { "name", call.Name }, { "arguments", call.Arguments },
                                     { "usable", call.Usable }, { "missed_name", call.MissedName }, { "ms", lookupMs },
                                     { "result", call.Result },
@@ -1587,6 +1749,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                                                     && job.Rows.Lookups().back().Scored },
                                     { "nearest", job.Rows.Lookups().size() > lookupsBefore
                                                      && job.Rows.Lookups().back().Nearest } });
+            if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().ReadFirst)
+                job.Lookups.back()["read_first"] = *job.Rows.Lookups().back().ReadFirst;
+        }
     }
 
     // The model says its answer comes from what it knows (general_knowledge). That holds until a later round of
@@ -1844,6 +2009,12 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         : std::chrono::duration<double, std::milli>(job.Dequeued - job.Started).count();
     record["primer_ms"] = job.PrimerMs;
     record["primer_error"] = job.PrimerError;
+    // What the primer of idle time is judged by, beside the "cached" and "first_token_ms" of the first call: how
+    // long nothing had been asked before the question, how long it waited for a primer that was running, and the
+    // last primer sent before its first call (it came after the answer before when "ago_ms" is less than "idle_ms").
+    record["idle_ms"] = job.IdleMs;
+    record["primer_wait_ms"] = job.PrimerWaitMs;
+    record["last_primer"] = job.LastPrimer;
     record["calls"] = std::move(calls);
 
     std::ofstream file(config.evalFile, std::ios::app);
@@ -2687,6 +2858,7 @@ void Start()
     for (uint32 i = 0; i < config.workers; ++i)
         Workers.emplace_back(WorkerLoop);
 
+    IdlePrimer = std::thread(PrimerLoop);
     LOG_INFO("server.loading", "mod-ai-companion: {} worker thread(s) started", config.workers);
 }
 
@@ -2707,10 +2879,31 @@ void Stop()
     }
 
     QueueSignal.notify_all();
+    PrimerSignal.notify_all();
+
+    // Nobody waits for the answer of a primer: it is cut off. Again until it is over, as a request that is only
+    // just being opened has no connection to close yet.
+    {
+        std::unique_lock<std::mutex> lock(QueueMutex);
+        while (PrimerSink)
+        {
+            PrimerSink->Cancel.store(true);
+            {
+                std::lock_guard<std::mutex> guard(PrimerSink->Mutex);
+                if (PrimerSink->Interrupt)
+                    PrimerSink->Interrupt();
+            }
+
+            PrimerSignal.wait_for(lock, std::chrono::milliseconds(50));
+        }
+    }
+
     for (std::thread& worker : Workers)
         worker.join();
 
     Workers.clear();
+    if (IdlePrimer.joinable())
+        IdlePrimer.join();
 }
 
 namespace

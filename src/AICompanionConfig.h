@@ -23,6 +23,7 @@ struct Config
     bool        thinkingFirstCallOnly = false; // reason only before the first model call of a question
     uint32_t    thinkingTokens = 1500;
     bool        primeCache = false; // send the unchanging start of the request on its own before a question
+    uint32_t    primeIdleSeconds = 0; // send it once when no question followed an answer for so long; 0: never
     uint32_t    workers = 2;
     uint32_t    maxQueue = 8;
     uint32_t    flushIntervalMs = 200;

@@ -303,6 +303,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.CompactTools` | `me,route,nearby,find,explain` | Compact tools that stand in for the separate lookups, so the model picks from 6 tools instead of 25. Leave one out to offer its lookups separately; empty offers the full list. |
 | `AICompanion.Compose` | `1` | How a complete answer is put together. `0`: by the earlier steps, kept for comparison. `1`: by the composer, which orders the rows by what the lookups registered them as, puts one "(N more not shown)" line directly under each list that was cut, and opens with a verdict that says no. |
 | `AICompanion.EvalFile` | empty | Where console test questions are recorded. |
+| `AICompanion.PrimeCacheIdleSeconds` | `0` | When nobody asks anything for this many seconds after an answer, the part of a request that never changes is sent once on its own, so that the next question finds it in the model server's prompt cache. For model servers that only reuse a prompt matching almost to its end; `2` is a good value there. |
 | `AICompanion.EvalAlsoModel` | `0` | For tests: a console question answered with rows also gets a model-written answer from the same lookups, kept beside it in the record. Never for a player's own question. |
 | `AICompanion.ShortDefinitions` | `0` | `1` sends shorter descriptions of the lookups to the model (about 40% fewer bytes); experimental. |
 | `AICompanion.Travel.Enable` | `0` | Alt-click travel. |

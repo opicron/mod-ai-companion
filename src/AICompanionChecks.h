@@ -4,10 +4,12 @@
 #define MOD_AI_COMPANION_CHECKS_H
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +52,53 @@ bool IsTransientStatus(int status);
 // "max_tokens", "stream_options" or "chat_template_kwargs", or empty when the error is about
 // something else.
 std::string RejectedParameter(std::string_view errorBody);
+
+// The request that primes the model server's prompt cache for questions that start as `request` does, the first
+// call of one: that call itself with everything after its first message (the instructions) cut off, for one token.
+// The model, the lookups and the switches of the chat template stay as they are: each of them can stand in the
+// prompt in front of the question, and a primer that differs there warms nothing.
+nlohmann::json PrimerRequest(nlohmann::json request);
+
+// When such a request goes out: in front of a question (AICompanion.PrimeCache) or when no question followed an
+// answer for a while (AICompanion.PrimeCacheIdleSeconds), and never two at a time. It only decides: the caller
+// passes the times in, sends the request and holds the lock.
+class PrimerGate
+{
+public:
+    using Time = std::chrono::steady_clock::time_point;
+
+    // A worker took up a question. Returns how long nothing had been asked before it: zero for the first
+    // question, and while another one is being answered.
+    Time::duration Begin(Time now);
+
+    // The question goes on to its first model call. `wants`: it would send a primer of its own; `same`: the last
+    // primer had its start. Returns whether it is to send that primer, which then counts as running.
+    bool Claim(bool wants, bool same);
+
+    // The worker is through with the question. `failed`: the model server failed its last call.
+    void End(Time now, bool failed);
+
+    // When the primer of idle time is to go out, `idle` after the last question ended. Never while a question is
+    // queued or being answered or a primer runs, when nothing was asked since the last primer, when the model
+    // server failed the last question (the primer would fail as well), and with an `idle` of zero.
+    std::optional<Time> Due(bool queued, std::chrono::seconds idle) const;
+
+    // The primer of idle time goes out.
+    void SendIdle();
+
+    // The primer that was running is over. `worked`: the model server answered it.
+    void Sent(bool worked);
+
+    bool Sending() const { return _sending; }
+
+private:
+    uint32_t _questions = 0;  // being answered now
+    Time     _ended{};        // when the last one was over
+    bool     _asked = false;  // a question reached its first call since the last primer of idle time
+    bool     _failed = false; // the model server failed the last question
+    bool     _sending = false;
+    bool     _worked = false; // the last primer was answered
+};
 
 // What is wrong with a tool call's arguments according to that tool's "parameters" schema, written
 // for the model, or empty when they are acceptable. Lenient where the tools are: a number may come
@@ -227,6 +276,7 @@ public:
         std::size_t              Subject = 0;   // the row of the one thing it explains (NoteSubject); 0: none
         bool                     Scored = false; // its list is ranked by a score for the character (NoteScored)
         bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
+        std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         Adoption                 Adopted;
     };
 
@@ -264,6 +314,10 @@ public:
     // The list of the lookup that is running holds the nearest few of many: they are the answer, and how many of
     // them an answer leaves out is not said, as that number is not how many more there are.
     void NoteNearest();
+    // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
+    // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
+    // later only the entries with a row, however short the list is (CodelessView).
+    void NoteReadFirst(std::size_t entries);
 
     RowKind KindOf(std::size_t row) const;
     // Whether the kind of a row was read from marker text, not registered by its lookup.
@@ -374,10 +428,13 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // With `rows` the model also reads what the rows hold: an entry that has a row reads "<the row in plain words>.
 // Also: <the entry's own line>" (`plain` gives a row as the player reads it; a place the row labels stands in
 // it by its name), a verdict line keeps its opening words in front, and the note under a cut list becomes the
-// server's count of the entries, so that the model need not count them. Of a long list, and of the nearest few of
-// many, the entries without a row are left out: given them all, the model retold up to 36, one a line.
+// server's count of the entries, so that the model need not count them. Of a long list or section, of the nearest
+// few of many and of a list that goes by turn (RowBook::NoteReadFirst) the entries without a row are left out: given
+// them all, the model retold up to 36, one a line. Not where the result says it is whole, and not an entry with
+// something in it that `question` names (`nameOf`: the name of a thing, by "npc:12").
 std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
-    std::function<std::string(std::string const& row)> const& plain = {});
+    std::function<std::string(std::string const& row)> const& plain = {}, std::string_view question = {},
+    std::function<std::string(std::string_view target)> const& nameOf = {});
 
 // A route's text for that same reader, without the distances it states. An answer the model writes alone names
 // no distance (the place link leads there), and a way was still told by its yards: what the model does not read
@@ -671,7 +728,8 @@ struct ListCounts
 // `shown`: the answer with its links; `results`: the texts of the lookups, with their row codes; `read`: all the
 // model read for it. Under the last line that names an entry of a list the lookup cut stands how many of its
 // entries the answer leaves out, as under a row answer, unless the answer ends by saying that number itself; each
-// section of a lookup is a list. `nameOf`: an entry the answer names without a link is known by it.
+// section of a lookup is a list, or all of them together where two hold the same entry. `nameOf`: an entry the
+// answer names without a link is known by it.
 // Behind the entries, a part of the model's own (up to a "; " or a full stop) with a number that is neither such a
 // count nor in anything it read is left out.
 ListCounts CountLists(std::string_view shown, std::string_view results, RowBook const& rows, std::string_view read,
