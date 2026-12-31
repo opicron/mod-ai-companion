@@ -67,8 +67,9 @@ std::string FreeBagSlotsText(Player* player, bool row = false);
 // Compact plain-text description of the character for the prompt: identity,
 // talents, location, gold, equipped gear, quest log, professions.
 // Reads live Player state, so world thread only. `settled`: where its last lines begin, the ones that change from
-// question to question though nothing was done in between (experience, cooldowns, place, time).
-std::string BuildSnapshot(Player* player, std::size_t* settled = nullptr);
+// question to question though little was done in between (quest counts, experience, cooldowns, place, time). `clock`:
+// where the very last one begins, the time, which changes while the character only stands there.
+std::string BuildSnapshot(Player* player, std::size_t* settled = nullptr, std::size_t* clock = nullptr);
 
 // English name of a talent tree of a class, by tab page (0 to 2).
 char const* TreeName(unsigned char cls, unsigned char tab);

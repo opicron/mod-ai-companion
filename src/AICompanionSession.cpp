@@ -18,8 +18,11 @@
 #include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectGuid.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "SharedDefines.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "StringFormat.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -28,11 +31,13 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -81,6 +86,8 @@ constexpr uint32 MaxPrimerConnectSeconds = 2;
 constexpr uint32 MaxLookupsPerQuestion = 8;
 constexpr uint32 MaxMissedRounds = 2;  // rounds of lookups finding nothing before the server says so itself
 constexpr double SlowLookupMs = 50.0; // a lookup slower than this is logged as a warning
+// No lookup is begun in a world update that has spent this long on lookups: the rest waits for the next one.
+constexpr std::chrono::milliseconds LookupTimePerUpdate{ 25 };
 constexpr std::size_t MinMemberLinkBytes = 5;
 constexpr std::size_t MaxLinkNamesKept = 2000; // CollectLinkNames stops at 3000
 constexpr std::size_t MaxToolResultBytes = 64000;
@@ -131,6 +138,12 @@ struct Job
     bool                    ToolsPending = false;
     std::condition_variable ToolSignal;
 
+    // The round of tool calls being answered: Served of them are, the others wait for the next world update
+    // (LookupTimePerUpdate). RoundLookups: how many lookups the row book held when it began. World thread only.
+    std::vector<ToolCall> Serving;
+    std::size_t           Served = 0;
+    std::size_t           RoundLookups = 0;
+
     // Fixed when the job is created; the worker only reads it.
     AnswerStyle Style;
 
@@ -156,6 +169,7 @@ struct Job
     // The lines of the server's under the model's words in the answer ("(N more not shown)", GeneralKnowledgeLine),
     // as they stand in it: the history text leaves them out. World thread only.
     std::vector<std::string> CountLines;
+    std::size_t LeftOut = 0; // how many entries the count lines among them say the answer does not show
 
     // The line rules' memory for a row answer; one the model writes alone has none. World thread only.
     LineTidier Tidy;
@@ -179,13 +193,14 @@ struct Job
     Clock::time_point        FirstOut{};
     Clock::time_point        FirstRow{};
     Clock::time_point        LastRow{};
+    bool                     TextOnTheWay = false; // something of the answer is in the outbox (NoteSent)
     bool                     RowsOnTheWay = false; // a row is in the outbox: LastRow is when that is empty
 
     // AICompanion.CacheBlockTokens: the request as the filler was worked out for it (PlaceFiller); StartBytes is 0
     // when it was not. World thread only.
     PromptShape Shape;
 
-    // Which pinned groups of rows (see RowBook::NotePinned) the answer has shown whole. World thread only.
+    // Which pinned groups of rows (see RowBook::Pinned) the answer has shown whole. World thread only.
     std::vector<bool> PinnedDone;
 
     // A replayed question: no character is involved. The state it was asked in and the results of
@@ -302,6 +317,7 @@ struct ChatTurn
     std::string Lookups; // the lookups that answer came from, as the model called them
     std::string About;   // what the conversation was about up to that answer, as the next state says (AnswerSubject)
     AnswerLinks Read;    // what that answer linked, as the server read it when it was shown (ReadAnswer)
+    std::size_t Filler = 0; // the filler of its request, which stays in front of it (QuestionMessages)
 };
 
 struct Session
@@ -333,6 +349,8 @@ struct Session
     // The last request without a conversation in front of it that the model server counted (PlaceFiller). It
     // outlives a RESET: the next question starts as that one did.
     PromptShape Counted;
+    // The last request of all that it counted, which a question behind its conversation goes by (TurnFiller).
+    PromptShape Latest;
 
     Clock::time_point LastRequest{};
 };
@@ -422,63 +440,50 @@ std::string AnswerRules(std::string const& styleRules)
     return styleRules.empty() ? std::string() : "\n\nHow to write your answer:\n" + styleRules;
 }
 
+// `settled` and `clock`: see BuildSnapshot; `front`: see QuestionMessages.
 nlohmann::json BuildMessages(Config const& config, Session const& session, std::string const& snapshot,
-    std::string const& question, std::string const& styleRules)
+    std::string const& question, std::string const& styleRules, std::size_t settled = 0, std::size_t clock = 0,
+    std::size_t* front = nullptr)
 {
-    nlohmann::json messages = nlohmann::json::array();
     // The worked examples, all of them, in the unchanging start of the request: the model sees which fit.
     std::string const examples = ExamplesFor(config.stylesDir);
-    messages.push_back({ { "role", "system" },
-                         { "content", config.systemPrompt + "\n\n" + ToolInstructionsFor() + GuideIndex()
-                                          + (examples.empty() ? std::string()
-                                                 : "\n\nQuestions and the lookup that answers each (the pattern only: "
-                                                   "use the names and numbers of the present question and the "
-                                                   "character state):\n" + examples)
-                                          + AnswerRules(styleRules) } });
+    QuestionParts parts;
+    parts.Rules = config.systemPrompt + "\n\n" + ToolInstructionsFor() + GuideIndex()
+                + (examples.empty() ? std::string()
+                       : "\n\nQuestions and the lookup that answers each (the pattern only: use the names and numbers "
+                         "of the present question and the character state):\n" + examples)
+                + AnswerRules(styleRules);
+    parts.State = snapshot;
+    parts.Settled = settled;
+    parts.Clock = clock;
     for (ChatTurn const& turn : session.History)
-    {
-        messages.push_back({ { "role", "user" }, { "content", turn.Question } });
-        messages.push_back({ { "role", "assistant" }, { "content", turn.Answer } });
-    }
+        parts.Earlier.push_back({ turn.Question, turn.Answer, turn.Lookups, turn.Filler });
 
-    // The character state travels with the question, after the earlier exchanges. Only this one
-    // copy is ever sent: the history keeps the bare questions, so the request does not grow with
-    // it. In the system prompt it lost against the model's own earlier answers: asked "what about
-    // now?" after a bot joined, it repeated the old group instead of reading the new state.
-    messages.push_back({ { "role", "user" },
-                         { "content", "Character state right now (fresh with this message; it replaces whatever "
-                                      "earlier messages said about the character, group, gear, quests or "
-                                      "location):\n" + snapshot
-                                      // Next to the question, where it is read: under the earlier answer the
-                                      // model passed it by and answered "show all" with a list of quests.
-                                      + (session.History.empty() || session.History.back().Lookups.empty() ? std::string()
-                                             : "\nThe lookups behind your previous answer: " + session.History.back().Lookups
-                                               + "\nA question that only continues it (\"show all\", \"more\", \"the "
-                                                 "rest\", \"and for horde?\", \"which is closest\") is about those: "
-                                                 "call the same lookup again, with \"all\": true for the whole list "
-                                                 "where it has that argument, or with the one thing changed.\n")
-                                      + (session.History.empty() || session.History.back().About.empty() ? std::string()
-                                             : "\n" + session.History.back().About + "\n")
-                                      + "\nQuestion: " + question } });
-    return messages;
+    if (!session.History.empty())
+        parts.About = session.History.back().About;
+
+    parts.Question = question;
+    return QuestionMessages(parts, config.historyInQuestion, front);
 }
 
-// AICompanion.CacheBlockTokens: puts the filler into the character state of a question's request, in front of the lines
-// that change from question to question (`settled`). Not behind a conversation: there the exchanges stand in front of
-// the state, and the next request, one exchange longer, differs from this one before it ever gets to the state.
-void PlaceFiller(Config const& config, Session const& session, Job& job, std::size_t settled)
+// AICompanion.CacheBlockTokens: puts the filler into the message of a question's request that holds the state and the
+// question, at `at`, in front of what changes from question to question. Not where the conversation stands in messages
+// of its own in front of that one: the next request, one exchange longer, differs before it ever gets to the state.
+void PlaceFiller(Config const& config, Session const& session, Job& job, std::size_t at)
 {
-    if (!config.cacheBlockTokens || !session.History.empty())
+    job.Shape.Talk = !session.History.empty();
+    if (!config.cacheBlockTokens || (job.Shape.Talk && !config.historyInQuestion))
         return;
 
     std::string const& rules = job.Messages.front()["content"].get_ref<std::string const&>();
     std::string& asked = job.Messages.back()["content"].get_ref<std::string&>();
-    std::size_t const at = asked.find(job.Snapshot) + settled;
     std::hash<std::string_view> const hash;
     job.Shape.Start = hash(rules) * 31 + hash(std::string_view(asked).substr(0, at));
-    job.Shape.StartBytes = ToolDefinitionsFor().size() + rules.size() + at;
+    job.Shape.StartBytes = ToolDefinitionsFor()->Text.size() + rules.size() + at;
     job.Shape.Rest = asked.substr(at);
-    job.Shape.Filler = FillerTokens(session.Counted, job.Shape, config.cacheBlockTokens);
+    job.Shape.Front = asked.substr(0, at);
+    job.Shape.Filler = job.Shape.Talk ? TurnFiller(session.Latest, job.Shape, config.cacheBlockTokens)
+        : FillerTokens(session.Counted, job.Shape, config.cacheBlockTokens);
     asked.insert(at, FillerLine(job.Shape.Filler));
 }
 
@@ -551,7 +556,8 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
         session.Links.clear();
 
     std::size_t settled = 0;
-    std::string const snapshot = BuildSnapshot(player, &settled);
+    std::size_t clock = 0;
+    std::string const snapshot = BuildSnapshot(player, &settled, &clock);
     job->Snapshot = snapshot;
     job->Level = player->GetLevel();
     job->Character = player->GetName();
@@ -577,8 +583,9 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
         session.History.back().About = AnswerSubject(player, answers);
     }
 
-    job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
-    PlaceFiller(config, session, *job, settled);
+    std::size_t front = 0;
+    job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules, settled, clock, &front);
+    PlaceFiller(config, session, *job, front);
     if (!session.History.empty())
         job->PreviousAbout = session.History.back().About;
 
@@ -594,7 +601,7 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
                              { "guides", GuideIndex().size() },
                              { "examples", ExamplesFor(config.stylesDir).size() },
                              { "style", job->Style.Rules.size() },
-                             { "tools", ToolDefinitionsFor().size() },
+                             { "tools", ToolDefinitionsFor()->Text.size() },
                              { "history", history },
                              { "state", snapshot.size() } };
     }
@@ -704,7 +711,7 @@ bool RunTools(Job& job, std::vector<ToolCall>& calls)
         if (job.Sink.Cancel.load())
             return false;
 
-        // Cancel has no signal of its own, so wake up regularly to notice it.
+        // The results wake it at once (ServeTools). Cancel has no signal of its own, so wake up regularly to notice it.
         job.ToolSignal.wait_for(lock, std::chrono::milliseconds(100));
     }
 
@@ -980,7 +987,8 @@ constexpr char const* WaitedTooLong = "The companion is busy: your question wait
 void RunJob(Job& job)
 {
     Config const config = GetConfig();
-    nlohmann::json const tools = nlohmann::json::parse(ToolDefinitionsFor(), nullptr, false);
+    std::shared_ptr<ToolDefinitions const> const definitions = ToolDefinitionsFor();
+    nlohmann::json const& tools = definitions->Parsed;
 
     // A style that takes the final answer as a form: the model never writes free text. Every reply
     // is a tool call, a lookup or "answer" with the entries to show and one sentence, and the
@@ -1562,7 +1570,41 @@ void WorkerLoop()
 // itself (MarkedByAnswer).
 constexpr char const* GeneralKnowledgeLine = "This is [[warn:general knowledge]], not this server's data.";
 
-// An answer as it goes into the conversation history: links kept, styled parts and money as plain
+// The links of an answer the way the lookup results write a thing, "item:5193 Cape of the Brotherhood". The player read
+// the names; from the bare ids the model guessed them, one wrongly, when it was asked which of those can be used. A
+// thing is named once: behind that its id alone stands for it.
+std::string NamedThings(std::string const& linked)
+{
+    std::string out;
+    std::unordered_set<std::string> named;
+    for (std::size_t at = 0; at < linked.size();)
+    {
+        std::size_t const open = std::min(linked.find("[[", at), linked.size());
+        out.append(linked, at, open - at);
+        std::size_t const close = linked.find("]]", open);
+        if (close == std::string::npos)
+        {
+            out.append(linked, open, std::string::npos);
+            break;
+        }
+
+        // A thing has a number for its id; a place and a group member have none and stay links.
+        std::string const target = linked.substr(open + 2, close - open - 2);
+        std::size_t const id = target.find(':') + 1;
+        std::string const name = id && id < target.size() && target.find_first_not_of("0123456789", id) == target.npos
+            ? ThingNameOf(target) : std::string();
+        if (name.empty())
+            out += "[[" + target + "]]";
+        else
+            out += target + (named.insert(target).second ? " " + name : std::string());
+
+        at = close + 2;
+    }
+
+    return out;
+}
+
+// An answer as it goes into the conversation history: things by id and name, styled parts and money as plain
 // words, a waypoint as its distance, the server's own lines (Job::CountLines) left out: read as its own earlier
 // answer, the model would start to write them itself.
 std::string HistoryText(std::string const& shown, std::vector<std::string> const& countLines)
@@ -1602,7 +1644,7 @@ std::string HistoryText(std::string const& shown, std::vector<std::string> const
     while (!out.empty() && out.back() == '\n')
         out.pop_back();
 
-    return out;
+    return NamedThings(out);
 }
 
 // In a replay: the recorded result of the same lookup. First one asked with the same arguments,
@@ -1635,7 +1677,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
     if (found == job.Recorded.size())
     {
         // Lookups about the world need no character, so they are simply run.
-        std::string const live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable, &job.Rows);
+        job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
+        std::string live = ExecuteTool(nullptr, call.Name, call.Arguments, &call.Usable, &job.Rows);
+        live = job.Rows.EndLookup(std::move(live), call.Usable);
         call.MissedName = LastMissedName();
         if (!LastNeededCharacter())
             return live;
@@ -1648,14 +1692,43 @@ std::string RecordedResult(Job& job, ToolCall& call)
     job.RecordedUsed[found] = true;
     call.Usable = job.Recorded[found].value("usable", true);
     call.MissedName = job.Recorded[found].value("missed_name", std::string());
-    std::string const result = job.Recorded[found].value("result", std::string());
+    nlohmann::json const& recorded = job.Recorded[found];
+    std::string result = recorded.value("result", std::string());
     job.Rows.ReleaseIn(result);
-    // What the rows of this lookup are is kept as data. A recording says it in its text only: it is adopted.
+    // What the rows of this lookup are is kept as data. A recording holds its text: what that says in words is read
+    // from them, here alone.
     job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
-    job.Rows.NotePinned(result);
+    result = job.Rows.AdoptMarkers(result);
+    // Which of its conclusions are about the whole lookup, and what its creatures fight at, no words say.
+    if (auto const opens = recorded.find("opens"); opens != recorded.end() && opens->is_array())
+        for (nlohmann::json const& row : *opens)
+            if (row.is_number_unsigned())
+                job.Rows.Conclude(row.get<std::size_t>(), job.Rows.KindOf(row.get<std::size_t>()), LeadPlace::Opens);
+
+    if (auto const levels = recorded.find("levels"); levels != recorded.end() && levels->is_array())
+        for (nlohmann::json const& level : *levels)
+            if (level.is_array() && level.size() == 3 && std::all_of(level.begin(), level.end(),
+                    [](nlohmann::json const& number) { return number.is_number_unsigned(); }))
+                job.Rows.AddLevels(level[0].get<std::size_t>(), level[1].get<uint32>(), level[2].get<uint32>());
+
+    // A recording made before the levels were kept has them in the rows of its creatures only.
+    if (!recorded.contains("levels") && ClassicToolName(call.Name, call.Arguments) == "zone_creatures")
+        for (std::size_t start = 0; start < result.size();)
+        {
+            std::size_t const end = std::min(result.find('\n', start), result.size());
+            std::size_t const number = RowOnLine(std::string_view(result).substr(start, end - start));
+            std::string const* const row = job.Rows.Find(number);
+            std::size_t const at = row ? row->find("[[dim:level ") : std::string::npos;
+            uint32 low = 0;
+            uint32 high = 0;
+            if (at != std::string::npos && std::sscanf(row->c_str() + at, "[[dim:level %u-%u", &low, &high) >= 1)
+                job.Rows.AddLevels(number, low, high);
+
+            start = end + 1;
+        }
+
     job.Rows.NoteLeads(result, LookupKind(call.Name, call.Arguments));
     // The row the recording names as the one thing its lookup explained is that again.
-    nlohmann::json const& recorded = job.Recorded[found];
     if (auto const subject = recorded.find("subject"); subject != recorded.end() && subject->is_number_unsigned())
         if (std::string const* row = job.Rows.Find(subject->get<std::size_t>()))
             job.Rows.NoteSubject(*row);
@@ -1681,6 +1754,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
         job.Rows.NoteOffer(names != recorded.end() && names->is_boolean() && names->get<bool>());
     }
 
+    if (auto const whole = recorded.find("part_of"); whole != recorded.end() && whole->is_string())
+        job.Rows.NotePart(whole->get<std::string>());
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
@@ -1696,23 +1772,30 @@ std::string ProseView(std::string const& result, RowBook const& rows, std::strin
 
 void OpenAnswer(Job& job, Session& session, Config const& config, std::size_t before, ToolCall& last);
 
-// Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread.
-void ServeTools(Player* player, Session& session, Job& job, Config const& config)
+// Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread. None is begun
+// after `until`: the worker gets the round when the last of its calls is answered, in a later update.
+void ServeTools(Player* player, Session& session, Job& job, Config const& config, Clock::time_point until)
 {
-    std::vector<ToolCall> calls;
+    std::vector<ToolCall>& calls = job.Serving;
+    if (calls.empty())
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
         if (!job.ToolsPending)
             return;
 
         calls = std::move(job.ToolCalls);
+        job.Served = 0;
+        job.RoundLookups = job.Rows.Lookups().size();
+        ++job.Rounds;
     }
 
     LinkNames& links = session.Links;
-    std::size_t const lookupsServed = job.Rows.Lookups().size();
-    ++job.Rounds;
-    for (ToolCall& call : calls)
+    for (; job.Served < calls.size(); ++job.Served)
     {
+        if (Clock::now() >= until)
+            return;
+
+        ToolCall& call = calls[job.Served];
         // Under the lookup's own name ("find" with kind items is find_items): the addon's progress line is keyed by it.
         std::size_t offset = 0;
         if (player)
@@ -1760,7 +1843,6 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             if (call.Usable && job.LookupNote.size() < 600)
                 job.LookupNote += (job.LookupNote.empty() ? "" : "; ") + call.Name + " " + call.Arguments;
 
-            job.Rows.NotePinned(call.Result);
             job.Rows.NoteLeads(call.Result, LookupKind(call.Name, call.Arguments));
             call.Result = job.Rows.EndLookup(std::move(call.Result), call.Usable);
 
@@ -1793,8 +1875,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             job.ListStale = true;
         }
 
+        // The server adds nothing to an answer that goes out while it is written: that one says itself that it is
+        // general knowledge.
+        std::string const saysItself = call.Usable && call.Name == GeneralKnowledgeTool
+            ? GeneralKnowledgeNote(MarkedByAnswer) : std::string();
         if (!job.Style.Rows || job.AlsoModel)
-            call.Alone = ProseView(call.Result, job.Rows, job.UserText);
+            call.Alone = ProseView(saysItself.empty() ? call.Result : saysItself, job.Rows, job.UserText);
 
         // The model reads each entry as the row the player would get, plus the entry's other facts.
         // With a style without rows it writes the whole answer itself, and reads the same without the codes.
@@ -1804,12 +1890,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             // against the character's own would contradict them.
             nlohmann::json const given = nlohmann::json::parse(call.Arguments, nullptr, false);
             bool const otherLevel = given.is_object() && given.contains("for_level");
-            call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments),
+            call.View = ModelView(job.Stream && !saysItself.empty() ? saysItself : call.Result, job.Rows,
+                ClassicToolName(call.Name, call.Arguments),
                 otherLevel ? 0 : player ? player->GetLevel() : job.Level);
-            // The server adds nothing to an answer that goes out while it is written: that one says it itself.
-            if (std::size_t const mark = job.Stream ? call.View.find(MarkedByServer) : std::string::npos;
-                mark != std::string::npos)
-                call.View.replace(mark, MarkedByServer.size(), MarkedByAnswer);
         }
         else
             call.View = call.Alone;
@@ -1834,6 +1917,28 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                 job.Lookups.back()["offer"] = true;
                 job.Lookups.back()["names"] = job.Rows.Lookups().back().Names;
             }
+
+            if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().Whole.empty())
+                job.Lookups.back()["part_of"] = job.Rows.Lookups().back().Whole;
+
+            // What the text of a result does not say of its rows.
+            nlohmann::json opens = nlohmann::json::array();
+            nlohmann::json levels = nlohmann::json::array();
+            for (std::size_t lookup = lookupsBefore; lookup < job.Rows.Lookups().size(); ++lookup)
+                for (std::size_t const row : job.Rows.Lookups()[lookup].Rows)
+                {
+                    if (job.Rows.Opens(row))
+                        opens.push_back(row);
+
+                    if (auto const [low, high] = job.Rows.LevelsOf(row); low)
+                        levels.push_back({ row, low, high });
+                }
+
+            if (!opens.empty())
+                job.Lookups.back()["opens"] = std::move(opens);
+
+            if (!levels.empty())
+                job.Lookups.back()["levels"] = std::move(levels);
         }
     }
 
@@ -1847,11 +1952,11 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         job.GeneralKnowledge = false;
 
     if (job.Stream && !calls.empty())
-        OpenAnswer(job, session, config, lookupsServed, calls.back());
+        OpenAnswer(job, session, config, job.RoundLookups, calls.back());
 
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-        job.ToolCalls = std::move(calls);
+        job.ToolCalls = std::exchange(calls, {});
         job.ToolsPending = false;
     }
 
@@ -1866,72 +1971,15 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels,
     bool standing)
 {
-    std::string_view const text = outbox;
     std::size_t offset = 0;
-    std::string piece;
-    uint32 sent = 0;
-    auto const flushPiece = [&]
+    auto const resolve = [&](std::string_view marker)
     {
-        if (piece.empty())
-            return;
-
-        Send(player, "D~" + id + "~" + piece);
-        piece.clear();
-        ++sent;
+        return ResolveLink(marker, levels, standing ? player : nullptr);
     };
 
-    while (sent < MaxPiecesPerFlush && offset < text.size())
-    {
-        std::size_t const marker = text.find("[[", offset);
-        std::size_t textEnd = marker;
-        if (marker == std::string_view::npos)
-            // A lone '[' at the very end may be the first half of a marker.
-            textEnd = !final && text.back() == '[' ? text.size() - 1 : text.size();
+    for (std::string const& piece : DeltaPieces(outbox, offset, MaxPiecesPerFlush, final, resolve))
+        Send(player, "D~" + id + "~" + piece);
 
-        if (offset < textEnd)
-        {
-            bool const segmentFinal = final || textEnd < text.size();
-            piece += TakeEscapedPiece(text.substr(0, textEnd), offset, DeltaBudget - piece.size(), segmentFinal);
-            if (offset < textEnd)
-            {
-                // Either the message is full, or the tail is an unfinished UTF-8 sequence.
-                if (piece.empty())
-                    break;
-
-                flushPiece();
-                continue;
-            }
-        }
-
-        if (marker == std::string_view::npos)
-            break;
-
-        std::size_t const close = text.find("]]", marker + 2);
-        if (close == std::string_view::npos && !final && text.size() - marker <= MaxMarkerLength)
-            break;
-
-        std::string const link = close != std::string_view::npos && close - marker <= MaxMarkerLength
-            ? ResolveLink(text.substr(marker + 2, close - marker - 2), levels, standing ? player : nullptr)
-            : std::string();
-        if (link.empty())
-        {
-            // Not a marker we understand: let the brackets through as ordinary text.
-            if (piece.size() + 2 > DeltaBudget)
-                flushPiece();
-
-            piece += "[[";
-            offset = marker + 2;
-            continue;
-        }
-
-        if (piece.size() + link.size() > DeltaBudget)
-            flushPiece();
-
-        piece += link;
-        offset = close + 2;
-    }
-
-    flushPiece();
     return offset;
 }
 
@@ -2123,16 +2171,11 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
             config.evalFile);
 }
 
-// Something of a row answer goes to the player now, with a row in it or without: the times of its evaluation record.
+// Something of a row answer is in the outbox, with a row in it or without. The flush that sends it takes the times of
+// the evaluation record: the rows that open an answer are there before (ServeLookups).
 void NoteSent(Job& job, bool row)
 {
-    Clock::time_point const now = Clock::now();
-    if (job.FirstOut == Clock::time_point{})
-        job.FirstOut = now;
-
-    if (row && job.FirstRow == Clock::time_point{})
-        job.FirstRow = now;
-
+    job.TextOnTheWay = true;
     job.RowsOnTheWay = job.RowsOnTheWay || row;
 }
 
@@ -2199,7 +2242,10 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
         bool const own = line.Kind == AnswerLine::Type::Own || line.Kind == AnswerLine::Type::Sentence;
         words = words || own;
         if (line.Kind == AnswerLine::Type::Count)
+        {
             job.CountLines.push_back(line.Text);
+            job.LeftOut += line.Hidden;
+        }
 
         below = own ? 0 : below + 1;
     }
@@ -2372,7 +2418,7 @@ void TakePending(Job& job, Session& session)
         job.ProseBegun = false;
         job.Rowing = RowStream();
         job.FirstOut = job.FirstRow = job.LastRow = Clock::time_point{};
-        job.RowsOnTheWay = false;
+        job.TextOnTheWay = job.RowsOnTheWay = false;
     }
 
     session.Raw += job.Sink.Pending;
@@ -2463,7 +2509,10 @@ void FinishStream(Job& job, Session& session, Config const& config)
         [&](StreamHooks const& hooks) { return job.Rowing.Next(session.Raw, true, job.Rows, hooks); });
     for (AnswerLine const& line : job.Rowing.Lines())
         if (line.Kind == AnswerLine::Type::Count)
+        {
             job.CountLines.push_back(PlainStyles(line.Text));
+            job.LeftOut += line.Hidden;
+        }
 
     if (std::size_t const lines = job.Rowing.Unshown().size())
         Note(job, config, Acore::StringFormat("words of the model's behind a row: not shown ({} line(s))", lines));
@@ -2620,7 +2669,6 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
     Job& job = *session.Active;
     WatchQueue(player, job, config);
-    ServeTools(player, session, job, config);
 
     bool done = false;
     std::string error;
@@ -2631,7 +2679,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         error = job.Sink.Error;
     }
 
-    // Sent in front of anything new: what OpenAnswer above has put into the outbox waits there until SendText.
+    // Sent in front of anything new: what OpenAnswer has put into the outbox waits there until SendText.
     if (std::exchange(job.Retract, false))
     {
         ++job.Retracted;
@@ -3059,9 +3107,16 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     else
         session.Outbox.clear();
 
+    Clock::time_point const sent = Clock::now();
+    if (std::exchange(job.TextOnTheWay, false) && job.FirstOut == Clock::time_point{})
+        job.FirstOut = sent;
+
+    if (job.RowsOnTheWay && job.FirstRow == Clock::time_point{})
+        job.FirstRow = sent;
+
     if (job.RowsOnTheWay && session.Outbox.empty())
     {
-        job.LastRow = Clock::now();
+        job.LastRow = sent;
         job.RowsOnTheWay = false;
     }
 
@@ -3148,7 +3203,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         if (config.historyTurns)
         {
             // What the player saw, not the handles: those mean nothing in the next question. As
-            // plain words with the links kept: styled parts and waypoints carry distances of that
+            // plain words, each thing by its id and name: styled parts and waypoints carry distances of that
             // moment, and seeing whole rows "it wrote" teaches the model to write rows itself.
             // The lookups behind it go along: "show all" or "and for horde?" as the next question had nothing
             // to repeat, and the model asked the player what was meant. So do its links, read now, from which the
@@ -3156,12 +3211,14 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             // around the asker or answered from a zone card.
             // That a list was cut goes along too: the history text leaves its "(N more not shown)" out, and "show
             // all" a turn later did not know that more existed or how many.
-            if (std::size_t const hidden = job.Style.Rows ? job.Rows.HiddenBehind(job.Listed) : 0;
+            if (std::size_t const hidden = job.LeftOut ? job.LeftOut
+                    : job.Style.Rows ? job.Rows.HiddenBehind(job.Listed) : 0;
                 hidden && !job.LookupNote.empty())
                 job.LookupNote += Acore::StringFormat("; list cut: {} more not shown", hidden);
 
             session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown, job.CountLines),
-                                        job.LookupNote, std::string(), ReadAnswer(player, session.Shown) });
+                                        job.LookupNote, std::string(), ReadAnswer(player, session.Shown),
+                                        job.Shape.Filler });
             session.Shown.clear();
             while (session.History.size() > config.historyTurns)
                 session.History.pop_front();
@@ -3169,14 +3226,15 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     }
 
     // What the server counted for the first call, of which a failed try has no count: the next filler goes by it.
-    if (job.Shape.StartBytes)
-        for (CallTiming const& call : job.Timings)
-            if (call.PromptTokens)
-            {
-                job.Shape.Tokens = call.PromptTokens;
-                session.Counted = std::move(job.Shape);
-                break;
-            }
+    for (CallTiming const& call : job.Timings)
+        if (job.Shape.StartBytes && !job.Shape.Tokens)
+            job.Shape.Tokens = call.PromptTokens;
+
+    if (job.Shape.Tokens)
+        session.Latest = job.Shape;
+
+    if (job.Shape.Tokens && !job.Shape.Talk)
+        session.Counted = std::move(job.Shape);
 
     bool const replay = job.Replay;
     session.Active.reset();
@@ -3186,6 +3244,81 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
     // A replay's session exists only for that one question.
     return !replay;
+}
+
+// What is wrong with a sample answer as it goes out, one line per fault: it holds a link of every kind, each for the
+// thing of the game with the longest name (which makes the longest token), and ends on a waypoint with no link in
+// front of it, as the last step of a way does.
+std::vector<std::string> WireProblems()
+{
+    std::map<std::string, std::pair<std::size_t, uint32>> longest;
+    auto const see = [&](char const* kind, uint32 id, std::string_view name)
+    {
+        auto& [bytes, which] = longest[kind];
+        if (name.size() > bytes)
+        {
+            bytes = name.size();
+            which = id;
+        }
+    };
+
+    for (auto const& [entry, item] : *sObjectMgr->GetItemTemplateStore())
+        see("item", entry, item.Name1);
+
+    for (auto const& [entry, creature] : *sObjectMgr->GetCreatureTemplates())
+        see("npc", entry, creature.Name);
+
+    for (auto const& [entry, object] : *sObjectMgr->GetGameObjectTemplates())
+        see("object", entry, object.name);
+
+    for (auto const& [questId, quest] : sObjectMgr->GetQuestTemplates())
+        see("quest", questId, quest->GetTitle());
+
+    for (uint32 id = 0; id < sSpellMgr->GetSpellInfoStoreSize(); ++id)
+        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(id); spell && spell->SpellName[LOCALE_enUS])
+            see("spell", id, spell->SpellName[LOCALE_enUS]);
+
+    // Not every entry of this list is a place a link can name.
+    for (LFGDungeonEntry const* dungeon : sLFGDungeonStore)
+        if (std::string_view const name = dungeon->Name[LOCALE_enUS] ? dungeon->Name[LOCALE_enUS] : "";
+            name.size() > longest["dungeon"].first
+            && !ResolveLink(Acore::StringFormat("dungeon:{}", dungeon->ID)).empty())
+            see("dungeon", dungeon->ID, name);
+
+    for (AreaTableEntry const* area : sAreaTableStore)
+        if (area->area_name[LOCALE_enUS])
+            see("loc", area->ID, area->area_name[LOCALE_enUS]);
+
+    uint32 const zoneId = longest["loc"].second;
+    longest.erase("loc");
+    std::string sample = "It costs [[money:1250]], [[dim:in all]].\n";
+    std::size_t links = 3;
+    for (auto const& [kind, thing] : longest)
+        if (thing.second)
+        {
+            sample += Acore::StringFormat("- [[{}:{}]] [[loc:{}:51.0:29.3:>193 yd SW;Here]]is one, at [[loc:{}:51.0:"
+                "29.3]].\n", kind, thing.second, zoneId, zoneId);
+            links += 3;
+        }
+
+    sample += Acore::StringFormat("- then on foot to[[loc:{}:51.0:29.3:>2706 yd S;There]]", zoneId);
+    std::size_t offset = 0;
+    std::size_t made = 0;
+    std::vector<std::string> problems;
+    for (std::string const& piece : DeltaPieces(sample, offset, sample.size(), true,
+             [](std::string_view marker) { return ResolveLink(marker, true); }))
+    {
+        for (std::size_t at = piece.find("\\L"); at != std::string::npos; at = piece.find("\\L", at + 1))
+            ++made;
+
+        if (std::string const problem = DeltaProblem(piece); !problem.empty())
+            problems.push_back(Acore::StringFormat("a message of a sample answer {}: {}", problem, piece));
+    }
+
+    if (made != links)
+        problems.push_back(Acore::StringFormat("a sample answer went out with {} of its {} links", made, links));
+
+    return problems;
 }
 }
 
@@ -3202,6 +3335,8 @@ void Start()
     for (std::string& problem : ToolSchemaProblems(nlohmann::json::parse(ToolDefinitionsJson(), nullptr, false)))
         failures.push_back(std::move(problem));
     for (std::string& problem : ShortDefinitionProblems())
+        failures.push_back(std::move(problem));
+    for (std::string& problem : WireProblems())
         failures.push_back(std::move(problem));
     for (std::string const& failure : failures)
         LOG_ERROR("module.aicompanion", "mod-ai-companion: self-test FAILED: {}", failure);
@@ -3607,7 +3742,8 @@ std::string RecordFromConsole(Player* player, std::string const& name, std::stri
     RowBook rows;
     bool usable = true;
     std::string const arguments = argumentsJson.empty() ? std::string("{}") : argumentsJson;
-    std::string const result = ExecuteTool(player, name, arguments, &usable, &rows);
+    std::string result = ExecuteTool(player, name, arguments, &usable, &rows);
+    result = rows.EndLookup(std::move(result), usable);
     nlohmann::json const record = {
         { "library", true }, { "character", player->GetName() }, { "name", name }, { "arguments", arguments },
         { "usable", usable }, { "result", result }, { "rows", rows.All() }
@@ -3704,16 +3840,39 @@ void OnLogout(Player* player)
     Sessions.erase(found);
 }
 
+namespace
+{
+// Runs the lookups that questions wait for, in the first update after they are asked: a model call cannot begin
+// before they are done, so they do not wait for the flush that sends the text. Several slow ones are spread over as
+// many updates (LookupTimePerUpdate). The caller holds SessionMutex. World thread only.
+void ServeLookups(Config const& config)
+{
+    Clock::time_point const until = Clock::now() + LookupTimePerUpdate;
+    for (auto& [guid, session] : Sessions)
+    {
+        if (!session.Active)
+            continue;
+
+        // The question of a player who is gone is Flush's to drop.
+        Player* const player = ObjectAccessor::FindConnectedPlayer(guid);
+        if (player || session.Active->Replay)
+            ServeTools(player, session, *session.Active, config, until);
+    }
+}
+}
+
 void Update(uint32 diff)
 {
     Config const config = GetConfig();
+    std::lock_guard<std::mutex> guard(SessionMutex);
+    ServeLookups(config);
+
     Elapsed += diff;
     if (Elapsed < config.flushIntervalMs)
         return;
 
     Elapsed = 0;
 
-    std::lock_guard<std::mutex> guard(SessionMutex);
     for (auto it = Sessions.begin(); it != Sessions.end();)
     {
         if (Flush(it->first, it->second, config))

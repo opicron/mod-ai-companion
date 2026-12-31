@@ -3,19 +3,9 @@
 -- All game logic and the LLM call live on the server. This addon only sends
 -- the player's question and renders the streamed answer.
 --
--- Protocol (addon messages, prefix "AICMP", whispered to self):
---   client -> server                    server -> client
---   HELLO~<protocol>                    READY~<protocol> | OFF~<reason>
---   REQ~<id>~<i>/<n>~<text chunk>       D~<id>~<escaped text>
---   CANCEL~<id>                         END~<id>
---   RESET                               ERR~<id>~<reason>
---                                       T~<id>~<lookup> <arguments>   (progress)
---                                       K~<id>   (keepalive while the server works on the question)
---
--- Escapes in D/ERR text: "\n" newline, "\\" backslash, and server-made links
---   \Li<entry>^<quality>^<name>\E                        item
---   \Lq<id>^<level>^<title>[^<required level>^<status>]\E             quest
---   \Ln<entry>^<name>^<subname>^<levels>^<location>[^<reaction>]\E    NPC
+-- Protocol: addon messages, prefix "AICMP", whispered to oneself. The messages of both directions, the escapes in
+-- their text and the forms of the links the server makes (\L...\E) are described in one place, the server module's
+-- AICompanionProtocol.h.
 
 local PREFIX = "AICMP"
 -- 2: styled parts and money (see BuildLink); 3: place links may carry a label; 4: object links may carry the
@@ -126,6 +116,8 @@ local placeDistance = {}
 -- Where the thing behind a link stands, when the server sent that with the row: link key
 -- ("aicnpc:5411", "quest:2605") -> { zone, x, y, distance, area }. A click sets the waypoint from it.
 local wayInfo = {}
+-- The same of the kept transcript, until the server has said whether its conversation still goes on.
+local keptWays
 -- The server writes a waypoint right after the link of the thing it belongs to. lastWayKey is that
 -- link on the line being decoded. (A server before that wrote the waypoint in front: pendingWay
 -- then waits for the next link.) trimNext: the spaces after a hidden waypoint are still to be
@@ -136,12 +128,15 @@ local objectInfo = {}
 -- Quest links, by quest id: what the client's own quest tooltip does not say.
 local questInfo = {}
 
-local frame, scroll, child, input, button, measure
+local frame, scroll, child, input, button, measure, statusLine
 local blocks = {}
 -- "AI:" labels beside answers, one per answer shown.
 local labels = {}
 local AI_LABEL = COLOR_AI .. "AI:|r"
 local needsScroll = false
+-- Set when an answer has grown: its text comes in many small messages, several in one frame, and is laid out once a
+-- frame.
+local needsLayout = false
 -- True while the view should follow new text. Scrolling up to read turns it
 -- off; scrolling back to the end, or asking something, turns it on again.
 local stickToEnd = true
@@ -192,10 +187,6 @@ local function RequestItem(id)
     scanTip:SetHyperlink("item:" .. id)
     scanTip:Hide()
 end
-
--- Name of the last thing linked on the line being decoded. A place that follows it on that line
--- ("[Krinkle Goodsteel] repairs [24 yd]") is where that thing is, so a waypoint gets its name.
-local lineSubject
 
 local function BuildLinkText(token)
     local kind, body = token:sub(1, 1), token:sub(2)
@@ -280,14 +271,9 @@ local function BuildLinkText(token)
                 return ""
             end
             local text = label ~= "" and Sanitize(label) or (x .. ", " .. y)
-            -- The waypoint's title rides in the link: the label when it is a name, the thing the
-            -- line is about when the label is only a distance.
-            local title = label
-            if title == "" or title:match("^%d+ yd$") then
-                title = lineSubject or ""
-            end
-            -- Link data stays one word: spaces come back on the click.
-            title = title:gsub("[|:_]", ""):gsub(" ", "_")
+            -- The label rides in the link as the waypoint's title. Link data stays one word: the spaces come back on
+            -- the click.
+            local title = label:gsub("[|:_]", ""):gsub(" ", "_")
             return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. ":" .. title .. "|h[" .. text .. "]|h|r"
         end
     elseif kind == "d" then
@@ -300,8 +286,6 @@ local function BuildLinkText(token)
     end
     return ""
 end
-
-local SUBJECT_PATTERNS = { n = "^%d+%^([^%^]*)", o = "^%d+%^([^%^]*)", q = "^%d+%^%-?%d+%^([^%^]*)" }
 
 local WAY_KEYS = { n = "aicnpc:", o = "aicobj:", d = "aicdgn:", q = "quest:" }
 
@@ -333,11 +317,6 @@ local function BuildLink(token)
     if text ~= "" then
         trimNext = nil
     end
-    local pattern = SUBJECT_PATTERNS[token:sub(1, 1)]
-    local name = pattern and text ~= "" and token:sub(2):match(pattern)
-    if name and name ~= "" then
-        lineSubject = name
-    end
     return text
 end
 
@@ -368,7 +347,6 @@ local function Decode(wire)
         if code == "n" then
             table.insert(out, LooseWaypoint())
             table.insert(out, "\n")
-            lineSubject = nil
             lastWayKey = nil
         elseif code == "\\" then
             table.insert(out, "\\")
@@ -567,17 +545,6 @@ local function WayFor(link)
     return kind, id, wayInfo[prefix .. id]
 end
 
--- What a waypoint points at: the name in the link that follows the [>] on its line.
-local function WaypointSubject(block, link)
-    local text = block and block.shownText
-    local at = text and text:find("|H" .. link .. "|h", 1, true)
-    if not at then
-        return ""
-    end
-    local rest = text:sub(at + #link + 4):match("^[^\n]*")
-    return rest:match("|H[^|]*|h%[(.-)%]|h") or ""
-end
-
 -- The lines a link's tooltip gets from us: the level a quest is taken from and how far the player is
 -- with it, then what a click does: how far the thing is and where (when the server sent that with the
 -- row), "Click for a waypoint", "Alt-click to travel there". Returns the text of the first line added,
@@ -651,40 +618,7 @@ local function OnLinkEnter(self, link)
     local placeZoneId, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
     local memberName = link:match("^aicmem:(.+)$")
     local objectId = link:match("^aicobj:(%d+)")
-    local wayZone, wayX, wayY, wayDistance, wayArea =
-        link:match("^aicway:(%d+):([%d%.]+):([%d%.]+):([^:]*):([^:]*)$")
-    -- Inside a dungeon a waypoint has no place on a map: 0, 0.
-    local wayOnMap = wayZone and (tonumber(wayX) ~= 0 or tonumber(wayY) ~= 0)
-    if wayZone then
-        -- Laid out the way TomTom and Zygor word their own waypoint tooltips: the name, how
-        -- far, then the place with its coordinates.
-        local zoneName = placeNames[wayZone]
-        local continent = FindMapZone(zoneName)
-        local title = WaypointSubject(self, link)
-        local area = wayArea:gsub("_", " ")
-        GameTooltip:AddLine(title ~= "" and title or "Waypoint", 1, 1, 1)
-        if wayDistance ~= "" then
-            local yards, direction = wayDistance:match("^(%d+)_yd_?(.*)$")
-            GameTooltip:AddLine(yards and (yards .. " yards " .. direction) or wayDistance:gsub("_", " "), 1, 1, 1)
-        end
-        local place = zoneName or ""
-        if area ~= "" then
-            place = place ~= "" and (area .. ", " .. place) or area
-        end
-        if wayOnMap then
-            place = place .. " (" .. wayX .. ", " .. wayY .. ")"
-        end
-        if place ~= "" then
-            GameTooltip:AddLine(place, 0.7, 0.7, 0.7)
-        end
-        local continentName = continent and select(continent, GetMapContinents())
-        if continentName then
-            GameTooltip:AddLine(continentName, 0.7, 0.7, 0.7)
-        end
-        if wayOnMap and WaypointAddon() then
-            GameTooltip:AddLine("Click for a waypoint", 0.5, 1, 0.5)
-        end
-    elseif objectId then
+    if objectId then
         local info = objectInfo[objectId]
         if not info then
             return
@@ -766,10 +700,12 @@ local function OnLinkEnter(self, link)
         RequestItem(link:match("^item:(%d+)"))
         GameTooltip:AddLine("Loading item...", 0.6, 0.6, 0.6)
         pendingLink, pendingOwner = link, self
+    elseif link:match("^aic") then
+        return -- a link of ours that is made no longer, in a transcript an older version kept
     else
         GameTooltip:SetHyperlink(link)
     end
-    local travel = state.travel and (npcId or dungeonId or placeX or objectId or wayOnMap or link:match("^quest:"))
+    local travel = state.travel and (npcId or dungeonId or placeX or objectId or link:match("^quest:"))
     local first = AddClickLines(link, travel)
     -- The client fills a quest's tooltip a moment after it opens and drops what was added to it:
     -- the lines are put back once that has happened.
@@ -869,14 +805,6 @@ local function OnLinkClick(self, link, text, mouseButton)
         return
     end
     local placeZone, placeX, placeY, placeTitle = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+):?(.*)$")
-    if not placeZone then
-        placeZone, placeX, placeY = link:match("^aicway:(%d+):([%d%.]+):([%d%.]+):")
-        if placeZone and tonumber(placeX) == 0 and tonumber(placeY) == 0 then
-            -- Inside a dungeon: the tooltip says where, there is no map to point on.
-            return
-        end
-        placeTitle = placeZone and WaypointSubject(self, link) or placeTitle
-    end
     if placeZone then
         if IsAltKeyDown() and state.travel then
             SendAddonMessage(PREFIX, "GO~zonexy~" .. placeZone .. "~" .. placeX .. "~" .. placeY, "WHISPER",
@@ -908,7 +836,9 @@ local function OnLinkClick(self, link, text, mouseButton)
         return
     end
     -- Standard handling: tooltip window, shift-click to link in chat, ctrl-click to preview.
-    SetItemRef(link, text, mouseButton)
+    if not link:match("^aic") then
+        SetItemRef(link, text, mouseButton)
+    end
 end
 
 ----------------------------------------------------------------------
@@ -934,97 +864,189 @@ end
 -- SimpleHTML works out where its links can be hovered when the text is set,
 -- from where the block is on screen at that moment. A block that has moved
 -- since (new layout, scrolling) keeps the old areas, which then cover only a
--- sliver of the link, so the text is set again once things have settled.
+-- sliver of the link, so the text is set again once things have settled. Only
+-- the blocks in view: the others get their turn when they are scrolled to.
 local function RefreshLinks()
+    local top = scroll:GetVerticalScroll()
+    local bottom = top + scroll:GetHeight()
     for _, block in ipairs(blocks) do
-        if block:IsShown() and block.shownText then
+        if block.shown and block.top < bottom and block.top + block.height > top then
             block:SetText(block.shownText)
         end
     end
+end
+
+-- The line under the transcript while a question is open ("Thinking..."): its words, nil when there is none, and
+-- how many of the one to three dots at its end are shown.
+local statusText
+local statusDots, statusTick = 1, 0
+
+local function DrawStatus()
+    statusLine:SetText(COLOR_NOTE .. statusText .. string.rep(".", statusDots) .. "|r")
+end
+
+-- What the last layout was made with and came to: the width (nil: all of it has to be made anew), the space the
+-- "AI:" label takes, the height of the whole.
+local laidWidth, answerIndent, laidTotal
+
+local function MeasureLine(line, width)
+    -- SimpleHTML does not report its content height; a FontString
+    -- with the same font, width and text does.
+    measure:SetWidth(width)
+    measure:SetText(line)
+    return math.max(measure:GetHeight(), 12) + 2
 end
 
 -- One SimpleHTML block per line of text. A block holding several paragraphs
 -- draws the blank lines between them but leaves them out when working out
 -- where its links are, so the hover areas end up above the links they belong
 -- to. A block that never contains a line break cannot drift like that.
+--
+-- Measuring a line and setting a block's text are what costs, and this runs for
+-- every bit of a streamed answer: an entry that stands where it stood with the
+-- same text is passed over, and a block is only told what is new to it.
 local function Relayout()
+    needsLayout = false
     local width = child:GetWidth()
+    local fresh = width ~= laidWidth
+    if fresh then
+        laidWidth = width
+        -- Answers hang to the right of their "AI:" label, every line of them,
+        -- wrapped ones included.
+        measure:SetWidth(width)
+        measure:SetText(AI_LABEL)
+        answerIndent = math.ceil(measure:GetStringWidth()) + 6
+        for _, block in ipairs(blocks) do
+            block.shownText = nil
+        end
+        for _, label in ipairs(labels) do
+            label.top = nil
+        end
+        ApplyFont(statusLine)
+        statusLine:SetWidth(width)
+    end
+    local moved = fresh
     local total = 0
     local used = 0
     local labelsUsed = 0
-    -- Answers hang to the right of their "AI:" label, every line of them,
-    -- wrapped ones included.
-    measure:SetWidth(width)
-    measure:SetText(AI_LABEL)
-    local answerIndent = math.ceil(measure:GetStringWidth()) + 6
     for _, entry in ipairs(state.entries) do
-        local indent = entry.answer and answerIndent or 0
-        local needsLabel = entry.answer and not entry.continued
-        measure:SetWidth(width - indent)
-        local text = entry.prefix .. entry.text
-        if entry.streaming then
-            text = text .. COLOR_NOTE .. "_|r"
-        end
-        if used > 0 and not entry.continued then
-            total = total + ENTRY_GAP
-        end
-        local afterBlank = false
-        for line in (text .. "\n"):gmatch("(.-)\n") do
-            if line:match("^%s*$") then
-                -- Several empty lines in a row take no more room than one.
-                if not afterBlank then
-                    afterBlank = true
-                    total = total + BLANK_LINE_HEIGHT
-                end
-            else
-                afterBlank = false
-                used = used + 1
-                local block = blocks[used]
-                if not block then
-                    block = CreateBlock()
-                    blocks[used] = block
-                end
-                -- SimpleHTML does not report its content height; a FontString
-                -- with the same font, width and text does.
-                measure:SetText(line)
-                local height = math.max(measure:GetHeight(), 12) + 2
-
-                block:ClearAllPoints()
-                block:SetPoint("TOPLEFT", child, "TOPLEFT", indent, -total)
-                block:SetWidth(width - indent)
-                block:SetHeight(height)
-                block:SetText(line)
-                block.shownText = line
-                block:Show()
-                if needsLabel then
-                    needsLabel = false
-                    labelsUsed = labelsUsed + 1
-                    local label = labels[labelsUsed]
-                    if not label then
-                        label = child:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
-                        label:SetJustifyH("LEFT")
-                        labels[labelsUsed] = label
-                    end
-                    ApplyFont(label)
-                    label:ClearAllPoints()
-                    label:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -total)
-                    label:SetText(AI_LABEL)
-                    label:Show()
-                end
-                total = total + height
+        local laid = entry.laid
+        if not fresh and laid and laid.used == used and laid.top == total and laid.labelsUsed == labelsUsed
+            and laid.text == entry.text and laid.prefix == entry.prefix and laid.answer == entry.answer
+            and laid.continued == entry.continued and laid.streaming == entry.streaming then
+            total = laid.bottom
+            used = used + laid.count
+            labelsUsed = labelsUsed + laid.labels
+        else
+            laid = { used = used, top = total, labelsUsed = labelsUsed, text = entry.text, prefix = entry.prefix,
+                answer = entry.answer, continued = entry.continued, streaming = entry.streaming }
+            entry.laid = laid
+            local indent = entry.answer and answerIndent or 0
+            local needsLabel = entry.answer and not entry.continued
+            local text = entry.prefix .. entry.text
+            if entry.streaming then
+                text = text .. COLOR_NOTE .. "_|r"
             end
+            if used > 0 and not entry.continued then
+                total = total + ENTRY_GAP
+            end
+            local afterBlank = false
+            for line in (text .. "\n"):gmatch("(.-)\n") do
+                if line:match("^%s*$") then
+                    -- Several empty lines in a row take no more room than one.
+                    if not afterBlank then
+                        afterBlank = true
+                        total = total + BLANK_LINE_HEIGHT
+                    end
+                else
+                    afterBlank = false
+                    used = used + 1
+                    local block = blocks[used]
+                    if not block then
+                        block = CreateBlock()
+                        blocks[used] = block
+                    end
+                    local same = block.shownText == line and block.indent == indent
+                    if not same then
+                        block.height = MeasureLine(line, width - indent)
+                    end
+                    if not same or block.top ~= total then
+                        moved = moved or block.top ~= total
+                        block:ClearAllPoints()
+                        block:SetPoint("TOPLEFT", child, "TOPLEFT", indent, -total)
+                        block.top = total
+                    end
+                    if not same then
+                        block:SetWidth(width - indent)
+                        block:SetHeight(block.height)
+                        block:SetText(line)
+                        block.shownText, block.indent = line, indent
+                    end
+                    if not block.shown then
+                        block:Show()
+                        block.shown = true
+                        moved = true
+                    end
+                    if needsLabel then
+                        needsLabel = false
+                        labelsUsed = labelsUsed + 1
+                        local label = labels[labelsUsed]
+                        if not label then
+                            label = child:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
+                            label:SetJustifyH("LEFT")
+                            labels[labelsUsed] = label
+                        end
+                        if label.top ~= total then
+                            ApplyFont(label)
+                            label:ClearAllPoints()
+                            label:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -total)
+                            label:SetText(AI_LABEL)
+                            label.top = total
+                        end
+                        label:Show()
+                    end
+                    total = total + block.height
+                end
+            end
+            laid.bottom = total
+            laid.count = used - laid.used
+            laid.labels = labelsUsed - laid.labelsUsed
         end
     end
     for i = used + 1, #blocks do
-        blocks[i]:Hide()
+        if blocks[i].shown then
+            blocks[i]:Hide()
+            blocks[i].shown = false
+        end
     end
     for i = labelsUsed + 1, #labels do
         labels[i]:Hide()
     end
+    if statusText then
+        if used > 0 then
+            total = total + ENTRY_GAP
+        end
+        statusLine:ClearAllPoints()
+        statusLine:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -total)
+        DrawStatus()
+        statusLine:Show()
+        -- Room for all three dots, so that the dots can move without a new layout.
+        total = total + MeasureLine(statusText .. "...", width)
+    else
+        statusLine:SetText("")
+        statusLine:Hide()
+    end
     measure:SetText("")
-    child:SetHeight(math.max(total, 1))
-    needsScroll = true
-    layoutPending = true
+    if total ~= laidTotal then
+        laidTotal = total
+        child:SetHeight(math.max(total, 1))
+        moved = true
+    end
+    -- An answer that only grew within its last line has moved nothing: the view stays, and so do the links.
+    if moved then
+        needsScroll = true
+        layoutPending = true
+    end
 end
 
 -- `text` must already be display-ready (sanitized or decoded).
@@ -1032,7 +1054,11 @@ local function AddEntry(prefix, text, continued)
     local entry = { prefix = prefix, text = text or "", continued = continued }
     table.insert(state.entries, entry)
     while #state.entries > MAX_ENTRIES do
-        table.remove(state.entries, 1)
+        -- The blocks of the oldest entry go behind the others, so that every other line keeps its own.
+        local laid = table.remove(state.entries, 1).laid
+        for _ = 1, laid and laid.count or 0 do
+            table.insert(blocks, table.remove(blocks, 1))
+        end
     end
     return entry
 end
@@ -1045,36 +1071,14 @@ end
 -- The answer block currently being streamed into.
 local current
 
--- Grey progress line shown while the server looks things up; gone once the answer starts.
-local statusEntry
-
+-- The grey progress line, shown while the server looks things up; gone once the answer starts.
 local function ClearStatus()
-    if not statusEntry then
-        return
-    end
-    for i, entry in ipairs(state.entries) do
-        if entry == statusEntry then
-            table.remove(state.entries, i)
-            break
-        end
-    end
-    statusEntry = nil
-end
-
--- The line ends in one to three dots that keep moving, so it is plain that something is happening.
-local statusText, statusDots, statusTick = "", 1, 0
-
-local function DrawStatus()
-    statusEntry.prefix = COLOR_NOTE .. statusText .. string.rep(".", statusDots) .. "|r"
-    Relayout()
+    statusText = nil
 end
 
 local function SetStatus(text)
-    if not statusEntry then
-        statusEntry = AddEntry("", "")
-    end
     statusText = text:gsub("%.+$", "")
-    DrawStatus()
+    Relayout()
 end
 
 -- Where the question stands in the server's queue: 1 is the next to be answered. 0 comes once it is being answered,
@@ -1087,9 +1091,9 @@ local function ShowQueuePlace(place)
     end
 end
 
--- Called every frame while the panel is shown.
+-- Called every frame while the panel is shown. The dots keep moving, so it is plain that something is happening.
 local function AnimateStatus()
-    if not statusEntry or GetTime() - statusTick < 0.4 then
+    if not statusText or GetTime() - statusTick < 0.4 then
         return
     end
     statusTick = GetTime()
@@ -1146,9 +1150,8 @@ local function RetractAnswer()
     state.entries = kept
     current = nil
     -- What the text taken back left open: its last link and waypoint belong to nothing that comes after.
-    lineSubject = nil
     pendingWay, trimNext, lastWayKey = nil, nil, nil
-    if statusEntry then
+    if statusText then
         Relayout()
     else
         -- The call that wrote it broke off and is made again: an empty panel would look like the end.
@@ -1192,7 +1195,7 @@ local function AppendAnswer(text)
             current.answerId = state.activeId
         end
     end
-    Relayout()
+    needsLayout = true
 end
 
 -- The answer's last line has no line break behind it, so a waypoint still waiting for a link on that
@@ -1206,7 +1209,6 @@ end
 
 local function FinishAnswer()
     ClearStatus()
-    lineSubject = nil
     pendingWay, trimNext, lastWayKey = nil, nil, nil
     if current then
         current.streaming = nil
@@ -1328,7 +1330,7 @@ end
 local function Reset()
     SendRaw("RESET")
     current = nil
-    statusEntry = nil
+    ClearStatus()
     state.activeId = nil
     state.entries = {}
     stickToEnd = true
@@ -1359,9 +1361,12 @@ local function OnServerMessage(message)
             local last = state.entries[#state.entries]
             local alreadyMarked = last and last.prefix and last.prefix:find(SESSION_DIVIDER, 1, true)
             local remembered = rest:find("~history", 1, true)
-            if not remembered then
-                -- What the links of an earlier session said of the player: it may be out of date, or of another
-                -- character of this account, which shares the saved transcript.
+            if remembered then
+                wayInfo = keptWays or wayInfo
+            else
+                -- The ways of an earlier session stay out: how far a thing was then says nothing now, and a click asks
+                -- the server where it is from here. The same goes for what the links said of the player: it may be
+                -- out of date, or of another character of this account, which shares the saved transcript.
                 for _, info in pairs(npcInfo) do
                     info.reaction = nil
                 end
@@ -1469,6 +1474,7 @@ end
 local TEXT_MARGIN = 12 + 32 + 4
 
 local needsResize = false
+local resizedAt = 0
 
 -- Makes the panel match the settings. Safe to call whenever one changes.
 local function ApplySettings()
@@ -1481,6 +1487,7 @@ local function ApplySettings()
     for _, block in ipairs(blocks) do
         ApplyFont(block)
     end
+    laidWidth = nil
     Relayout()
 end
 
@@ -1633,6 +1640,8 @@ local function CreateUI()
     frame:SetMaxResize(1000, 900)
     frame:SetScript("OnSizeChanged", function()
         needsResize = true
+        -- The text is fitted to the new size up to 0.1 s later; the end moves away now, not by the player's hand.
+        layoutPending = true
     end)
     frame:SetBackdropBorderColor(0.6, 0.6, 0.6, 1)
     frame:EnableMouse(true)
@@ -1734,6 +1743,9 @@ local function CreateUI()
         end
     end)
     frame:SetScript("OnShow", function()
+        -- The lines are measured anew: the layout made at login comes before the panel was ever drawn.
+        laidWidth = nil
+        needsLayout = true
         layoutPending = true
         needsScroll = true
     end)
@@ -1751,6 +1763,10 @@ local function CreateUI()
     measure:SetNonSpaceWrap(true)
     measure:SetAlpha(0)
     ApplyFont(measure)
+
+    statusLine = child:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
+    statusLine:SetJustifyH("LEFT")
+    statusLine:SetNonSpaceWrap(true)
 
     -- Corner grip: drag to resize; the new size is kept.
     local grip = CreateFrame("Button", nil, frame)
@@ -1886,10 +1902,17 @@ local function CreateUI()
     end)
 
     frame:SetScript("OnUpdate", function()
-        if needsResize then
-            -- Follow the corner grip while it is being dragged.
+        if needsResize and GetTime() - resizedAt >= 0.1 then
+            -- Follow the border while it is being dragged. Another width wraps every line anew, so not each frame.
             needsResize = false
+            resizedAt = GetTime()
             child:SetWidth(frame:GetWidth() - TEXT_MARGIN)
+            needsLayout = true
+            -- Another height moves the end of the text, also where no line has moved.
+            needsScroll = true
+            layoutPending = true
+        end
+        if needsLayout then
             Relayout()
         end
         AnimateStatus()
@@ -1985,7 +2008,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             dungeonInfo = db.dungeonInfo or dungeonInfo
             memberInfo = db.memberInfo or memberInfo
             placeNames = db.placeNames or placeNames
-            wayInfo = db.wayInfo or wayInfo
+            keptWays = db.wayInfo
             objectInfo = db.objectInfo or objectInfo
             questInfo = db.questInfo or questInfo
             state.restoredEntries = #db.transcript > 0
@@ -2015,11 +2038,8 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         if db.keepTranscript then
             db.transcript = {}
             for _, entry in ipairs(state.entries) do
-                if entry ~= statusEntry then
-                    table.insert(db.transcript,
-                        { prefix = entry.prefix, text = entry.text, continued = entry.continued,
-                            answer = entry.answer })
-                end
+                table.insert(db.transcript,
+                    { prefix = entry.prefix, text = entry.text, continued = entry.continued, answer = entry.answer })
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
             db.memberInfo, db.placeNames, db.objectInfo = memberInfo, placeNames, objectInfo

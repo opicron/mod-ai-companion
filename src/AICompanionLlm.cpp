@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string_view>
 #include <utility>
@@ -315,6 +316,43 @@ void Apply(Corrections const& corrections, nlohmann::json& body)
     if (corrections.NoTemplateArguments)
         body.erase("chat_template_kwargs");
 }
+
+// A connection that stood idle for longer than this is not used again: something on the way may have dropped it
+// without a word, and the request would wait for its whole timeout.
+constexpr std::chrono::seconds MaxIdleConnection{ 30 };
+// A request that goes out just as the server closes the connection fails at once; one that fails later than this was
+// being worked on.
+constexpr std::chrono::seconds MaxStaleReply{ 1 };
+
+// The connection of one worker to the model server, kept open from one call to the next.
+struct ModelConnection
+{
+    std::string Origin; // the scheme, host and port it goes to
+    std::unique_ptr<httplib::Client> Client;
+    std::chrono::steady_clock::time_point Used{}; // when the last request on it was over
+};
+
+// The calling worker's client for the model server at `origin`. A connection it still holds is good for another
+// request: between two requests a server sends nothing, so anything waiting there is its end.
+httplib::Client& ClientFor(ModelConnection& connection, std::string const& origin)
+{
+    if (!connection.Client || connection.Origin != origin)
+    {
+        connection.Client = std::make_unique<httplib::Client>(origin);
+        connection.Client->set_keep_alive(true);
+        // Head and body go out in two writes: without this the end of the body may be held back until the server
+        // has confirmed what went before it.
+        connection.Client->set_tcp_nodelay(true);
+        connection.Origin = origin;
+    }
+
+    httplib::Client& client = *connection.Client;
+    if (client.is_socket_open() && (std::chrono::steady_clock::now() - connection.Used > MaxIdleConnection
+            || httplib::detail::select_read(client.socket(), 0, 0) != 0))
+        client.stop();
+
+    return client;
+}
 }
 
 StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
@@ -348,18 +386,25 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
     if (!config.apiKey.empty())
         headers.emplace("Authorization", "Bearer " + config.apiKey);
 
-    // One request, sent again for each field the server turns out to reject (three exist).
-    for (uint32_t attempt = 0;; ++attempt)
+    // Each worker thread has its own, so no lock is needed; Interrupt, the one use from another thread, is a call
+    // the client allows from there, and it is taken back before this function returns.
+    thread_local ModelConnection connection;
+
+    // One request, sent again for each field the server turns out to reject (three exist), and once when the server
+    // had just closed the connection kept from the call before.
+    for (uint32_t attempt = 0;;)
     {
         nlohmann::json request = body;
         Apply(CorrectionsFor(correctionsKey), request);
 
-        httplib::Client client((url.Secure ? "https://" : "http://") + url.Host + ":" + std::to_string(url.Port));
+        httplib::Client& client = ClientFor(connection,
+            (url.Secure ? "https://" : "http://") + url.Host + ":" + std::to_string(url.Port));
+        bool const kept = client.is_socket_open();
         client.set_connection_timeout(std::min<time_t>(timeoutSeconds, connectSeconds));
         client.set_read_timeout(timeoutSeconds);
         client.set_write_timeout(timeoutSeconds);
 
-        // Takes the way to interrupt the request back before the client it closes is gone.
+        // Takes the way to interrupt the request back: the client's next request is another one.
         struct OpenRequest
         {
             StreamSink& Sink;
@@ -379,6 +424,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
 
         SseReader reader(sink);
         bool timedOut = false;
+        auto const sent = std::chrono::steady_clock::now();
 
         // Player text is not guaranteed to be valid UTF-8; replace rather than throw.
         httplib::Result const result = client.Post(url.Path, headers,
@@ -396,8 +442,15 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
                 return false;
             });
 
+        connection.Used = std::chrono::steady_clock::now();
         if (sink.Cancel.load())
             return out;
+
+        // Nothing of a reply came: the server had closed the kept connection when the request reached it. That says
+        // nothing about the server, so it is no failed call: the request goes out again at once on a new connection
+        // (a failed one is closed, so this happens once).
+        if (!result && kept && !timedOut && reader.Head().empty() && connection.Used - sent < MaxStaleReply)
+            continue;
 
         if (timedOut)
         {
@@ -418,6 +471,7 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
             std::string const field = RejectedParameter(reader.Head());
             if (!field.empty() && LearnRejection(correctionsKey, field))
             {
+                ++attempt;
                 LOG_WARN("module.aicompanion", "mod-ai-companion: model {} does not accept \"{}\"; sending "
                     "requests without it from now on", config.model, field);
                 continue;

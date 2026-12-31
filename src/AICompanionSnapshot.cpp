@@ -400,9 +400,53 @@ std::string DescribePet(Player* player)
     return Acore::StringFormat("Pet: none out now (its pet {}, level {}, is dismissed, dead or not summoned)\n",
         kept->Name, kept->Level);
 }
+
+// What a quest in progress still asks for, once something of it has been counted: "3x Tough Wolf Meat, 2x Kobold
+// Worker". Empty before that and for a quest that counts nothing. What the quest itself hands over is no progress,
+// unless it asks for more of it. One with every count full that is still in progress waits for something else (an area
+// to explore).
+std::string QuestLeft(Player* player, Quest const& quest)
+{
+    auto const found = player->getQuestStatusMap().find(quest.GetQuestId());
+    if (found == player->getQuestStatusMap().end())
+        return {};
+
+    bool begun = false;
+    std::string left;
+    auto const add = [&begun, &left](uint32 have, uint32 needed, std::string const& name)
+    {
+        begun = begun || (have && needed);
+        if (have < needed && !name.empty())
+            left += Acore::StringFormat("{}{}x {}", left.empty() ? "" : ", ", needed - have, name);
+    };
+    for (uint32 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+        if (int32 const target = quest.RequiredNpcOrGo[i])
+        {
+            // By the words of the quest log, where the quest has its own for it.
+            std::string name = quest.ObjectiveText[i];
+            if (CreatureTemplate const* creature = name.empty() && target > 0 ? sObjectMgr->GetCreatureTemplate(target)
+                                                                              : nullptr)
+                name = creature->Name;
+            else if (GameObjectTemplate const* object = name.empty() && target < 0
+                    ? sObjectMgr->GetGameObjectTemplate(-target) : nullptr)
+                name = object->name;
+
+            add(found->second.CreatureOrGOCount[i], quest.RequiredNpcOrGoCount[i], name);
+        }
+
+    // Counted with the bank, as the game counts a quest's items.
+    for (uint32 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+        if (uint32 const item = quest.RequiredItemId[i]; item && (item != quest.GetSrcItemId()
+            || quest.RequiredItemCount[i] > std::max<uint32>(quest.GetSrcItemCount(), 1)))
+            if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item))
+                add(player->GetItemCount(item, true), quest.RequiredItemCount[i], proto->Name1);
+
+    add(found->second.PlayerCount, quest.GetPlayersSlain(), "enemy player");
+    return !begun ? std::string() : left.empty() ? "all counts done" : left;
+}
 }
 
-std::string BuildSnapshot(Player* player, std::size_t* settled)
+std::string BuildSnapshot(Player* player, std::size_t* settled, std::size_t* clock)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
     uint8 const cls = player->getClass();
@@ -510,9 +554,15 @@ std::string BuildSnapshot(Player* player, std::size_t* settled)
     // "not finished" from a missing note, the model looks each quest up instead. Who takes a finished quest and
     // where is left to the quest lookups, and the heading says so: with the taker on each line "which of my
     // quests can I hand in" was answered from this list, with lines the model wrote and no entry of the server.
+    // What is left of a quest changes with every kill: it stands apart from this list, among the changing lines, and
+    // is short, as all of those have to fit into one block of the model server (AICompanion.CacheBlockTokens).
+    constexpr std::size_t MaxLeftBytes = 200;
+    std::string left;
+    uint32 leftOut = 0;
     std::string quests;
     uint32 questCount = 0;
     uint32 readyCount = 0;
+    uint32 failedCount = 0;
     for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
     {
         uint32 const questId = player->GetQuestSlotQuestId(slot);
@@ -531,7 +581,18 @@ std::string BuildSnapshot(Player* player, std::size_t* settled)
             state = "ready to turn in";
         }
         else if (status == QUEST_STATUS_FAILED)
+        {
+            ++failedCount;
             state = "failed";
+        }
+        else if (std::string const toDo = QuestLeft(player, *quest); !toDo.empty())
+        {
+            std::string const part = Acore::StringFormat("{}quest:{} {}", left.empty() ? "" : "; ", questId, toDo);
+            if (left.empty() || left.size() + part.size() <= MaxLeftBytes)
+                left += part;
+            else
+                ++leftOut;
+        }
 
         ++questCount;
         quests += Acore::StringFormat("- quest:{} {} (level {}{}) - {}\n", questId, quest->GetTitle(),
@@ -539,8 +600,9 @@ std::string BuildSnapshot(Player* player, std::size_t* settled)
     }
 
     tail += quests.empty() ? "Quest log: empty\n"
-        : Acore::StringFormat("Quest log ({} quests, {} ready to turn in; who takes a quest and where, and what one "
-              "still needs, is not in this list: that takes a lookup):\n", questCount,
+        : Acore::StringFormat("Quest log ({} quests, {} ready to turn in; what is left of those begun is said below, "
+              "any other in progress has nothing counted yet; who takes a quest, and where to do it, is not in this "
+              "state: that takes a lookup):\n", questCount,
               readyCount ? std::to_string(readyCount) : std::string("none")) + quests;
 
     // The core refuses a daily quest once all of these slots are taken (SatisfyQuestDay); the Dungeon Finder's own
@@ -651,6 +713,10 @@ std::string BuildSnapshot(Player* player, std::size_t* settled)
     tail += locks.empty() ? "Instance locks: none (saved to no dungeon or raid)\n" : "Instance locks:\n" + locks;
 
     std::size_t const changing = tail.size();
+    if (questCount > readyCount + failedCount)
+        tail += "Left to do on quests begun: " + (left.empty() ? std::string("nothing counted yet") : left)
+            + (leftOut ? Acore::StringFormat("; and {} more begun, not named here", leftOut) : std::string()) + "\n";
+
     // At the level cap the next-level field is 0: the line was left out, and "am I max level" had no fact. Rested
     // experience and the flag that turns experience off are the character's own state, read from the core.
     std::string const noGain = player->HasPlayerFlag(PLAYER_FLAGS_NO_XP_GAIN) ? "; experience gain is turned off"
@@ -706,6 +772,7 @@ std::string BuildSnapshot(Player* player, std::size_t* settled)
         where += " (this is where the player is right now)\n";
     }
 
+    std::size_t const timeAt = tail.size() + where.size();
     {
         time_t const now = GameTime::GetGameTime().count();
         tm local{};
@@ -730,6 +797,9 @@ std::string BuildSnapshot(Player* player, std::size_t* settled)
 
     if (settled)
         *settled = out.size() + changing;
+
+    if (clock)
+        *clock = out.size() + timeAt;
 
     return out + tail;
 }

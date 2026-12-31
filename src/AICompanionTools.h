@@ -9,6 +9,8 @@
 #include "AICompanionChecks.h"
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -69,9 +71,17 @@ void ZoneToMap(float& x, float& y, std::uint32_t zoneId);
 // map, but nobody calls Silvermoon "Outland".
 std::string LandOf(std::uint32_t map, float x, float y);
 
-// The tool definitions sent to the model: ToolDefinitionsJson(), with the compact tools switched on
-// in the configuration standing in for the lookups they replace. Safe from any thread.
-std::string ToolDefinitionsFor();
+// The tool definitions sent to the model, as text and parsed.
+struct ToolDefinitions
+{
+    std::string    Text;
+    nlohmann::json Parsed;
+};
+
+// ToolDefinitionsJson(), with the compact tools switched on in the configuration standing in for the lookups they
+// replace. Put together once, and again when a reload has changed those settings; a question that is being answered
+// then keeps the ones it holds. Safe from any thread.
+std::shared_ptr<ToolDefinitions const> ToolDefinitionsFor();
 
 // AICompanion.ShortDefinitions: a short description for something that is no lookup or argument (it is never
 // sent), and a lookup or argument without one (it keeps its full description). Empty when they match.
@@ -87,6 +97,8 @@ std::string ClassicToolName(std::string const& name, std::string const& argument
 // lookup holds the answer. The session then marks a row answer that is put together when it is complete as general
 // knowledge in the server's own words; one that goes out while it is written says it itself (MarkedByAnswer).
 inline constexpr std::string_view GeneralKnowledgeTool = "general_knowledge";
+// What the model reads as its result; `marked` says who marks the answer (MarkedByServer or MarkedByAnswer).
+std::string GeneralKnowledgeNote(std::string_view marked);
 
 // Runs one tool call and returns its result as text for the model. Unknown
 // tools and bad arguments produce an explanatory message, never an exception.
@@ -119,7 +131,7 @@ std::string ProficiencyLine(Player* player);
 // Worked out from the game's data, so "my capital" is not left to the model's memory.
 std::string HomeCityLine(Player* player);
 
-// "Hearthstone: item:6948 Hearthstone is ready to use", or how long its cooldown still runs: the way home the
+// "Hearthstone: item:6948 Hearthstone is ready to use", or how long its cooldown still runs: every way home the
 // character carries (an item or a spell of its own), for the end of the character sheet. World thread only.
 std::string HomeWayLine(Player* player);
 

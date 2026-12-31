@@ -29,6 +29,7 @@ struct Config
     uint32_t    maxQueue = 8;
     uint32_t    flushIntervalMs = 200;
     uint32_t    historyTurns = 6;
+    bool        historyInQuestion = false; // the earlier turns go as text into the question's message
     uint32_t    cooldownSeconds = 2;
     uint32_t    maxRequestChars = 1000;
     std::string systemPrompt;

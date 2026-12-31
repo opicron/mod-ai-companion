@@ -293,6 +293,7 @@ In a test of 90 questions, `handles` answered in 4 seconds on average against 6 
 | `AICompanion.Workers` | `2` | Questions answered at the same time. |
 | `AICompanion.MaxQueue` | `8` | Questions allowed to wait. |
 | `AICompanion.HistoryTurns` | `6` | Earlier exchanges remembered per player. |
+| `AICompanion.HistoryInQuestion` | `0` | Where the earlier questions and answers of a conversation stand in the request. `0`: as messages of their own in front of the character state. `1`: as text inside the message of the question, so that a follow-up question has the same messages as a first one. That helps a model server that reuses an earlier prompt only up to its first difference. |
 | `AICompanion.CooldownSeconds` | `2` | Pause between questions per player. |
 | `AICompanion.MaxRequestChars` | `1000` | Longest question. |
 | `AICompanion.SystemPrompt` | see file | The instructions for the model. |

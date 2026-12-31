@@ -63,6 +63,7 @@ void LoadConfig()
     c.maxQueue        = sConfigMgr->GetOption<uint32>("AICompanion.MaxQueue", 8);
     c.flushIntervalMs = sConfigMgr->GetOption<uint32>("AICompanion.FlushIntervalMs", 200);
     c.historyTurns    = sConfigMgr->GetOption<uint32>("AICompanion.HistoryTurns", 6);
+    c.historyInQuestion = sConfigMgr->GetOption<bool>("AICompanion.HistoryInQuestion", false);
     c.cooldownSeconds = sConfigMgr->GetOption<uint32>("AICompanion.CooldownSeconds", 2);
     c.maxRequestChars = sConfigMgr->GetOption<uint32>("AICompanion.MaxRequestChars", 1000);
     c.systemPrompt    = sConfigMgr->GetOption<std::string>("AICompanion.SystemPrompt", DefaultSystemPrompt);

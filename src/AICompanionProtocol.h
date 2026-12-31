@@ -10,12 +10,13 @@
 // A message is at most 255 bytes including the envelope.
 //
 //   client -> server                      server -> client
-//   HELLO~<protocol>                      READY~<protocol>[~travel][~history] | OFF~<reason>
+//   HELLO~<protocol>                      READY~<protocol>[~travel]~way[~history] | OFF~<reason>
 //   REQ~<id>~<i>/<n>~<text chunk>         D~<id>~<escaped text>
 //   CANCEL~<id>                           END~<id>
 //   RESET                                 ERR~<id>~<reason>
 //   GO~<kind>~<id>                        NOTE~<escaped text>
 //   GO~zonexy~<zone>~<x>~<y>
+//   WAY~<kind>~<id>                       WP~<zone id>~<x>~<y>~<zone name>~<title> | NOTE~<escaped text>
 //                                         T~<id>~<tool name> <arguments>
 //                                         K~<id>[~<place>]
 //                                         X~<id>
@@ -24,8 +25,13 @@
 // a point on a zone map (zone = area id or English name, x and y = map
 // percentages); the
 // answer is a NOTE, which the addon prints as a line of its own. READY carries
-// "travel" when the player may use GO, and "history" when the server still remembers this
-// login's conversation.
+// "travel" when the player may use GO, "way" when the server answers WAY, and "history" when
+// it still remembers this login's conversation.
+//
+// WAY asks where a link's target is, seen from where the player stands now (kinds as for GO): the
+// addon sends it on a click on a link that no waypoint came with (see \Lp below). WP is the place,
+// for the player's waypoint addon (x, y in percent of the zone map; title: what the waypoint is
+// called); a target without a place on a zone map is answered with a NOTE that says so.
 //
 // One T per lookup the model makes, under the lookup's own name (find_items, not
 // "find"), escaped like D text and cut short if long; the addon shows it as progress.
@@ -60,7 +66,14 @@
 //   \Lt<style>^<text>\E                                  a styled part of a row; style is d (dim),
 //                                                        g (good), w (warn) or b (bad). Protocol 2.
 //   \L$<copper>\E                                        an amount of money, drawn as coins. Protocol 2.
-//   \Lp<zone id>^<x>^<y>^<zone name>\E                   place on a zone map (x, y in percent)
+//   \Lp<zone id>^<x>^<y>^<zone name>[^<label>]\E        place on a zone map (x, y in percent), shown as its label
+//                                                        from protocol 3
+//   \Lp<zone id>^<x>^<y>^<zone name>^><distance>;<area>\E   a waypoint: where the thing in the link before it on
+//                                                        the line stands ("440", "51.0", "29.3", "Tanaris",
+//                                                        ">193 yd SW;Gadgetzan"). Not shown: the link's tooltip
+//                                                        says it and a click on the link leads there. 0, 0: inside
+//                                                        a dungeon, no place on a map. With no link before it on
+//                                                        its line it is drawn at the line's end, as its area
 //   \Lm<name>^<level>^<class>^<spec, role>^<item level>^<status>\E   character (group member)
 // The addon turns these into hyperlinks. A link is never split across messages.
 //
@@ -68,8 +81,10 @@
 // [[dungeon:ID]], and copies [[loc:ZONE:X:Y]] markers from tool results for places.
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace AICompanion
 {
@@ -165,6 +180,78 @@ inline std::string TakeEscapedPiece(std::string_view raw, std::size_t& offset, s
         }
     }
     return out;
+}
+
+// The front of `text` as what stands in `most` D messages (one more when the last link had no room behind the text
+// before it): escaped, each [[kind:id]] marker as the token `resolve` makes of what is between its brackets (nothing:
+// not a marker, its brackets go out as text), each token whole in one message. Advances `offset` past what was taken.
+// Text that may still become a marker or a complete UTF-8 sequence is left unless `final`.
+inline std::vector<std::string> DeltaPieces(std::string_view text, std::size_t& offset, std::size_t most, bool final,
+    std::function<std::string(std::string_view)> const& resolve)
+{
+    std::vector<std::string> pieces;
+    std::string piece;
+    auto const flushPiece = [&]
+    {
+        if (piece.empty())
+            return;
+
+        pieces.push_back(std::move(piece));
+        piece.clear();
+    };
+
+    while (pieces.size() < most && offset < text.size())
+    {
+        std::size_t const marker = text.find("[[", offset);
+        std::size_t textEnd = marker;
+        if (marker == std::string_view::npos)
+            // A lone '[' at the very end may be the first half of a marker.
+            textEnd = !final && text.back() == '[' ? text.size() - 1 : text.size();
+
+        if (offset < textEnd)
+        {
+            bool const segmentFinal = final || textEnd < text.size();
+            piece += TakeEscapedPiece(text.substr(0, textEnd), offset, DeltaBudget - piece.size(), segmentFinal);
+            if (offset < textEnd)
+            {
+                // Either the message is full, or the tail is an unfinished UTF-8 sequence.
+                if (piece.empty())
+                    break;
+
+                flushPiece();
+                continue;
+            }
+        }
+
+        if (marker == std::string_view::npos)
+            break;
+
+        std::size_t const close = text.find("]]", marker + 2);
+        if (close == std::string_view::npos && !final && text.size() - marker <= MaxMarkerLength)
+            break;
+
+        std::string const link = close != std::string_view::npos && close - marker <= MaxMarkerLength
+            ? resolve(text.substr(marker + 2, close - marker - 2)) : std::string();
+        if (link.empty())
+        {
+            // Not a marker we understand: let the brackets through as ordinary text.
+            if (piece.size() + 2 > DeltaBudget)
+                flushPiece();
+
+            piece += "[[";
+            offset = marker + 2;
+            continue;
+        }
+
+        if (piece.size() + link.size() > DeltaBudget)
+            flushPiece();
+
+        piece += link;
+        offset = close + 2;
+    }
+
+    flushPiece();
+    return pieces;
 }
 }
 

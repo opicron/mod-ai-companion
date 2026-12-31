@@ -144,7 +144,8 @@ AICompanion.PrimeCacheIdleSeconds = 0
 #                  character state so that the block ends in front of what
 #                  changes from question to question. How long it has to be is
 #                  worked out from the token counts the server returns. A
-#                  question asked inside a conversation gets none. Leave it at
+#                  question asked inside a conversation gets one only
+#                  with AICompanion.HistoryInQuestion = 1. Leave it at
 #                  0 for a server that keeps every block.
 #     Range:       0 (off) - 2048; 256 for the vLLM build described above
 #     Default:     0
@@ -175,6 +176,24 @@ AICompanion.FlushIntervalMs = 200
 #     Range:       0 - 50 (larger values are clamped; 0 disables conversation context)
 #     Default:     6
 AICompanion.HistoryTurns = 6
+
+# AICompanion.HistoryInQuestion
+#     Description: Where the earlier questions and answers of a conversation
+#                  stand in the request. 0: as messages of their own in front
+#                  of the character state. 1: as text inside the one message
+#                  of the question, behind the character state and in front of
+#                  the question. With 1 a follow-up question has the same
+#                  messages as a first one. It helps a model server that
+#                  reuses an earlier prompt only up to its first difference
+#                  and whose chat template writes earlier answers differently
+#                  from call to call (seen with
+#                  AICompanion.ThinkingFirstCallOnly = 1): there every call of
+#                  a follow-up question is read from its first word. With
+#                  AICompanion.CacheBlockTokens set, each question of a
+#                  conversation then gets a filler of its own.
+#     Range:       0 - 1
+#     Default:     0
+AICompanion.HistoryInQuestion = 0
 
 # AICompanion.CooldownSeconds
 #     Description: Minimum time between two requests from the same player.

@@ -89,7 +89,8 @@ struct ComposedAnswer
 //    for each shown row it stands over; three entries of its list under a header the model wrote alone. A verdict
 //    that is the head of its list (RowBook::List::Head: it only says what the entries are) is left out when the
 //    answer shows other rows and no entry of that list. A list the player asked for whole (its lookup was called
-//    with "all") is completed up to MaxAskedEntries.
+//    with "all") is completed up to MaxAskedEntries. The entries of a list in turn that can be acted on now (the
+//    quests to hand in, RowBook::Due) are part of its opening: they come with any row of their lookup.
 // 2. What opens: the "no" rows that still stand and the verdicts registered for the whole of the only lookup
 //    (RowBook::Certain). With no verdict row shown the model's sentence opens the answer; under one it is the
 //    closing line, without the parts that restate two or more numbers of the verdict rows. It is left out when
@@ -104,22 +105,25 @@ struct ComposedAnswer
 //    verdict of the offer, and else the model's sentence, above the offer's verdict.
 // 3. Order: the lookups in the order the model first wrote a code of each, the rows of a lookup in handle order.
 //    A lookup that opened its lists itself has them in the order the model wrote of them, and its verdicts in
-//    front of the first shown row they stand over; a verdict adopted from marker text keeps the place its
+//    front of the first shown row they stand over; a verdict written among the rows (LeadPlace) keeps the place its
 //    lookup gave it. Under the verdict of another lookup the rows of an offer come last.
 // 4. Budget: eight entries over the lists that hold more than an answer shows (RowBook::List::Counted). A list
 //    shown with more than three rows loses its tail first, the longest before the others; then lists under heads of
 //    their own (the loot of each boss) give way evenly, down to one entry; then the answer loses rows from its end.
-//    Verdicts, whole lists and the rows of a lookup about one thing are outside it.
+//    Verdicts, whole lists and the rows of a lookup about one thing are outside it. The entries that can be acted
+//    on now use it and are not cut, but leave room for three of the others.
 // 5. One count line a list, directly under its last row: for a list its lookup cut when the answer shows all
 //    the lookup kept of it, three or more, or the verdict that stands over it, and for any list the budget cut.
 //    Rows cut from a list the answer shows nothing of are counted under the last row. A list of different things
-//    is counted whatever its length once two of them are shown: one row alone is a pick. So is one of four or more
-//    rows that each tie the same thing to another ("[item] is dropped by [npc]"). Where two or more counted lists
-//    have a head that opens with a link, each line says whose it is ("(of [npc]: 23 more not shown)"), and the lists
-//    of that lookup without a shown row are named in the closing line.
+//    is counted whatever its length once two of them are shown, the one its lookup took out of it for the verdict
+//    included: one row alone is a pick. Those who have one thing ("[item] is dropped by [npc]", "[npc] sells [item]")
+//    are counted beside a single one too. In a list of several kinds of things only the rest of a kind counts of
+//    which two are shown. Where the count would be of one entry that has a row, that row stands there in its place.
+//    Where two or more counted lists have a head that opens with a link, each line says whose it is ("(of [npc]: 23
+//    more not shown)"), and the lists of that lookup without a shown row are named in the closing line.
 // 6. A row is shown once, and so is a text two rows share, but for entries under two different heads; of two rows
-//    where one begins with the whole of the other only that one is shown. Two different rows about one thing both
-//    stay.
+//    where one begins with the whole of the other only that one is shown. A row whose facts (RowBook::AddFacts) all
+//    stand in rows above it is not shown either. Two other rows about one thing both stay.
 // 7. The names in a row become links (the Link hook), but for the words the row writes its own place in: the name
 //    its waypoint carries is the name of that place, whatever else is called so.
 // 8. Words alone: when the answer has no row at all and every lookup that gave rows explained one thing
@@ -180,8 +184,11 @@ struct StreamHooks
 // 1. Open, once the lookups of a round are served: the rows that open the answer whatever the model writes. Those are
 //    the "no" rows that stand; without one it is the verdict the lookup the answer rests on wrote first, above all its
 //    entries, the head of a list aside. The answer rests on the only lookup of the round with rows: those of an earlier
-//    round led to it, and one that only offers something stands beside it. No row of a lookup that missed: the model is
-//    told to look again. Nor of one that offers names alone (RowBook::NoteOffer): what it finds next is the answer.
+//    round led to it, and one that only offers something stands beside it. Two lookups that are the parts of one whole
+//    (RowBook::NotePart: the herbs of a zone and its ore) open with one verdict each, in the order asked. No row of a
+//    lookup that missed: the model is told to look again. Nor of one that offers names alone (RowBook::NoteOffer): what
+//    it finds next is the answer.
+//    What can be acted on now (RowBook::Due) goes out with the verdict of its lookup.
 // 2. Next, with the text that has arrived: a complete line of codes goes out as its rows, in the order written. A row
 //    of a list its lookup calls whole brings that list (as in ComposeAnswer, rule 1). A verdict that stands over a row
 //    goes in front of it, or keeps the place its lookup gave it under that row.
@@ -216,10 +223,11 @@ public:
 private:
     void Say(AnswerLine line);
     void Pick(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
+    void ShowDue(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
     void Entry(std::size_t row, bool whole, RowBook const& rows, StreamHooks const& hooks);
     bool Show(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
     void MoveTo(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
-    void CloseList(std::uint16_t next, RowBook const& rows);
+    void CloseList(std::uint16_t next, RowBook const& rows, StreamHooks const& hooks);
     std::size_t EntriesOf(std::uint16_t list, RowBook const& rows) const;
     void ShowBelow(std::size_t upTo, RowBook const& rows, StreamHooks const& hooks);
     void Finish(RowBook const& rows, StreamHooks const& hooks);
@@ -232,6 +240,7 @@ private:
     std::string              _out;             // what Open or Next is about to return
     std::vector<std::size_t> _listed;          // the rows the model wrote the codes of: a range is read against them
     std::set<std::size_t>    _in;              // the rows the answer has, also those another row's text stands for
+    std::set<std::string>    _facts;           // what the rows shown state (RowBook::AddFacts)
     std::vector<std::pair<std::uint16_t, std::string>> _texts; // of the rows shown, with the list of a head of its own
     std::pair<std::uint32_t, std::uint32_t> _block{};          // the list, or the lookup, the last row was of
     std::set<std::uint16_t>  _counted;         // the lists whose count line has gone out

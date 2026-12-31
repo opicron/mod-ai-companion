@@ -73,7 +73,8 @@ public:
     Time::duration Begin(Time now);
 
     // The question goes on to its first model call. `wants`: it would send a primer of its own; `same`: the last
-    // primer had its start. Returns whether it is to send that primer, which then counts as running.
+    // primer had its start. Returns whether it is to send that primer, which then counts as running. None after the
+    // model server failed the last question.
     bool Claim(bool wants, bool same);
 
     // The worker is through with the question. `failed`: the model server failed its last call.
@@ -108,8 +109,8 @@ private:
 // the character state, in front of the lines that change from question to question, moves the end of the request on
 // until its last whole block ends before those lines.
 
-// A question's request without a conversation in front of it, as FillerTokens looks at it: what stays the same for a
-// character up to the filler, and what stands behind the filler.
+// A question's request as FillerTokens looks at it, without a conversation in front of it, or TurnFiller, with one:
+// what stays the same up to the filler, and what stands behind the filler.
 struct PromptShape
 {
     std::size_t Start = 0;      // a hash of the part in front of the filler, the lookup definitions left out
@@ -117,6 +118,8 @@ struct PromptShape
     std::string Rest;           // the lines of the state that change, and the question
     std::size_t Filler = 0;     // how many tokens of filler stand between the two
     uint32_t    Tokens = 0;     // what the model server counted for the whole request; 0: nothing (yet)
+    std::string Front{};        // the question's message up to the filler (TurnFiller)
+    bool        Talk = false;   // a conversation goes before the question
 };
 
 // How many tokens of filler the request `next` gets, less than one block, going by the last request of the same
@@ -126,6 +129,39 @@ std::size_t FillerTokens(PromptShape const& last, PromptShape const& next, std::
 
 // The filler: a line of its own without a word or a number in it, one token for each mark. Empty for 0.
 std::string FillerLine(std::size_t tokens);
+
+// The same for a question that stands behind its conversation (AICompanion.HistoryInQuestion), going by the request
+// before it, `last`. Every turn makes the front longer, so each request gets a filler of its own, and the ones before
+// it stay where they were (EarlierTurn::Filler): one that moved would be the first thing that changes. 0 where the
+// request needs none, and where what stands behind the filler is too long for one block.
+std::size_t TurnFiller(PromptShape const& last, PromptShape const& next, std::size_t block);
+
+// An earlier question of the conversation and its answer, as the request of a later one tells them.
+struct EarlierTurn
+{
+    std::string Question;
+    std::string Answer;     // as the player saw it, never with row codes: they mean nothing to a later question
+    std::string Lookups;    // the lookups that answer came from
+    std::size_t Filler = 0; // the filler of its own request
+};
+
+// What the request of a question says.
+struct QuestionParts
+{
+    std::string              Rules;       // the system part
+    std::string              State;       // the character state
+    std::size_t              Settled = 0; // where the lines of it begin that change, and the last one, the time
+    std::size_t              Clock = 0;   // (BuildSnapshot)
+    std::vector<EarlierTurn> Earlier;     // the oldest first
+    std::string              About;       // what the conversation was about (AnswerSubject)
+    std::string              Question;
+};
+
+// The messages of a question's first model call. The earlier turns are messages of their own in front of the last one,
+// which holds the state and the question. With `inQuestion` (AICompanion.HistoryInQuestion) they stand as text in that
+// last message, between the state and the question, so that a question has the same messages inside a conversation as
+// outside of one. `front`: how much of the last message the next question of the conversation can start with.
+nlohmann::json QuestionMessages(QuestionParts const& parts, bool inQuestion, std::size_t* front = nullptr);
 
 // What is wrong with a tool call's arguments according to that tool's "parameters" schema, written
 // for the model, or empty when they are acceptable. Lenient where the tools are: a number may come
@@ -148,16 +184,26 @@ inline constexpr std::string_view VerdictPrefix = "Verdict (worked out by the se
 // that one entry: the mark, then the conclusion as words that follow the entry's name ("has the highest gain").
 inline constexpr std::string_view PickMark = " ^pick:";
 // What a lookup writes on the verdict line of a row that only says what the entries under it are ("[npc] drops
-// these."): AdoptMarkers makes that row the head of its list (RowBook::List::Head).
+// these."), for the model; the row is registered as the head of its list (LeadPlace::Heads).
 inline constexpr std::string_view HeadMark = "show this entry first";
-// How a lookup says that its entries are the whole answer. The model reads the words, and the row book and
-// KeepTopRows know the list by them: a lookup writes one of these, never the words themselves, so that they
-// cannot be reworded in one place and stop working in the other. In a heading that ends in a colon they are said
-// of that list, anywhere else of the whole result.
-inline constexpr char const* WholeInOrder = "show all of them, in this order";
-inline constexpr char const* WholeEvery = "show every one";
-inline constexpr char const* WholeAll = "show them all";
-inline constexpr std::array<char const*, 3> WholeMarks = { WholeInOrder, WholeEvery, WholeAll };
+
+// What a lookup says of a list, for the row book: a character behind the words the model reads, for only the finished
+// text tells which entries stand under a heading. The words are not read for a player and can be changed (a replay
+// looks for them in a recording, see RowBook::AdoptMarkers). RowBook::EndLookup keeps what the characters say as data
+// and takes them out, so nothing behind it sees one.
+inline constexpr char AnswerChar = '\x02'; // the entries are the whole answer
+inline constexpr char ListChar = '\x03';   // every entry of this list belongs to an answer that shows one
+inline constexpr char AsideChar = '\x04';  // the entries belong to an answer only when the question asks for them
+inline constexpr char MoreChar = '\x05';   // a number follows: the entries of the list above that are not written
+inline constexpr std::string_view RowBookChars = "\x02\x03\x04\x05";
+// How a lookup says that its entries are the whole answer. In a heading that ends in a colon it is said of that list,
+// anywhere else of the whole result.
+inline constexpr char const* WholeInOrder = "show all of them, in this order\x02";
+inline constexpr char const* WholeEvery = "show every one\x03";
+inline constexpr char const* WholeAll = "show them all\x03";
+// In the heading of a list that stands beside the answer (the bosses under a dungeon's own facts, the boats behind a
+// way): the model's view does not name its entries among the codes that are the answer.
+inline constexpr std::string_view AsideMark = "show these only when the question asks for them\x04";
 
 // Who says of an answer from the model's own knowledge that it is one, in the result of general_knowledge. Under a row
 // answer put together when it is complete the server does. One that goes out while it is written (one the model writes
@@ -181,6 +227,14 @@ enum class RowKind : std::uint8_t
     Header   // says what its list is ("[npc] sells 12 items"): shown only together with that list
 };
 
+// Where the row of a conclusion belongs in the answer, as its lookup says when it registers it.
+enum class LeadPlace : std::uint8_t
+{
+    Opens, // it is about its whole lookup, and opens the answer when no other lookup has rows
+    Among, // it comes with the rows it stands over, in the place where the lookup wrote it
+    Heads  // it only says what the entries under it are ("[npc] drops these."): the head of their list
+};
+
 // What a lookup says about a list it opens.
 struct ListSpec
 {
@@ -199,7 +253,22 @@ public:
     // Registers a line and returns the tag to append to the entry: " || handle R3".
     std::string Add(std::string line);
     // The same for a row that is more than an entry: a verdict, a "no", the header of a list.
-    std::string Add(std::string line, RowKind kind);
+    std::string Add(std::string line, RowKind kind, LeadPlace place = LeadPlace::Opens);
+    // A row that was registered as an entry is a conclusion after all: its line was put in front of the others.
+    void Conclude(std::size_t row, RowKind kind, LeadPlace place);
+
+    // What the entry fights at, for a list of creatures: the model is told how that stands to the character's level.
+    void AddLevels(std::size_t row, std::uint32_t low, std::uint32_t high);
+    // { 0, 0 } for a row nothing was said about.
+    std::pair<std::uint32_t, std::uint32_t> LevelsOf(std::size_t row) const;
+
+    // What a row states, each fact by a name its lookup makes up ("dungeon 206 entrance"), for two rows about one
+    // thing: the conclusion that opens a list and the entry it picked. A row of which every fact stands in the rows an
+    // answer shows already tells nothing new and stays away; it counts as shown.
+    void AddFacts(std::size_t row, std::vector<std::string> const& facts);
+    std::set<std::string> const& FactsOf(std::size_t row) const;
+    // Whether the row states facts and `told` holds them all.
+    bool ToldBy(std::size_t row, std::set<std::string> const& told) const;
 
     // What follows the row, as sentences of their own, where it is the one entry an answer shows in full. A lookup
     // gives it to the entries of a list it ranks; the composer picks the entry (see ComposeAnswer).
@@ -227,11 +296,8 @@ public:
 
     std::size_t Size() const { return _rows.size(); }
 
-    // A lookup result that says its entries are the whole answer (WholeMarks: a route, the items of one
-    // standing): its handles, in order, are remembered as
-    // a group. FillPinned then shows the whole group wherever the answer shows one of them, so the
-    // model does not decide which of them survive.
-    void NotePinned(std::string_view result);
+    // The groups of Wholes() of two entries or more, each in the order of its text. FillPinned shows the whole
+    // group wherever the answer shows one of them, so the model does not decide which of them survive.
     std::vector<std::vector<std::size_t>> const& Pinned() const { return _pinned; }
 
     // A verdict the server worked out and gave a row of its own ("gear ok for level 30", "nothing to mine
@@ -275,6 +341,18 @@ public:
     // count then goes directly under those rows ("66 more not shown" for the quests stood under the gear rows).
     std::vector<std::pair<std::size_t, std::vector<std::size_t>>> CountsBehind(std::vector<std::size_t> const& listed) const;
 
+    // The line KeepTopRows writes under a list it cut, and what it says as numbers.
+    struct CutLine
+    {
+        std::string Text;
+        std::size_t Plain = 0;      // the entries above it that lost their row and kept their text
+        std::size_t Unlisted = 0;   // the entries it took out of the text
+        bool        Ranked = false; // those lost theirs because they rank lower
+    };
+    void NoteCutLine(CutLine line) { _cutLines.push_back(std::move(line)); }
+    // The one a line of a lookup result is; nullptr for any other line.
+    CutLine const* CutLineAt(std::string_view line) const;
+
     // Every row in handle order, a withdrawn one as an empty string: for saving a question and
     // loading it again.
     std::vector<std::string> const& All() const { return _rows; }
@@ -286,17 +364,18 @@ public:
 
     // -----------------------------------------------------------------------------------------
     // What the rows are, as data: kinds, lookups and lists. The composer (AICompanionCompose.h) reads
-    // only this; NotePinned, NoteLeads and the count functions above serve the assembly it replaces.
+    // only this; Pinned, NoteLeads and the count functions above serve the assembly it replaces.
     // -----------------------------------------------------------------------------------------
 
-    // How often the marker text of a lookup result had to be read to learn what its rows are (see
-    // AdoptMarkers). A lookup that registers kinds and lists itself counts nothing here.
+    // How often the words of a recorded result had to be read to learn what its rows are (see AdoptMarkers):
+    // nothing for a lookup that ran. Its lists are the parts of its text, which a line that ends in a colon
+    // opens; how many such lines there were is counted beside it.
     struct Adoption
     {
         std::size_t Verdicts = 0; // rows taken for a verdict by the "Verdict (worked out by the server)" line
         std::size_t Nos = 0;      // rows taken for a "no" by "(this says no; the server shows it first)"
-        std::size_t Wholes = 0;   // lists taken as whole by "show every one" and its like
-        std::size_t Sections = 0; // lines that end in a colon, taken for the head of a list
+        std::size_t Wholes = 0;   // "show every one" and its like, taken for the word of the lookup
+        std::size_t Sections = 0; // lines that end in a colon, over the lists they head
 
         std::size_t Sum() const { return Verdicts + Nos + Wholes + Sections; }
     };
@@ -314,6 +393,8 @@ public:
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
+        std::string              Whole;           // what it is one part of (NotePart); empty: nothing
+        bool                     SaysWhole = false; // it, or a list of it, is the whole answer (WholeInOrder ...)
         Adoption                 Adopted;
     };
 
@@ -321,11 +402,12 @@ public:
     {
         ListSpec                 Spec;
         std::uint16_t            Lookup = 0;      // the lookup it is of, counted from 1
-        // The row that says what its entries are: its Header row, or for a list read from marker text the verdict
-        // row marked as its head ("[npc] drops these."); 0 when it has none.
+        // The row that says what its entries are: its Header row, or the verdict row registered as its head
+        // (LeadPlace::Heads, "[npc] drops these."); 0 when it has none.
         std::size_t              Head = 0;
         std::vector<std::size_t> Members;         // the entries that kept their handle, in handle order
         std::size_t              Hidden = 0;      // entries beyond those, which the lookup held back
+        bool                     Unwritten = false; // a line under its last entry says how many those are
         // What an answer leaves out of it is said as a number, and its entries share the answer's budget: a
         // list its lookup cut, or one of four or more entries of one kind. Shorter ones are facts about a thing.
         bool                     Counted = false;
@@ -334,8 +416,9 @@ public:
     // A lookup begins: the rows registered until EndLookup are its rows. `kind` names the kind of lookup, as
     // NoteLeads is given it. Returns the lookup's number, counted from 1.
     std::uint16_t BeginLookup(std::string kind, std::string arguments);
-    // The lookup is over and `result` is the text it returned: its rows are counted, what it did not say as
-    // data is adopted from the text (AdoptMarkers), its lists are closed. Returns the result.
+    // The lookup is over and `result` is the text it returned: its rows are counted, the parts of the text become
+    // its lists, unless it opened lists itself, and what each conclusion stands over is noted. Returns the result
+    // as the model may read it, without the characters that are for the row book.
     std::string EndLookup(std::string result, bool usable);
     // Opens a list of the lookup that is running: the Plain rows registered from here on are its entries, a
     // Header row is its head, a Verdict or No row stands over it. Returns the list's number, counted from 1.
@@ -348,22 +431,37 @@ public:
     // The lookup that is running ranked its list by a score for the asking character: only such a list has an
     // entry that scores highest for it (an item list sorted by item level has none).
     void NoteScored();
-    // The list of the lookup that is running holds the nearest few of many: they are the answer, and how many of
-    // them an answer leaves out is not said, as that number is not how many more there are.
+    // The list of the lookup that is running holds the nearest few of many: a model that writes the whole answer
+    // itself reads those as the answer (CodelessView). How many more there are is for the lookup to say, as of any
+    // list it cuts: under an answer of rows that number is counted.
     void NoteNearest();
     // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
-    // later only the entries with a row (CodelessView).
+    // later only the entries with a row (CodelessView). In an answer of rows they come with the lookup's opening
+    // (Due), and KeepTopRows cuts none of them.
     void NoteReadFirst(std::size_t entries);
+    // The rows of a lookup's entries that can be acted on now (NoteReadFirst), at most MaxPinnedEntries of them.
+    std::vector<std::size_t> Due(std::uint16_t lookup) const;
+    // How many entries of the lookup that is running can be acted on now.
+    std::size_t DueHere() const { return _openLookup ? _lookups[_openLookup - 1].ReadFirst.value_or(0) : 0; }
     // The lookup that is running lists what the character could do next (the quests to pick up), which is looked up
     // beside many questions: next to another lookup its verdict does not open the answer (see ComposeAnswer).
     // `names`: it holds only the names that may be meant, and the lookup of one of them answers: no row of it opens
     // an answer before the model has written (see RowStream).
     void NoteOffer(bool names = false);
+    // The lookup that is running answers for one part of a whole and another call has the rest (the herbs of a zone,
+    // and its ore); `whole` names that whole. Asked in one round each part opens with its own row (see RowStream):
+    // neither answers the question alone, so there is nothing to choose between them.
+    void NotePart(std::string whole);
 
     RowKind KindOf(std::size_t row) const;
-    // Whether the kind of a row was read from marker text, not registered by its lookup.
+    // Whether a conclusion was registered for the whole of its lookup (LeadPlace::Opens). Never one read from a
+    // recording's words, which do not say it.
+    bool Opens(std::size_t row) const;
+    // Whether the kind of a row was read from the words of a recording, not registered by its lookup.
     bool Adopted(std::size_t row) const;
+    // Whether a row stands under the heading of an aside (AsideMark).
+    bool Aside(std::size_t row) const { return _asides.count(row) != 0; }
     std::uint16_t LookupOf(std::size_t row) const; // 0: registered outside any lookup
     std::uint16_t ListOf(std::size_t row) const;   // 0: in no list
     std::vector<Lookup> const& Lookups() const { return _lookups; }
@@ -388,13 +486,12 @@ public:
     // the lookups that only offer something (NoteOffer) are not counted among those that have rows.
     std::vector<std::size_t> Certain(bool pastOffers = false) const;
 
-    // The one place that still reads marker text. For a lookup that does not say what its rows are: a row
-    // on a line that begins with VerdictPrefix becomes a Verdict (a No with the "says no" mark), lines that
-    // end in a colon divide the rows into lists, "show every one" and its like make the lists whole, a
-    // verdict line with HeadMark gives its list its head. Only rows still Plain are adopted, and lists only
-    // for a lookup that opened none itself. Returns how many things it had to adopt; the lookup's Adoption
-    // keeps the count by kind.
-    std::size_t AdoptMarkers(std::string_view result);
+    // For a replay only: what a recorded result says in words alone. Called once the lookup has begun and before
+    // anything reads the text. A row still Plain on a line that begins with VerdictPrefix becomes a Verdict (a No
+    // with the "says no" words, a head with HeadMark), "show every one" and its like get back the characters the
+    // recording lost, and the lines that say how many entries were left out are noted. Returns the text to go on
+    // with. A lookup that runs says all of it when it registers its rows: nothing here is read for a player.
+    std::string AdoptMarkers(std::string_view result);
 
     // Everything above as JSON, for the evaluation record ("row_meta"), and back. With the rows themselves
     // (All / Load) it restores the book exactly, the pins, verdicts and cuts of the old assembly included.
@@ -403,21 +500,25 @@ public:
 
 private:
     void GrowMeta();
+    void ReadParts(std::string_view result);
     void CloseLookup();
     bool IsNoLike(std::size_t row) const;
     bool HasPlainRows(std::uint16_t lookup) const;
 
     std::vector<std::string> _rows; // a withdrawn row is empty
     std::map<std::size_t, std::string> _more; // by row, for the rows that have more to say (AddMore)
+    std::map<std::size_t, std::set<std::string>> _facts; // by row, for the rows whose lookup says what they state
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
     std::vector<std::vector<std::size_t>> _pinned;
     std::vector<Cut> _cuts;
+    std::vector<CutLine> _cutLines;
     std::vector<Lead> _leads;
     std::map<std::string, std::vector<std::size_t>> _lookupRows;  // the plain rows each kind of lookup gave
     std::map<std::string, std::vector<std::size_t>> _aloneLeads;  // positions in _leads of verdicts alone in their result
 
     // By row, as long as _rows once a kind or a lookup was registered.
     std::vector<RowKind>       _kinds;
+    std::vector<LeadPlace>     _places;     // of a conclusion; of no meaning for an entry
     std::vector<bool>          _adopted;
     std::vector<std::uint16_t> _lookupOf;
     std::vector<std::uint16_t> _listOf;
@@ -425,6 +526,8 @@ private:
     std::vector<List>   _lists;
     std::vector<std::vector<std::size_t>> _wholes;
     std::map<std::size_t, std::vector<std::size_t>> _over; // a verdict row and the rows of its own lookup under it
+    std::set<std::size_t> _asides;
+    std::map<std::size_t, std::pair<std::uint32_t, std::uint32_t>> _levels; // by row (AddLevels)
     std::uint16_t _openLookup = 0;          // the lookup that is running, counted from 1; 0: none
     std::uint16_t _openList = 0;            // the list its rows go to; 0: none
     std::vector<std::size_t> _openCuts;     // positions in _cuts of the cuts noted while it ran
@@ -448,6 +551,11 @@ std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<b
 // sort afterwards); `from` is how many rows the question had before this lookup. Returns the
 // result with the new handles.
 std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBook& rows);
+
+// The row a line of a lookup result is the entry of: the last handle on it. 0 for a line without one.
+std::size_t RowOnLine(std::string_view line);
+// A lookup's text without the characters that are for the row book (RowBookChars), where no book takes them out.
+std::string WithoutRowBookChars(std::string text);
 
 // Of the entries with a handle in a lookup result, keeps the first `max` lines and withdraws the
 // rows of the others, so the server decides which entries can be shown. Says how many were left out.
@@ -574,8 +682,8 @@ bool NamedMoreThanWritten(std::string_view written, std::string_view linked, Row
 // the model wrote before it. With rows the answer begins at the first entry (a line that is a
 // handle some lookup gave out): the style asks for the list first, so sentences in front of it
 // are the model thinking aloud. Short lines with a link of their own in front of it are entries
-// the model wrote itself and stay. Without any entry the whole text is the answer, but for a draft:
-// of two paragraphs in a row that share most of their words, only the later one stays.
+// the model wrote itself and stay. Without any entry the whole text of the last round is the answer: what an
+// earlier round wrote ends with a RoundMark, and no draft is told by its words.
 class LeadTrimmer
 {
 public:
@@ -750,6 +858,10 @@ std::size_t UnfinishedNameStart(std::string_view line, std::vector<std::string> 
 // that neither `given` nor the question holds. An answer that states neither ("Your quest log is empty.", "Which
 // quest do you mean?") is not one. `answer`: with its styled parts as plain words (PlainStyles).
 bool FromMemory(std::string_view answer, std::string_view given, std::string_view question);
+
+// What the addon would read wrong in the text of one D message (DeltaPieces in AICompanionProtocol.h): it is longer
+// than a message, an escape or a link is not whole in it, or a [[marker]] stands in it as text. Empty: nothing.
+std::string DeltaProblem(std::string_view piece);
 
 // Runs the built-in checks of the functions above. Returns one line per failure; `passed` receives
 // the number of checks that held.

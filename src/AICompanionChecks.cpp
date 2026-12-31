@@ -4,6 +4,7 @@
 #include "AICompanionChecks.h"
 #include "AICompanionCompose.h"
 #include "AICompanionNames.h"
+#include "AICompanionProtocol.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -37,7 +38,8 @@ std::string_view Trimmed(std::string_view text)
     return text;
 }
 
-// A line of a lookup result that states a verdict the server worked out.
+// A line of a recorded result that states a verdict the server worked out (RowBook::AdoptMarkers). A lookup that runs
+// registers the row of such a line as one: there RowBook::KindOf says it.
 bool IsVerdictLine(std::string_view line)
 {
     return Trimmed(line).substr(0, VerdictPrefix.size()) == VerdictPrefix;
@@ -267,8 +269,9 @@ PrimerGate::Time::duration PrimerGate::Begin(Time now)
 
 bool PrimerGate::Claim(bool wants, bool same)
 {
-    // Right behind a primer of the same start another one has nothing to add.
-    bool const send = wants && !_sending && (_asked || !_worked || !same);
+    // Right behind a primer of the same start another one has nothing to add. While the model server fails, a primer
+    // would only add its own wait to the question's.
+    bool const send = wants && !_sending && !_failed && (_asked || !_worked || !same);
     _asked = true;
     _sending = _sending || send;
     return send;
@@ -354,6 +357,130 @@ std::string FillerLine(std::size_t tokens)
         line += " =";
 
     return line + "\n";
+}
+
+namespace
+{
+// About how many tokens a text comes to, from what it is made of: an answer full of links has a third more of them to
+// the byte than the whole request. Letters count one for each five begun, digits one for each three, marks in a row
+// one, a line break one (measured on 2,948 recorded requests: 9 tokens off over a whole character state).
+double RoughTokens(std::string_view text)
+{
+    constexpr std::size_t AnyNumber = 1000;
+    auto const each = [](char c) -> std::size_t
+    {
+        return IsDigit(c) ? 3 : IsWord(c) ? 5 : c == '\n' ? 1 : c == ' ' ? 0 : AnyNumber;
+    };
+
+    std::size_t tokens = 0;
+    for (std::size_t at = 0; at < text.size();)
+    {
+        std::size_t const start = at;
+        std::size_t const size = each(text[start]);
+        while (at < text.size() && each(text[at]) == size)
+            ++at;
+
+        tokens += size ? (at - start + size - 1) / size : 0;
+    }
+
+    return static_cast<double>(tokens);
+}
+}
+
+std::size_t TurnFiller(PromptShape const& last, PromptShape const& next, std::size_t block)
+{
+    // As in FillerTokens: the marks that close the question, and how far from either end of a block the front may end.
+    constexpr double TurnTokens = 5.0;
+    double const size = static_cast<double>(block);
+    double const low = size / 16.0;
+    double const room = size - RoughTokens(next.Rest);
+    if (!block || !last.Tokens || room < 2.0 * low)
+        return 0;
+
+    // Where the front of the new request ends: the last one's end, less what stood behind the part both share, and
+    // the new part, a turn as a rule.
+    std::string const before = last.Front + FillerLine(last.Filler);
+    std::size_t const same = static_cast<std::size_t>(
+        std::mismatch(before.begin(), before.end(), next.Front.begin(), next.Front.end()).first - before.begin());
+    double at = std::fmod(last.Tokens - TurnTokens - RoughTokens(last.Rest)
+        - RoughTokens(std::string_view(before).substr(same))
+        + RoughTokens(std::string_view(next.Front).substr(same)), size);
+    if (at < 0.0)
+        at += size;
+
+    if (at >= low && at <= room - low)
+        return 0;
+
+    return static_cast<std::size_t>(std::lround(size + room / 2.0 - at)) % block;
+}
+
+nlohmann::json QuestionMessages(QuestionParts const& parts, bool inQuestion, std::size_t* front)
+{
+    nlohmann::json messages = nlohmann::json::array();
+    messages.push_back({ { "role", "system" }, { "content", parts.Rules } });
+    // The character state travels with the question. Only this one copy is ever sent: the history keeps the bare
+    // questions, so the request does not grow with it. In the system prompt it lost against the model's own earlier
+    // answers: asked "what about now?" after a bot joined, it repeated the old group instead of reading the new state.
+    std::string asked = "Character state right now (fresh with this message; it replaces whatever earlier messages "
+                        "said about the character, group, gear, quests or location):\n";
+    std::size_t changes = asked.size() + parts.Settled;
+    if (!inQuestion || parts.Earlier.empty())
+    {
+        for (EarlierTurn const& turn : parts.Earlier)
+        {
+            messages.push_back({ { "role", "user" }, { "content", turn.Question } });
+            messages.push_back({ { "role", "assistant" }, { "content", turn.Answer } });
+        }
+
+        asked += parts.State;
+        // Next to the question, where it is read: under the earlier answer the model passed it by and answered "show
+        // all" with a list of quests.
+        if (!parts.Earlier.empty() && !parts.Earlier.back().Lookups.empty())
+            asked += "\nThe lookups behind your previous answer: " + parts.Earlier.back().Lookups
+                   + "\nA question that only continues it (\"show all\", \"more\", \"the rest\", \"and for horde?\", "
+                     "\"which is closest\") is about those: call the same lookup again, with \"all\": true for the "
+                     "whole list where it has that argument, or with the one thing changed.\n";
+    }
+    else
+    {
+        // What the next question changes stands last, and is short: the time, what the conversation is about, the
+        // question. All the rest only grows, each turn behind the ones before it, with the lookups of its answer.
+        std::string_view const state = parts.State;
+        std::size_t const clock = std::clamp(parts.Clock, parts.Settled, state.size());
+        asked.append(state.substr(0, parts.Settled));
+        asked += FillerLine(parts.Earlier.front().Filler);
+        asked.append(state.substr(parts.Settled, clock - parts.Settled));
+        asked += "\nEarlier in this conversation, the oldest exchange first. These answers may be out of date: how "
+                 "things are now is said by the character state above and by a new lookup. A question that only "
+                 "continues the last exchange (\"show all\", \"more\", \"the rest\", \"and for horde?\", \"which is "
+                 "closest\") is about the lookups behind its answer: call the same lookup again, with \"all\": true "
+                 "for the whole list where it has that argument, or with the one thing changed.\n";
+        for (EarlierTurn const& turn : parts.Earlier)
+        {
+            if (&turn != &parts.Earlier.front())
+                asked += FillerLine(turn.Filler);
+
+            asked += "The player asked: " + turn.Question + "\nYou answered: " + turn.Answer + "\n";
+            if (!turn.Lookups.empty())
+                asked += "The lookups behind that answer, to call again for a question that only continues it: "
+                       + turn.Lookups + "\n";
+        }
+
+        changes = asked.size();
+        asked += "That was the earlier part. Now:\n";
+        asked.append(state.substr(clock));
+    }
+
+    if (!parts.About.empty())
+        asked += "\n" + parts.About + "\n";
+
+    asked += inQuestion && !parts.Earlier.empty() ? "\nThe question to answer now: " : "\nQuestion: ";
+    asked += parts.Question;
+    if (front)
+        *front = changes;
+
+    messages.push_back({ { "role", "user" }, { "content", std::move(asked) } });
+    return messages;
 }
 
 std::string ArgumentProblem(nlohmann::json const& parameters, nlohmann::json const& arguments)
@@ -895,7 +1022,7 @@ std::string RowBook::Add(std::string line)
     return Add(std::move(line), RowKind::Plain);
 }
 
-std::string RowBook::Add(std::string line, RowKind kind)
+std::string RowBook::Add(std::string line, RowKind kind, LeadPlace place)
 {
     _rows.push_back(std::move(line));
     std::size_t const number = _rows.size();
@@ -905,6 +1032,7 @@ std::string RowBook::Add(std::string line, RowKind kind)
     {
         GrowMeta();
         _kinds[number - 1] = kind;
+        _places[number - 1] = place;
         _lookupOf[number - 1] = _openLookup;
         _listOf[number - 1] = _openList;
         if (_openList && kind == RowKind::Plain)
@@ -914,6 +1042,50 @@ std::string RowBook::Add(std::string line, RowKind kind)
     }
 
     return std::string(RowTag) + "R" + std::to_string(number);
+}
+
+void RowBook::Conclude(std::size_t row, RowKind kind, LeadPlace place)
+{
+    if (!Find(row))
+        return;
+
+    GrowMeta();
+    _kinds[row - 1] = kind;
+    _places[row - 1] = place;
+    // It is no entry of its list any more.
+    if (std::uint16_t const list = _listOf[row - 1])
+        std::erase(_lists[list - 1].Members, row);
+}
+
+void RowBook::AddLevels(std::size_t row, std::uint32_t low, std::uint32_t high)
+{
+    if (row >= 1 && row <= _rows.size())
+        _levels[row] = { low, std::max(low, high) };
+}
+
+std::pair<std::uint32_t, std::uint32_t> RowBook::LevelsOf(std::size_t row) const
+{
+    auto const found = _levels.find(row);
+    return found == _levels.end() ? std::pair<std::uint32_t, std::uint32_t>() : found->second;
+}
+
+void RowBook::AddFacts(std::size_t row, std::vector<std::string> const& facts)
+{
+    if (row >= 1 && row <= _rows.size() && !facts.empty())
+        _facts[row].insert(facts.begin(), facts.end());
+}
+
+std::set<std::string> const& RowBook::FactsOf(std::size_t row) const
+{
+    static std::set<std::string> const none;
+    auto const found = _facts.find(row);
+    return found == _facts.end() || !Find(row) ? none : found->second;
+}
+
+bool RowBook::ToldBy(std::size_t row, std::set<std::string> const& told) const
+{
+    std::set<std::string> const& facts = FactsOf(row);
+    return !facts.empty() && std::includes(told.begin(), told.end(), facts.begin(), facts.end());
 }
 
 void RowBook::AddMore(std::size_t number, std::string more)
@@ -1135,8 +1307,7 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
         std::size_t const end = std::min(result.find('\n', start), result.size());
         std::string_view const line = Trimmed(result.substr(start, end - start));
         start = end + 1;
-        std::size_t const tag = line.rfind(RowTag);
-        if (tag == std::string_view::npos)
+        if (line.find(RowTag) == std::string_view::npos)
         {
             if (!line.empty() && line.back() == ':' && (!sections.back().Leads.empty() || !sections.back().Others.empty()))
                 sections.emplace_back();
@@ -1144,19 +1315,18 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
             continue;
         }
 
-        std::size_t number = 0;
-        std::size_t length = 0;
-        if (!ReadHandle(line.substr(tag + RowTag.size()), number, length) || !Find(number))
+        std::size_t const number = RowOnLine(line);
+        if (!Find(number))
             continue;
 
         // A verdict that says no to the question goes first whatever else is shown.
-        if (IsVerdictLine(line) && line.find("(this says no; the server shows it first)") != std::string_view::npos)
+        if (KindOf(number) == RowKind::No)
         {
             _leads.push_back({ number, {}, true, true });
             continue;
         }
 
-        (IsVerdictLine(line) ? sections.back().Leads : sections.back().Others).push_back(number);
+        (KindOf(number) == RowKind::Verdict ? sections.back().Leads : sections.back().Others).push_back(number);
     }
 
     // A verdict stands over the rows of its own section when it has any ("Mining not learned" over the
@@ -1193,66 +1363,11 @@ void RowBook::NoteLeads(std::string_view result, std::string const& lookup)
     }
 }
 
-namespace
+RowBook::CutLine const* RowBook::CutLineAt(std::string_view line) const
 {
-// Whether a lookup result says somewhere that its entries, or those of one of its lists, are the whole answer.
-bool SaysWhole(std::string_view result)
-{
-    return std::any_of(WholeMarks.begin(), WholeMarks.end(),
-        [result](std::string_view mark) { return result.find(mark) != std::string_view::npos; });
-}
-}
-
-void RowBook::NotePinned(std::string_view result)
-{
-    if (!SaysWhole(result))
-        return;
-
-    // Said in the heading of a list ("Items that need Revered ... show every one:"), it covers that
-    // list only: what follows under another heading (the kills that give standing) is not part of it.
-    std::size_t from = 0;
-    std::size_t to = result.size();
-    for (std::string_view const phrase : WholeMarks)
-    {
-        std::size_t const at = result.find(phrase);
-        if (at == std::string_view::npos)
-            continue;
-
-        std::size_t const lineEnd = std::min(result.find('\n', at), result.size());
-        std::string_view const line = Trimmed(result.substr(at, lineEnd - at));
-        if (line.empty() || line.back() != ':')
-            break;
-
-        from = lineEnd;
-        for (std::size_t start = lineEnd + 1; start < result.size();)
-        {
-            std::size_t const end = std::min(result.find('\n', start), result.size());
-            std::string_view const next = Trimmed(result.substr(start, end - start));
-            if (!next.empty() && next.back() == ':' && next.find(RowTag) == std::string_view::npos)
-            {
-                to = start;
-                break;
-            }
-
-            start = end + 1;
-        }
-
-        break;
-    }
-
-    std::vector<std::size_t> group;
-    for (std::size_t tag = result.find(RowTag, from); tag != std::string_view::npos && tag < to;
-         tag = result.find(RowTag, tag + 1))
-    {
-        std::size_t number = 0;
-        std::size_t length = 0;
-        if (ReadHandle(result.substr(tag + RowTag.size()), number, length) && Find(number)
-            && std::find(group.begin(), group.end(), number) == group.end())
-            group.push_back(number);
-    }
-
-    if (group.size() > 1)
-        _pinned.push_back(std::move(group));
+    auto const found = std::find_if(_cutLines.begin(), _cutLines.end(),
+        [line](CutLine const& cut) { return cut.Text == line; });
+    return found == _cutLines.end() ? nullptr : &*found;
 }
 
 std::string FillPinned(std::string_view text, RowBook const& rows, std::vector<bool>& done, std::size_t* filled)
@@ -1453,6 +1568,20 @@ void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
 
     _more = std::move(more);
 
+    std::map<std::size_t, std::pair<std::uint32_t, std::uint32_t>> levels(_levels.begin(), _levels.upper_bound(from));
+    for (std::size_t i = 0; i < order.size(); ++i)
+        if (auto const found = _levels.find(order[i]); found != _levels.end() && order[i] > from)
+            levels.emplace(from + i + 1, found->second);
+
+    _levels = std::move(levels);
+
+    std::map<std::size_t, std::set<std::string>> facts(_facts.begin(), _facts.upper_bound(from));
+    for (std::size_t i = 0; i < order.size(); ++i)
+        if (auto const found = _facts.find(order[i]); found != _facts.end() && order[i] > from)
+            facts.emplace(from + i + 1, std::move(found->second));
+
+    _facts = std::move(facts);
+
     if (_kinds.empty())
         return;
 
@@ -1464,6 +1593,7 @@ void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
             renumbered.emplace(order[i], from + i + 1);
 
     std::vector<RowKind> const kinds = _kinds;
+    std::vector<LeadPlace> const places = _places;
     std::vector<bool> const adopted = _adopted;
     std::vector<std::uint16_t> const lookupOf = _lookupOf;
     std::vector<std::uint16_t> const listOf = _listOf;
@@ -1477,6 +1607,7 @@ void RowBook::Reorder(std::size_t from, std::vector<std::size_t> const& order)
     for (auto const& [before, after] : renumbered)
     {
         _kinds[after - 1] = kinds[before - 1];
+        _places[after - 1] = places[before - 1];
         _adopted[after - 1] = adopted[before - 1];
         _lookupOf[after - 1] = lookupOf[before - 1];
         _listOf[after - 1] = listOf[before - 1];
@@ -1543,27 +1674,38 @@ std::string NumberRowsAsShown(std::string const& result, std::size_t from, RowBo
     return out;
 }
 
+std::size_t RowOnLine(std::string_view line)
+{
+    std::size_t const tag = line.rfind(RowTag);
+    std::size_t number = 0;
+    std::size_t length = 0;
+    return tag != std::string_view::npos && ReadHandle(line.substr(tag + RowTag.size()), number, length) ? number : 0;
+}
+
+std::string WithoutRowBookChars(std::string text)
+{
+    std::erase_if(text, [](char c) { return RowBookChars.find(c) != std::string_view::npos; });
+    return text;
+}
+
 namespace
 {
-// How many entries a lookup says it did not write of the list above this line: "- (14 more not listed)", with a
-// remark behind a semicolon in some. 0 for any other line, also for one that counts entries of another kind ("- (3
-// more not listed, no way to the item ...)").
+// How many entries a lookup says it did not write of the list above this line: the number behind MoreChar. 0 for any
+// other line, also for one that counts entries of another kind ("- (3 more not listed, no way to the item ...)").
 std::size_t UnlistedOn(std::string_view line)
 {
-    constexpr std::string_view Open = "- (";
-    constexpr std::string_view Unlisted = " more not listed";
-    line = Trimmed(line);
-    if (!StartsWith(line, Open))
-        return 0;
+    std::size_t at = line.find(MoreChar);
+    std::size_t number = 0;
+    for (at = at == std::string_view::npos ? line.size() : at + 1; at < line.size() && IsDigit(line[at]); ++at)
+        number = number * 10 + static_cast<std::size_t>(line[at] - '0');
 
-    line.remove_prefix(Open.size());
-    std::size_t const digits = std::min(line.find_first_not_of("0123456789"), line.size());
-    std::size_t const end = digits + Unlisted.size();
-    if (!digits || digits > 6 || line.compare(digits, Unlisted.size(), Unlisted) != 0 || end >= line.size()
-        || (line[end] != ')' && line[end] != ';'))
-        return 0;
+    return number;
+}
 
-    return std::stoul(std::string(line.substr(0, digits)));
+// Whether a lookup says somewhere that its entries, or those of one of its lists, are the whole answer.
+bool SaysWhole(std::string_view result)
+{
+    return result.find(AnswerChar) != std::string_view::npos || result.find(ListChar) != std::string_view::npos;
 }
 }
 
@@ -1597,19 +1739,18 @@ void NoteWholeLists(std::string_view result, RowBook& rows)
             continue;
         }
 
-        std::size_t number = 0;
-        std::size_t length = 0;
-        if (!IsVerdictLine(line) && ReadHandle(line.substr(tag + RowTag.size()), number, length))
+        if (std::size_t const number = RowOnLine(line); number && rows.KindOf(number) == RowKind::Plain)
             kept.push_back(number);
     }
 
     close();
 }
 
-// Two parts of the note KeepTopRows writes under a list it cut, by which CodelessView knows the note again: what
-// follows the number of entries left without a code, and what follows the number of entries not kept at all.
+// Two parts of the note KeepTopRows writes under a list it cut (RowBook::CutLine): what follows the number of entries
+// left without a code, and what follows the number of entries not kept at all.
 constexpr char const* CutNote = " of the entries above have no handle";
 constexpr char const* UnlistedNote = " more are not listed.";
+constexpr char const* RankLower = ": they rank lower";
 
 std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& rows, bool ranked, std::size_t total,
     bool countable)
@@ -1622,6 +1763,15 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         return !line.empty() && line.back() == ':' && line.find(RowTag) == std::string_view::npos;
     };
 
+    // A verdict's row is no entry of the list.
+    auto const concludes = [&rows](std::string_view line)
+    {
+        return rows.KindOf(RowOnLine(line)) != RowKind::Plain;
+    };
+
+    // By part of the result, the one in front of the first heading included: its entries, those it says are not
+    // written among them.
+    std::vector<std::size_t> held(1, 0);
     std::size_t sections = 0;
     bool counted = false;
     for (std::size_t start = 0; start < result.size();)
@@ -1630,11 +1780,17 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         std::string_view const line = std::string_view(result).substr(start, end - start);
         start = end + 1;
         if (opensSection(line))
-            counted = false;
-        else if (!counted && line.find(RowTag) != std::string_view::npos && !IsVerdictLine(line))
         {
+            counted = false;
+            held.push_back(0);
+        }
+        else if (line.find(RowTag) == std::string_view::npos)
+            held.back() += UnlistedOn(line);
+        else if (!concludes(line))
+        {
+            ++held.back();
+            sections += counted ? 0 : 1;
             counted = true;
-            ++sections;
         }
     }
 
@@ -1648,6 +1804,16 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     if (SaysWhole(result))
         max = std::max(max, MaxPinnedEntries);
 
+    // The entries at the front that can be acted on now keep theirs as well: they open the answer (RowBook::Due).
+    std::size_t const due = std::min(rows.DueHere(), MaxPinnedEntries);
+    // Of a list with one entry more than is kept that one stays too: "(1 more not shown)" takes the line it would have.
+    std::size_t part = 0;
+    auto const most = [&]
+    {
+        std::size_t const all = total && sections <= 1 ? std::max(total, held[part]) : held[part];
+        return all == max + 1 ? all : max;
+    };
+    std::size_t entries = 0;
     std::string out;
     std::size_t shown = 0;
     std::size_t hidden = 0;
@@ -1684,19 +1850,21 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
         {
             closeSection();
             shown = 0;
+            ++part;
         }
 
         std::size_t const tag = line.rfind(RowTag);
-        // A verdict's row is no entry of the list: it is never cut and takes no place among the top ones
-        // (the verdicts of a rare list stand after forty rares).
-        if (tag != std::string_view::npos && IsVerdictLine(line))
+        // The row of a verdict is never cut and takes no place among the top ones (the verdicts of a rare list stand
+        // after forty rares).
+        if (tag != std::string_view::npos && concludes(line))
         {
             out.append(line);
             out += '\n';
             continue;
         }
 
-        if (tag != std::string_view::npos && ++shown > max)
+        entries += tag != std::string_view::npos ? 1 : 0;
+        if (tag != std::string_view::npos && ++shown > most() && entries > due)
         {
             // The row goes too: a handle the model was not shown must not work.
             std::size_t number = 0;
@@ -1735,12 +1903,17 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
     closeSection();
 
     if (hidden)
-        out += "(" + std::to_string(std::min(hidden, MaxHiddenLinesKept)) + CutNote
-            + (ranked && sections <= 1 ? ": they rank lower" : "")
+    {
+        RowBook::CutLine note;
+        note.Plain = std::min(hidden, MaxHiddenLinesKept);
+        note.Unlisted = hidden - note.Plain;
+        note.Ranked = ranked && sections <= 1;
+        note.Text = "(" + std::to_string(note.Plain) + CutNote + (note.Ranked ? RankLower : "")
             + ". Only entries with a handle can be shown as entries; the others may be counted or named in the sentence."
-            + (hidden > MaxHiddenLinesKept ? " " + std::to_string(hidden - MaxHiddenLinesKept) + UnlistedNote
-                                           : std::string())
-            + ")\n";
+            + (note.Unlisted ? " " + std::to_string(note.Unlisted) + UnlistedNote : std::string()) + ")";
+        out += note.Text + "\n";
+        rows.NoteCutLine(std::move(note));
+    }
 
     return out;
 }
@@ -2244,6 +2417,7 @@ void RowBook::GrowMeta()
     if (_kinds.size() < _rows.size())
     {
         _kinds.resize(_rows.size(), RowKind::Plain);
+        _places.resize(_rows.size(), LeadPlace::Opens);
         _adopted.resize(_rows.size(), false);
         _lookupOf.resize(_rows.size(), 0);
         _listOf.resize(_rows.size(), 0);
@@ -2253,6 +2427,11 @@ void RowBook::GrowMeta()
 RowKind RowBook::KindOf(std::size_t row) const
 {
     return row >= 1 && row <= _kinds.size() ? _kinds[row - 1] : RowKind::Plain;
+}
+
+bool RowBook::Opens(std::size_t row) const
+{
+    return KindOf(row) != RowKind::Plain && _places[row - 1] == LeadPlace::Opens;
 }
 
 bool RowBook::Adopted(std::size_t row) const
@@ -2327,6 +2506,20 @@ void RowBook::NoteReadFirst(std::size_t entries)
         _lookups[_openLookup - 1].ReadFirst = entries;
 }
 
+std::vector<std::size_t> RowBook::Due(std::uint16_t lookup) const
+{
+    std::vector<std::size_t> due;
+    if (!lookup || lookup > _lookups.size())
+        return due;
+
+    std::size_t const entries = std::min(_lookups[lookup - 1].ReadFirst.value_or(0), MaxPinnedEntries);
+    for (std::size_t const row : _lookups[lookup - 1].Rows)
+        if (due.size() < entries && Find(row) && KindOf(row) == RowKind::Plain)
+            due.push_back(row);
+
+    return due;
+}
+
 void RowBook::NoteOffer(bool names)
 {
     if (!_openLookup)
@@ -2336,15 +2529,21 @@ void RowBook::NoteOffer(bool names)
     _lookups[_openLookup - 1].Names = names;
 }
 
+void RowBook::NotePart(std::string whole)
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].Whole = std::move(whole);
+}
+
 std::string RowBook::EndLookup(std::string result, bool usable)
 {
     if (!_openLookup)
         BeginLookup({}, {});
 
     _lookups[_openLookup - 1].Usable = usable;
-    AdoptMarkers(result);
+    ReadParts(result);
     CloseLookup();
-    return result;
+    return WithoutRowBookChars(std::move(result));
 }
 
 void RowBook::CloseLookup()
@@ -2393,21 +2592,83 @@ void RowBook::CloseLookup()
     _openSubject.clear();
 }
 
-std::size_t RowBook::AdoptMarkers(std::string_view result)
+std::string RowBook::AdoptMarkers(std::string_view result)
 {
-    // A result handed over outside any lookup (a recording made before lookups were announced) is a lookup
-    // of its own.
-    if (!_openLookup)
+    // An aside is known by its words up to the character, and so is a list that is whole.
+    static constexpr std::array<std::string_view, 4> said = { WholeInOrder, WholeEvery, WholeAll, AsideMark };
+    constexpr std::string_view More = "- (";
+    constexpr std::string_view Unlisted = " more not listed";
+    Adoption none;
+    Adoption& adopted = _openLookup ? _lookups[_openLookup - 1].Adopted : none;
+    auto const numberBefore = [](std::string_view line, std::size_t end)
     {
-        BeginLookup({}, {});
-        std::size_t const adopted = AdoptMarkers(result);
-        CloseLookup();
-        return adopted;
-    }
+        std::size_t const last = line.find_last_not_of("0123456789", end ? end - 1 : 0);
+        std::string const digits(line.substr(last == std::string_view::npos ? 0 : last + 1, end));
+        return static_cast<std::size_t>(std::strtoul(digits.c_str(), nullptr, 10));
+    };
 
     GrowMeta();
+    std::string out;
+    for (std::size_t start = 0; start < result.size();)
+    {
+        std::size_t const end = std::min(result.find('\n', start), result.size());
+        std::string line(result.substr(start, end - start));
+        start = end + 1;
+        if (std::size_t const row = RowOnLine(line); IsVerdictLine(line) && Find(row) && KindOf(row) == RowKind::Plain)
+        {
+            bool const no = line.find(SaysNoMark) != std::string::npos;
+            Conclude(row, no ? RowKind::No : RowKind::Verdict,
+                line.find(HeadMark) != std::string::npos ? LeadPlace::Heads : LeadPlace::Among);
+            _adopted[row - 1] = true;
+            ++(no ? adopted.Nos : adopted.Verdicts);
+        }
+
+        for (std::string_view const mark : said)
+        {
+            std::string_view const words = mark.substr(0, mark.size() - 1);
+            for (std::size_t at = line.find(words); at != std::string::npos; at = line.find(words, at + 1))
+                if (std::size_t const behind = at + words.size(); behind >= line.size() || line[behind] != mark.back())
+                {
+                    line.insert(behind, 1, mark.back());
+                    adopted.Wholes += mark.back() == AsideChar ? 0 : 1;
+                }
+        }
+
+        // "- (14 more not listed)", with a remark behind a semicolon in some.
+        if (std::size_t const open = line.find_first_not_of(' '); open != std::string::npos
+            && line.compare(open, More.size(), More) == 0)
+        {
+            std::size_t const digits = open + More.size();
+            std::size_t const stop = std::min(line.find_first_not_of("0123456789", digits), line.size());
+            std::size_t const behind = stop + Unlisted.size();
+            if (stop > digits && line.compare(stop, Unlisted.size(), Unlisted) == 0 && behind < line.size()
+                && (line[behind] == ')' || line[behind] == ';'))
+                line.insert(digits, 1, MoreChar);
+        }
+
+        if (std::size_t const plain = line.find(CutNote); plain != std::string::npos && !CutLineAt(line))
+        {
+            std::size_t const unlisted = line.find(UnlistedNote);
+            NoteCutLine({ line, numberBefore(line, plain),
+                unlisted == std::string::npos ? 0 : numberBefore(line, unlisted),
+                line.compare(plain + std::string_view(CutNote).size(), std::string_view(RankLower).size(), RankLower)
+                    == 0 });
+        }
+
+        out += line;
+        if (end < result.size())
+            out += '\n';
+    }
+
+    return out;
+}
+
+// What the finished text of a lookup says by its layout: which rows are its rows, which of them stand under one heading
+// and so make a list, and what each conclusion stands over.
+void RowBook::ReadParts(std::string_view result)
+{
+    GrowMeta();
     std::uint16_t const number = _openLookup;
-    std::size_t const before = _lookups[number - 1].Adopted.Sum();
     bool const ownLists = _lookups[number - 1].OwnLists;
 
     // The rows of each section (a line without a handle that ends in a colon opens one, as NoteLeads and
@@ -2418,19 +2679,20 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
         std::vector<std::size_t> Others;
         std::size_t              Head = 0; // the verdict row marked as the head of its entries
         std::size_t              Unlisted = 0; // entries its lookup says it did not write (UnlistedOn)
+        bool                     Last = false; // it says so under the last of its entries
         bool                     Headed = false;
     };
     std::vector<Section> sections(1);
     std::vector<std::size_t> all;                    // the plain rows, in the order of the text
     std::vector<std::size_t> nos;
     std::map<std::size_t, std::size_t> plainBefore;  // a verdict row and how many plain rows stand above its line
+    bool aside = false;
     for (std::size_t start = 0; start < result.size();)
     {
         std::size_t const end = std::min(result.find('\n', start), result.size());
         std::string_view const line = Trimmed(result.substr(start, end - start));
         start = end + 1;
-        std::size_t const tag = line.rfind(RowTag);
-        if (tag == std::string_view::npos)
+        if (line.find(RowTag) == std::string_view::npos)
         {
             if (!line.empty() && line.back() == ':')
             {
@@ -2438,9 +2700,13 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
                     sections.emplace_back();
 
                 sections.back().Headed = true;
+                aside = line.find(AsideChar) != std::string_view::npos;
             }
-            else
-                sections.back().Unlisted += UnlistedOn(line);
+            else if (std::size_t const unlisted = UnlistedOn(line))
+            {
+                sections.back().Unlisted += unlisted;
+                sections.back().Last = true;
+            }
 
             continue;
         }
@@ -2451,25 +2717,12 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
                 _lookupOf[handle - 1] = number;
 
         // As the readers before it, the line's last handle is the entry's own.
-        std::size_t row = 0;
-        std::size_t length = 0;
-        if (!ReadHandle(line.substr(tag + RowTag.size()), row, length) || !Find(row))
+        std::size_t const row = RowOnLine(line);
+        if (!Find(row))
             continue;
 
-        // The marker counts only where a line begins with it, and only for a row whose lookup did not say
-        // what it is.
-        if (IsVerdictLine(line) && _kinds[row - 1] == RowKind::Plain)
-        {
-            bool const no = line.find(SaysNoMark) != std::string_view::npos;
-            _kinds[row - 1] = no ? RowKind::No : RowKind::Verdict;
-            _adopted[row - 1] = true;
-            ++(no ? _lookups[number - 1].Adopted.Nos : _lookups[number - 1].Adopted.Verdicts);
-            if (std::uint16_t const list = _listOf[row - 1])
-            {
-                std::vector<std::size_t>& members = _lists[list - 1].Members;
-                members.erase(std::remove(members.begin(), members.end(), row), members.end());
-            }
-        }
+        if (aside)
+            _asides.insert(row);
 
         switch (_kinds[row - 1])
         {
@@ -2479,7 +2732,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
             case RowKind::Verdict:
                 sections.back().Leads.push_back(row);
                 plainBefore[row] = all.size();
-                if (line.find(HeadMark) != std::string_view::npos)
+                if (_places[row - 1] == LeadPlace::Heads)
                     sections.back().Head = row;
 
                 break;
@@ -2487,6 +2740,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
                 break;
             case RowKind::Plain:
                 sections.back().Others.push_back(row);
+                sections.back().Last = false;
                 all.push_back(row);
                 break;
         }
@@ -2505,6 +2759,7 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
             list.Members = section.Others;
             // Held back, and no more than that: whether the list is counted against the budget is for the cuts below.
             list.Hidden = section.Unlisted;
+            list.Unwritten = section.Last;
             std::sort(list.Members.begin(), list.Members.end());
             _lists.push_back(std::move(list));
             std::uint16_t const id = static_cast<std::uint16_t>(_lists.size());
@@ -2550,55 +2805,48 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
         _over[no] = std::move(over);
     }
 
-    // A result that says its entries are the whole answer: said in the heading of a list it covers that
-    // list, said anywhere else every entry of the result (the phrase may stand above its entries or below
-    // them). Verdict rows are no entries: they come with the rows they stand over.
-    if (!ownLists && SaysWhole(result))
+    // Which of the entries are the whole answer. Said of the answer (AnswerChar) that alone counts, else what is said
+    // of the lists. In the heading of a list it covers that list, up to the next heading, and each list that says it
+    // is a group of its own; anywhere else it covers every entry of the result (the words may stand above its entries
+    // or below them). The rows of conclusions are no entries: they come with the rows they stand over.
+    _lookups[number - 1].SaysWhole = SaysWhole(result);
+    char const said = result.find(AnswerChar) != std::string_view::npos ? AnswerChar : ListChar;
+    for (std::size_t at = ownLists ? std::string_view::npos : result.find(said), first = at;
+         at != std::string_view::npos; at = result.find(said, at + 1))
     {
-        std::size_t from = 0;
+        std::size_t from = std::min(result.find('\n', at), result.size());
         std::size_t to = result.size();
-        for (std::string_view const phrase : WholeMarks)
-        {
-            std::size_t const at = result.find(phrase);
-            if (at == std::string_view::npos)
-                continue;
-
-            std::size_t const lineEnd = std::min(result.find('\n', at), result.size());
-            std::string_view const line = Trimmed(result.substr(at, lineEnd - at));
-            if (line.empty() || line.back() != ':')
-                break;
-
-            from = lineEnd;
-            for (std::size_t start = lineEnd + 1; start < result.size();)
+        bool const heading = Trimmed(result.substr(at, from - at)).back() == ':';
+        if (heading)
+            for (std::size_t start = from + 1; start < result.size() && to == result.size();)
             {
                 std::size_t const end = std::min(result.find('\n', start), result.size());
                 std::string_view const next = Trimmed(result.substr(start, end - start));
                 if (!next.empty() && next.back() == ':' && next.find(RowTag) == std::string_view::npos)
-                {
                     to = start;
-                    break;
-                }
 
                 start = end + 1;
             }
-
-            break;
-        }
+        // Under a heading that said it before, a sentence says it of the same list.
+        else if (at != first)
+            continue;
+        else
+            from = 0;
 
         std::vector<std::size_t> group;
         std::size_t named = 0;
-        for (std::size_t tag = result.find(RowTag, from); tag != std::string_view::npos && tag < to;
-             tag = result.find(RowTag, tag + 1))
+        for (std::size_t const row : HandlesOnLine(result.substr(from, to - from)))
         {
-            std::size_t row = 0;
-            std::size_t length = 0;
-            if (!ReadHandle(result.substr(tag + RowTag.size()), row, length) || !Find(row))
+            if (!Find(row))
                 continue;
 
             ++named;
             if (_kinds[row - 1] == RowKind::Plain && std::find(group.begin(), group.end(), row) == group.end())
                 group.push_back(row);
         }
+
+        if (group.size() > 1)
+            _pinned.push_back(group);
 
         if (named > 1 && !group.empty())
         {
@@ -2612,8 +2860,10 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
                     list.Spec.Whole = true;
 
             _wholes.push_back(std::move(group));
-            ++_lookups[number - 1].Adopted.Wholes;
         }
+
+        if (!heading || said == AnswerChar)
+            break;
     }
 
     // The cuts noted while the lookup ran: each is of the list that holds its entries.
@@ -2666,7 +2916,6 @@ std::size_t RowBook::AdoptMarkers(std::string_view result)
     }
 
     _openCuts.clear();
-    return _lookups[number - 1].Adopted.Sum() - before;
 }
 
 bool RowBook::HasPlainRows(std::uint16_t lookup) const
@@ -2734,8 +2983,8 @@ std::vector<std::size_t> RowBook::Certain(bool pastOffers) const
             out.push_back(row);
 
     // The verdicts a lookup registered for the whole of itself, when it is the only lookup that gave rows:
-    // whatever the answer shows, it shows something of that lookup or nothing at all. Verdicts adopted from
-    // marker text are left out: among them are lines that only head a list ("this is the stock of ...").
+    // whatever the answer shows, it shows something of that lookup or nothing at all. The others are left out:
+    // among them are lines that only head a list ("this is the stock of ...").
     std::uint16_t only = 0;
     bool several = false;
     for (std::size_t row = 1; row <= _rows.size(); ++row)
@@ -2748,7 +2997,7 @@ std::vector<std::size_t> RowBook::Certain(bool pastOffers) const
     if (only && !several)
         for (std::size_t row = 1; row <= _rows.size(); ++row)
         {
-            if (!Find(row) || KindOf(row) != RowKind::Verdict || Adopted(row) || LookupOf(row) != only
+            if (!Find(row) || KindOf(row) != RowKind::Verdict || !Opens(row) || LookupOf(row) != only
                 || std::find(out.begin(), out.end(), row) != out.end())
                 continue;
 
@@ -2809,8 +3058,13 @@ nlohmann::json RowBook::Meta() const
 {
     static constexpr std::string_view letters = "PVNH";
     std::string kinds;
+    nlohmann::json opens = nlohmann::json::array();
     for (std::size_t row = 1; row <= _rows.size(); ++row)
+    {
         kinds += letters[static_cast<std::size_t>(KindOf(row))];
+        if (Opens(row))
+            opens.push_back(row);
+    }
 
     nlohmann::json adopted = nlohmann::json::array();
     nlohmann::json lookupOf = nlohmann::json::array();
@@ -2829,7 +3083,7 @@ nlohmann::json RowBook::Meta() const
     {
         lookups.push_back({ { "kind", lookup.Kind }, { "arguments", lookup.Arguments }, { "usable", lookup.Usable },
             { "own_lists", lookup.OwnLists }, { "rows", lookup.Rows }, { "subject", lookup.Subject },
-            { "scored", lookup.Scored }, { "nearest", lookup.Nearest },
+            { "scored", lookup.Scored }, { "nearest", lookup.Nearest }, { "says_whole", lookup.SaysWhole },
             { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
         if (lookup.ReadFirst)
@@ -2840,12 +3094,16 @@ nlohmann::json RowBook::Meta() const
 
         if (lookup.Names)
             lookups.back()["names"] = true;
+
+        if (!lookup.Whole.empty())
+            lookups.back()["part_of"] = lookup.Whole;
     }
 
     nlohmann::json lists = nlohmann::json::array();
     for (List const& list : _lists)
         lists.push_back({ { "lookup", list.Lookup }, { "head", list.Head }, { "members", list.Members },
-            { "hidden", list.Hidden }, { "counted", list.Counted }, { "whole", list.Spec.Whole },
+            { "hidden", list.Hidden }, { "unwritten", list.Unwritten }, { "counted", list.Counted },
+            { "whole", list.Spec.Whole },
             { "ranked", list.Spec.Ranked }, { "countable", list.Spec.Countable }, { "total", list.Spec.Total },
             { "of", list.Spec.Of } });
 
@@ -2867,7 +3125,21 @@ nlohmann::json RowBook::Meta() const
     for (auto const& [row, words] : _more)
         more.push_back({ { "row", row }, { "text", words } });
 
-    return { { "v", 1 }, { "kinds", kinds }, { "adopted", adopted }, { "lookup_of", lookupOf },
+    nlohmann::json notes = nlohmann::json::array();
+    for (CutLine const& line : _cutLines)
+        notes.push_back({ { "text", line.Text }, { "plain", line.Plain }, { "unlisted", line.Unlisted },
+            { "ranked", line.Ranked } });
+
+    nlohmann::json levels = nlohmann::json::array();
+    for (auto const& [row, level] : _levels)
+        levels.push_back({ { "row", row }, { "low", level.first }, { "high", level.second } });
+
+    nlohmann::json facts = nlohmann::json::array();
+    for (auto const& [row, stated] : _facts)
+        facts.push_back({ { "row", row }, { "facts", stated } });
+
+    return { { "v", 1 }, { "kinds", kinds }, { "opens", opens }, { "adopted", adopted }, { "asides", _asides },
+        { "cut_lines", notes }, { "levels", levels }, { "facts", facts }, { "lookup_of", lookupOf },
         { "list_of", listOf }, { "lookups", lookups }, { "lists", lists }, { "wholes", _wholes }, { "over", over },
         { "pinned", _pinned }, { "leads", leads }, { "cuts", cuts },
         { "more", more } };
@@ -2950,6 +3222,16 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
     for (std::size_t const row : rowsOf(field(meta, "adopted")))
         adopted[row - 1] = true;
 
+    // A record without "opens" was made when only the conclusions not read from the text opened an answer.
+    std::vector<LeadPlace> places(_rows.size(), LeadPlace::Among);
+    std::vector<std::size_t> opening = rowsOf(field(meta, "opens"));
+    for (std::size_t row = 1; !field(meta, "opens") && row <= _rows.size(); ++row)
+        if (!adopted[row - 1])
+            opening.push_back(row);
+
+    for (std::size_t const row : opening)
+        places[row - 1] = LeadPlace::Opens;
+
     // A lookup or a list that is no object keeps its place, so the numbers behind it still fit.
     std::vector<Lookup> lookups;
     if (nlohmann::json const* const from = field(meta, "lookups"); from && from->is_array())
@@ -2966,11 +3248,14 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
 
             lookup.Scored = flag(entry, "scored", false);
             lookup.Nearest = flag(entry, "nearest", false);
+            lookup.SaysWhole = flag(entry, "says_whole", false);
             if (field(entry, "read_first"))
                 lookup.ReadFirst = number(entry, "read_first");
 
             lookup.Offer = flag(entry, "offer", false);
             lookup.Names = flag(entry, "names", false);
+            if (nlohmann::json const* const whole = field(entry, "part_of"); whole && whole->is_string())
+                lookup.Whole = whole->get<std::string>();
 
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {
@@ -2996,6 +3281,7 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
 
             list.Members = rowsOf(field(entry, "members"));
             list.Hidden = number(entry, "hidden");
+            list.Unwritten = flag(entry, "unwritten", false);
             list.Counted = flag(entry, "counted", false);
             list.Spec.Whole = flag(entry, "whole", false);
             list.Spec.Ranked = flag(entry, "ranked", false);
@@ -3053,6 +3339,35 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             if (std::size_t const row = number(entry, "row"); row >= 1 && row <= _rows.size())
                 more[row] = text(entry, "text");
 
+    std::vector<CutLine> cutLines;
+    if (nlohmann::json const* const from = field(meta, "cut_lines"); from && from->is_array())
+        for (auto const& entry : *from)
+            cutLines.push_back({ text(entry, "text"), number(entry, "plain"), number(entry, "unlisted"),
+                flag(entry, "ranked", false) });
+
+    _facts.clear();
+    if (nlohmann::json const* const from = field(meta, "facts"); from && from->is_array())
+        for (auto const& entry : *from)
+            if (nlohmann::json const* const stated = field(entry, "facts"); stated && stated->is_array())
+            {
+                std::vector<std::string> names;
+                for (auto const& name : *stated)
+                    if (name.is_string())
+                        names.push_back(name.get<std::string>());
+
+                AddFacts(number(entry, "row"), names);
+            }
+
+    std::vector<std::size_t> const asides = rowsOf(field(meta, "asides"));
+    _levels.clear();
+    if (nlohmann::json const* const from = field(meta, "levels"); from && from->is_array())
+        for (auto const& entry : *from)
+            AddLevels(number(entry, "row"), static_cast<std::uint32_t>(number(entry, "low")),
+                static_cast<std::uint32_t>(number(entry, "high")));
+
+    _cutLines = std::move(cutLines);
+    _asides = std::set<std::size_t>(asides.begin(), asides.end());
+    _places = std::move(places);
     _more = std::move(more);
     _kinds = std::move(kinds);
     _adopted = std::move(adopted);
@@ -3358,65 +3673,7 @@ std::string LeadTrimmer::Finish()
     // No entry came: the answer is prose. Narration is no longer told by its wording ("let me", "the player"):
     // that is the model's to leave out.
     _started = true;
-    std::string_view rest = _kept;
-
-    // The same answer written twice, a draft and then the answer ("The defense cap is 540... / The defense cap
-    // for tanking is 540..."): of two paragraphs in a row that share most of their words, the later one stays.
-    auto const wordsOf = [](std::string_view text)
-    {
-        std::set<std::string> words;
-        std::string word;
-        for (std::size_t i = 0; i <= text.size(); ++i)
-        {
-            char const c = i < text.size() ? text[i] : ' ';
-            if (std::isalnum(static_cast<unsigned char>(c)))
-                word += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            else
-            {
-                if (word.size() >= 4)
-                    words.insert(word);
-
-                word.clear();
-            }
-        }
-
-        return words;
-    };
-
-    std::string out;
-    for (;;)
-    {
-        std::size_t const gap = rest.find("\n\n");
-        if (gap == std::string_view::npos)
-            break;
-
-        std::size_t const nextStart = rest.find_first_not_of('\n', gap);
-        if (nextStart == std::string_view::npos)
-            break;
-
-        std::string_view const first = rest.substr(0, gap);
-        std::size_t const nextEnd = std::min(rest.find("\n\n", nextStart), rest.size());
-        std::string_view const second = rest.substr(nextStart, nextEnd - nextStart);
-        std::set<std::string> const a = wordsOf(first);
-        std::set<std::string> const b = wordsOf(second);
-        std::size_t const shared = static_cast<std::size_t>(std::count_if(a.begin(), a.end(),
-            [&b](std::string const& word) { return b.count(word) != 0; }));
-        // Rows are not prose: a paragraph with an entry in it is never taken for a draft.
-        bool const prose = first.find("[[") == std::string_view::npos && second.find("[[") == std::string_view::npos;
-        if (prose && a.size() >= 6 && b.size() >= 6 && shared * 10 >= std::min(a.size(), b.size()) * 6)
-        {
-            Drop(first);
-            rest = rest.substr(nextStart);
-            continue;
-        }
-
-        out += std::string(rest.substr(0, nextStart));
-        rest = rest.substr(nextStart);
-    }
-
-    out += std::string(rest);
-    _kept.clear();
-    return out;
+    return std::exchange(_kept, {});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3753,17 +4010,6 @@ std::string CutCount(std::size_t above, std::size_t total, bool nearest)
 ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bool(std::string_view line)> const& named)
 {
     ListRead read;
-    // A list that says it is the whole answer, or was asked for whole, is read whole.
-    if (SaysWhole(result))
-        return read;
-
-    // The list ends at the note of KeepTopRows. Without one the lookup may have cut it itself (the reputations).
-    std::size_t const note = result.find(CutNote);
-    bool const cutHere = note != std::string_view::npos;
-    std::size_t const stop = cutHere ? result.rfind('\n', note) + 1 : result.size();
-    bool const ranked = cutHere
-        && result.substr(note, result.find('\n', note) - note).find("they rank lower") != std::string_view::npos;
-
     struct Section
     {
         std::vector<std::size_t> Picks;      // the rows of its entries
@@ -3777,14 +4023,21 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
     std::vector<std::size_t> entries; // where each entry of the result begins
     auto const lineAt = [result](std::size_t start)
         { return result.substr(start, std::min(result.find('\n', start), result.size()) - start); };
+    // The list ends at the note of KeepTopRows. Without one the lookup may have cut it itself (the reputations).
+    RowBook::CutLine const* note = nullptr;
+    std::size_t stop = 0;
+    for (; stop < result.size() && !note; stop += note ? 0 : lineAt(stop).size() + 1)
+        note = rows.CutLineAt(lineAt(stop));
+
+    bool const cutHere = note != nullptr;
+    bool const ranked = cutHere && note->Ranked;
+    stop = std::min(stop, result.size());
     for (std::size_t start = 0; start < stop; start += lineAt(start).size() + 1)
     {
         std::string_view const line = Trimmed(lineAt(start));
         std::size_t const tag = line.rfind(RowTag);
-        std::size_t number = 0;
-        std::size_t length = 0;
-        if (tag != std::string_view::npos && !IsVerdictLine(line)
-            && ReadHandle(line.substr(tag + RowTag.size()), number, length))
+        std::size_t const number = RowOnLine(line);
+        if (number && rows.KindOf(number) == RowKind::Plain)
         {
             sections.back().Picks.push_back(number);
             sections.back().Named += named && named(line) ? 1 : 0;
@@ -3827,6 +4080,10 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
     std::size_t const number = rows.LookupOf(sections.front().Picks.front());
     RowBook::Lookup const* const lookup = number && number <= rows.Lookups().size() ? &rows.Lookups()[number - 1]
                                                                                    : nullptr;
+    // A list that is the whole answer, or was asked for whole, is read whole.
+    if (lookup && lookup->SaysWhole)
+        return read;
+
     // Up to here a list in turn is read whole.
     std::size_t const later = !lookup || !lookup->ReadFirst ? 0
         : *lookup->ReadFirst < entries.size() ? entries[*lookup->ReadFirst] : stop;
@@ -3838,8 +4095,8 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
             continue;
 
         // The lookup's own line under the entries says how many it did not write.
-        if (!cutHere && std::any_of(section.Behind.begin(), section.Behind.end(),
-                [&lineAt](std::size_t start) { return UnlistedOn(lineAt(start)) != 0; }))
+        if (std::uint16_t const list = rows.ListOf(section.Picks.front());
+            !cutHere && list && rows.Lists()[list - 1].Unwritten)
             continue;
 
         // The entries the question names. When those are all the picks, or more than there are picks, it names what the
@@ -3870,40 +4127,23 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
 // server's count of the entries. `picked` is how many entries of the result have a row, and so open with the row's
 // words. `counted` is how many more the server counts behind those; 0 when it kept no count: the lines are counted
 // then. How many of them are plain lines is not said: the model passed the parts on ("34 more", with 58 left).
-std::string CountNote(std::string const& note, std::size_t picked, std::size_t counted)
+std::string CountNote(RowBook::CutLine const& note, std::size_t picked, std::size_t counted)
 {
-    auto const numberBefore = [&note](std::size_t end)
-    {
-        std::size_t number = 0;
-        std::size_t digits = end;
-        while (digits && IsDigit(note[digits - 1]))
-            --digits;
-
-        for (; digits < end; ++digits)
-            number = number * 10 + static_cast<std::size_t>(note[digits] - '0');
-
-        return number;
-    };
-
-    std::size_t const plainLines = numberBefore(note.find(CutNote));
-    std::size_t const unlisted = note.find(UnlistedNote) == std::string::npos ? 0
-                                                                              : numberBefore(note.find(UnlistedNote));
-    std::size_t const more = counted ? counted : plainLines + unlisted;
+    std::size_t const more = counted ? counted : note.Plain + note.Unlisted;
     return "(Counted by the server: " + std::to_string(picked + more) + " entries in all; " + std::to_string(picked)
         + " of them open with the server's line for the player, the others are plain lines"
-        + (note.find("they rank lower") != std::string::npos ? ", which rank lower." : ".")
-        + NotListed(more - std::min(plainLines, more)) + ")";
+        + (note.Ranked ? ", which rank lower." : ".") + NotListed(more - std::min(note.Plain, more)) + ")";
 }
 
 // The row of an entry in front of the entry's own line: "<the row in plain words>. Also: <the line>". The
-// line keeps its indent and its bullet, a verdict line its opening words up to the colon.
-std::string WithRowWords(std::string const& line, std::string const& shows)
+// line keeps its indent and its bullet, that of a conclusion (`concludes`) its opening words up to the colon.
+std::string WithRowWords(std::string const& line, std::string const& shows, bool concludes)
 {
     std::size_t text = std::min(line.find_first_not_of(' '), line.size());
     std::string out;
-    if (IsVerdictLine(line))
+    if (concludes)
     {
-        std::size_t const colon = line.find(':', text + VerdictPrefix.size());
+        std::size_t const colon = line.find(':', std::min(text + VerdictPrefix.size(), line.size()));
         text = colon == std::string::npos ? line.size() : colon + 1;
         out = line.substr(0, text) + (colon == std::string::npos ? ": " : " ");
     }
@@ -3946,15 +4186,6 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
         return false;
     };
     ListRead const read = rows ? ReadList(result, *rows, named) : ListRead();
-    // The row an entry's line carries the code of: as the readers before it, the last code on the line.
-    auto const rowOf = [rows](std::string_view line, std::size_t& number) -> std::string const*
-    {
-        std::size_t const tag = line.rfind(RowTag);
-        std::size_t length = 0;
-        return rows && tag != std::string_view::npos && ReadHandle(line.substr(tag + RowTag.size()), number, length)
-            ? rows->Find(number) : nullptr;
-    };
-
     std::string out;
     std::vector<std::size_t> picked; // the entries with a row above the present line, since the last count
     for (std::size_t start = 0; start < result.size();)
@@ -3969,11 +4200,12 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
         bool const unread = read.Unread.contains(start);
         start = end + 1;
         // The note of KeepTopRows has been said list by list.
-        if (unread || (!read.Counts.empty() && line.find(CutNote) != std::string::npos))
+        RowBook::CutLine const* const note = rows ? rows->CutLineAt(line) : nullptr;
+        if (unread || (!read.Counts.empty() && note))
             continue;
 
         // Beside the rows' words the note stays, as the server's count: the model then need not count entries.
-        if (rows && line.find(CutNote) != std::string::npos)
+        if (note)
         {
             // What the server itself counted behind those entries, where it kept a count of their lists.
             std::size_t counted = 0;
@@ -3982,7 +4214,7 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
                     != cut.Kept.end())
                     counted += cut.Hidden;
 
-            out += CountNote(line, picked.size(), counted);
+            out += CountNote(*note, picked.size(), counted);
             picked.clear();
             if (lineBreak)
                 out += '\n';
@@ -3992,30 +4224,16 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
 
         // The row as the player reads it, its parts set apart.
         std::string shows;
-        std::size_t number = 0;
-        if (std::string const* row = rowOf(line, number))
+        RowKind kind = RowKind::Plain;
+        if (std::string const* row = rows ? rows->Find(RowOnLine(line)) : nullptr)
         {
-            if (!IsVerdictLine(line))
-                picked.push_back(number);
+            kind = rows->KindOf(RowOnLine(line));
+            if (kind == RowKind::Plain)
+                picked.push_back(RowOnLine(line));
 
             shows = plain ? std::string(Trimmed(plain(NamedPlaces(*row)))) : std::string();
             for (std::size_t at = shows.find("  "); at != std::string::npos; at = shows.find("  ", at + 3))
                 shows.replace(at, 2, " | ");
-        }
-
-        // The note under a cut list speaks of codes. What it says beside that is how many entries the text
-        // does not hold; when it holds them all, nothing.
-        if (line.find(CutNote) != std::string::npos)
-        {
-            std::size_t const unlisted = line.find(UnlistedNote);
-            if (unlisted == std::string::npos)
-                continue;
-
-            std::size_t digits = unlisted;
-            while (digits && IsDigit(line[digits - 1]))
-                --digits;
-
-            line = "(" + line.substr(digits, unlisted - digits) + UnlistedNote + ")";
         }
 
         // The server's conclusion about this one entry: beside rows it becomes a verdict line with the entry's
@@ -4038,16 +4256,13 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
                 tag += RowTag.size();
         }
 
-        // Nor does the server mark such an answer.
-        if (std::size_t const mark = line.find(MarkedByServer); mark != std::string::npos)
-            line.replace(mark, MarkedByServer.size(), MarkedByAnswer);
-
         // No row is shown in front of such an answer: the model has to say the no itself.
-        if (std::size_t const no = line.find(SaysNoMark); no != std::string::npos)
+        if (std::size_t const no = kind == RowKind::No ? line.find(SaysNoMark) : std::string::npos;
+            no != std::string::npos)
             line.erase(no, SaysNoMark.size() + (line.compare(no + SaysNoMark.size(), 1, " ") == 0 ? 1 : 0));
 
         if (!shows.empty())
-            line = WithRowWords(line, shows);
+            line = WithRowWords(line, shows, kind != RowKind::Plain);
 
         out += line;
         if (lineBreak)
@@ -4914,6 +5129,100 @@ bool HoldsName(std::string_view text, std::string const& name)
 }
 }
 
+std::string DeltaProblem(std::string_view piece)
+{
+    if (piece.size() > DeltaBudget)
+        return "is too long";
+
+    // The text between the links, each link as one sign.
+    std::string plain;
+    for (std::size_t at = 0; at < piece.size(); ++at)
+    {
+        if (piece[at] != '\\')
+        {
+            plain += piece[at];
+            continue;
+        }
+
+        char const code = at + 1 < piece.size() ? piece[at + 1] : '\0';
+        if (code == 'L')
+        {
+            std::size_t const end = piece.find("\\E", at + 2);
+            if (end == std::string_view::npos
+                || piece.substr(at + 2, end - at - 2).find("\\L") != std::string_view::npos)
+                return "ends inside a link";
+
+            at = end;
+        }
+        else if (code != 'n' && code != '\\')
+            return "holds half an escape";
+
+        plain += '|';
+        ++at;
+    }
+
+    return plain.find("[[") != std::string::npos || plain.find(":>") != std::string::npos ? "shows a marker as text"
+                                                                                          : std::string();
+}
+
+namespace
+{
+// An answer on its way to the addon: whatever the bits it arrives in, every message holds whole links only, and all
+// of them together read the same.
+void DeltaSelfTests(std::function<void(bool holds, char const* what)> const& expect)
+{
+    // Tokens as long as ResolveLink makes them (names of up to 80 bytes and more fields behind).
+    auto const resolve = [](std::string_view marker)
+    {
+        return marker.find(':') == std::string_view::npos ? std::string()
+            : "\\L" + std::string(marker) + "^" + std::string(marker.size() % 3 * 70 + 20, 'x') + "\\E";
+    };
+    auto const sent = [&](std::string const& answer, std::size_t bytes, bool& whole)
+    {
+        std::string outbox;
+        std::string all;
+        for (std::size_t at = 0; at < answer.size() || !outbox.empty(); at += bytes)
+        {
+            outbox += at < answer.size() ? answer.substr(at, bytes) : std::string();
+            std::size_t offset = 0;
+            for (std::string const& piece : DeltaPieces(outbox, offset, 4, at + bytes >= answer.size(), resolve))
+            {
+                whole = whole && DeltaProblem(piece).empty();
+                all += piece;
+            }
+
+            outbox.erase(0, offset);
+            if (!offset && at + bytes >= answer.size())
+                break; // nothing taken of the last of it: a fault, not a loop
+        }
+
+        return all;
+    };
+
+    // A line with every kind of link, and the last step of a way: it ends on a waypoint with no link in front of it.
+    std::string const answer = "The way is long \xE2\x80\x94 C:\\ and [a] list:\n"
+        "- [[npc:7564]] [[loc:440:51.8:28.7:>193 yd SW;Gadgetzan]]sells [[item:4470]] for [[money:1250]], "
+        "[[dim:a few at a time]]; [[quest:2605]] asks for it, [[object:142117]] holds it, [[spell:2550]] makes it, "
+        "[[dungeon:24]] drops it, [[member:Anna]] has it, at [[loc:440:51.0:29.3:Gadgetzan]].\n"
+        "- [[warn:not discovered]]: then on foot to[[loc:440:51.0:29.3:>2706 yd S;Gadgetzan]]";
+    bool whole = true;
+    std::string const once = sent(answer, answer.size(), whole);
+    expect(whole && once.size() > 5 * DeltaBudget && once.find("S;Gadgetzan^") != std::string::npos
+        && once.ends_with("x\\E"),
+        "every message of an answer holds whole links, the waypoint it ends on included");
+
+    bool same = true;
+    for (std::size_t bytes = 1; bytes < 90; ++bytes)
+        same = same && sent(answer, bytes, whole) == once;
+
+    expect(whole && same, "an answer that arrives in bits goes out in whole links too, and reads the same");
+    expect(!DeltaProblem("to \\Lp440^51.0^29.3^Tanaris^>2706 yd S;Gad").empty() && !DeltaProblem("a\\").empty()
+        && !DeltaProblem("\\Lpa\\Li1^2^b\\E").empty() && !DeltaProblem("[[loc:440:51.0:29.3").empty()
+        && !DeltaProblem(std::string(DeltaBudget + 1, 'a')).empty() && DeltaProblem("a\\n\\Li1^2^b\\E [c]").empty(),
+        "a cut link, half an escape, a marker as text and a text too long for a message are faults");
+}
+}
+
 std::vector<std::string> RunSelfTests(std::size_t& passed)
 {
     std::vector<std::string> failures;
@@ -4975,6 +5284,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         "an authentication error rejects no field");
     expect(RejectedParameter("max_tokens is too large: 9000 exceeds the limit").empty(),
         "a value that is merely too large is not an unsupported field");
+
+    // The messages an answer is sent in (AICompanionProtocol.h).
+    DeltaSelfTests(expect);
 
     // Priming the model server's prompt cache: what is sent, and when.
     {
@@ -5040,6 +5352,11 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         own.End(at, false);
         own.End(at, true);
         expect(!own.Due(false, seconds(2)), "no primer after the model server failed a question");
+        own.Begin(at);
+        expect(!own.Claim(true, true), "nor one of the next question's own, which would wait for it");
+        own.End(at, false);
+        own.Begin(at);
+        expect(own.Claim(true, true), "it primes again once a question was answered");
 
         PrimerGate failed;
         failed.Begin(at);
@@ -5114,6 +5431,122 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
 
         std::string const line = FillerLine(3);
         expect(FillerLine(0).empty() && line == "= = =\n", "the filler is a line of marks, one for each token");
+    }
+
+    // The messages of a question behind its conversation, in both shapes (AICompanion.HistoryInQuestion).
+    {
+        QuestionParts asked;
+        asked.Rules = "rules";
+        std::string const settled = "Name: Thog\nLevel: 26\n";
+        std::string const place = "Experience: 240 of 28900\nLocation: Orgrimmar at 49.3, 70.2\n";
+        std::string const clock = "Server time: 12:58, Thursday\n";
+        asked.State = settled + place + clock;
+        asked.Settled = settled.size();
+        asked.Clock = asked.Settled + place.size();
+        asked.Question = "where is the nearest inn";
+        auto const roles = [](nlohmann::json const& messages)
+        {
+            std::string out;
+            for (auto const& message : messages)
+                out += message["role"].get<std::string>() + " ";
+
+            return out;
+        };
+        auto const last = [](nlohmann::json const& messages) { return messages.back()["content"].get<std::string>(); };
+
+        std::string const intro = "Character state right now (fresh with this message; it replaces whatever earlier "
+            "messages said about the character, group, gear, quests or location):\n";
+        std::size_t front = 0;
+        nlohmann::json const alone = QuestionMessages(asked, true, &front);
+        expect(alone == QuestionMessages(asked, false) && roles(alone) == "system user "
+            && last(alone) == intro + asked.State + "\nQuestion: where is the nearest inn"
+            && front == intro.size() + settled.size(), "a question without a conversation has one shape");
+
+        asked.Earlier = { { "where is the nearest inn", "[[npc:6929]] is the innkeeper in Orgrimmar.",
+                              "nearby {\"service\":\"innkeeper\"}", 2 },
+                          { "who sells arrows", "[[npc:3313]] sells them.", "", 3 } };
+        asked.About = "The latest answer that linked something was about npc:3313 Trak'gen.";
+        asked.Question = "show all";
+        nlohmann::json const apart = QuestionMessages(asked, false);
+        expect(roles(apart) == "system user assistant user assistant user "
+            && apart[1]["content"] == asked.Earlier[0].Question && apart[4]["content"] == asked.Earlier[1].Answer
+            && last(apart) == intro + asked.State + "\n" + asked.About + "\n\nQuestion: show all",
+            "the earlier turns as messages of their own, in front of the state");
+        asked.Earlier[1].Lookups = "find {\"kind\":\"vendors\"}";
+        expect(last(QuestionMessages(asked, false)) == intro + asked.State
+            + "\nThe lookups behind your previous answer: find {\"kind\":\"vendors\"}\nA question that only continues "
+              "it (\"show all\", \"more\", \"the rest\", \"and for horde?\", \"which is closest\") is about those: "
+              "call the same lookup again, with \"all\": true for the whole list where it has that argument, or with "
+              "the one thing changed.\n\n" + asked.About + "\n\nQuestion: show all",
+            "the lookups behind the last answer stand next to the question");
+
+        nlohmann::json within = QuestionMessages(asked, true, &front);
+        std::string const text = last(within);
+        expect(roles(within) == roles(alone)
+            && PrimerRequest({ { "messages", within } }) == PrimerRequest({ { "messages", alone } }),
+            "inside a conversation the messages are those of a question alone");
+        nlohmann::json plain = alone;
+        for (nlohmann::json* const messages : { &within, &plain })
+            messages->insert(messages->end(), { { { "role", "assistant" }, { "content", "" } },
+                                                { { "role", "tool" }, { "content", "found" } } });
+
+        expect(roles(within) == roles(plain) && roles(within) == "system user assistant tool ",
+            "and so are those of the call behind a lookup");
+
+        // Everything of the conversation is in it, in its order, and the question last.
+        std::size_t at = 0;
+        bool ordered = true;
+        for (std::string const& part : { intro + settled + FillerLine(2) + place + "\nEarlier in this conversation",
+                "The player asked: " + asked.Earlier[0].Question + "\nYou answered: " + asked.Earlier[0].Answer + "\n",
+                asked.Earlier[0].Lookups + "\n" + FillerLine(3) + "The player asked: " + asked.Earlier[1].Question,
+                asked.Earlier[1].Answer, asked.Earlier[1].Lookups + "\n",
+                "That was the earlier part. Now:\n" + clock, asked.About + "\n",
+                std::string("\nThe question to answer now: show all") })
+        {
+            at = text.find(part, at);
+            ordered = ordered && at != std::string::npos;
+        }
+
+        expect(ordered && text.ends_with("now: show all") && text.find(clock) == text.rfind(clock),
+            "the state, the earlier turns, the time and the question, each once");
+        expect(UnbackedMarkers("[[npc:6929]] [[npc:3313]]", text).empty(), "what the answers linked is found in it");
+
+        // Turn by turn: the next request starts with all of this one up to its filler, and the last whole block of this
+        // one ends in there, wherever in a block the count stands. The later questions of a conversation go by it.
+        bool grows = true;
+        bool reached = true;
+        for (uint32_t rules = 24000; rules < 24000 + 256; ++rules)
+        {
+            QuestionParts talk = asked;
+            talk.Earlier.clear();
+            PromptShape before;
+            for (std::size_t turn = 0; turn < 4; ++turn)
+            {
+                talk.State.replace(talk.Clock + 13, 5, "13:0" + std::to_string(turn));
+                std::string const whole = last(QuestionMessages(talk, true, &front));
+                PromptShape next{ 1, front, whole.substr(front), 0, 0, whole.substr(0, front), turn > 0 };
+                if (turn)
+                {
+                    std::string const kept = before.Front + FillerLine(before.Filler);
+                    grows = grows && next.Front.compare(0, kept.size(), kept) == 0;
+                    next.Filler = TurnFiller(before, next, 256);
+                }
+
+                // The five marks behind the question that the count holds as well.
+                uint32_t const end = rules + static_cast<uint32_t>(RoughTokens(next.Front) + next.Filler);
+                next.Tokens = end + static_cast<uint32_t>(RoughTokens(next.Rest)) + 5;
+                reached = reached && (!turn || ((next.Tokens - 5) / 256 * 256 <= end && next.Filler < 256));
+                before = next;
+                talk.Earlier.push_back({ "who sells arrows", "[[npc:3313]] sells them.", "find {}", next.Filler });
+            }
+        }
+
+        expect(grows, "a turn is added behind what the request before it began with");
+        expect(reached, "with the filler of its turn a request keeps its last whole block in front of what changes");
+        PromptShape const counted{ 1, 0, "short", 0, 24000, "front", false };
+        PromptShape const wordy{ 1, 0, std::string(2000, 'a'), 0, 0, "front and a turn", true };
+        expect(!TurnFiller(PromptShape{}, wordy, 256) && !TurnFiller(counted, wordy, 0)
+            && !TurnFiller(counted, wordy, 256), "no filler without a count, when it is off, or where none can help");
     }
 
     nlohmann::json const schema = nlohmann::json::parse(R"({"type":"object","properties":{)"
@@ -5237,7 +5670,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         std::string list = "Rewards (2). These are all of them: show every one:\n";
         list += "- a" + headed.Add("[[item:1]]") + "\n- b" + headed.Add("[[item:2]]") + "\n";
         list += "Kills that give standing:\n- c" + headed.Add("[[npc:3]]") + "\n";
-        headed.NotePinned(list);
+        headed.EndLookup(headed.AdoptMarkers(list), true);
         expect(headed.Pinned().size() == 1 && headed.Pinned().front().size() == 2,
             "a list pinned in its heading does not take in the list under the next heading");
     }
@@ -5246,7 +5679,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         RowBook pinned;
         std::string const list = "These are all of them: show every one:\n- a" + pinned.Add("[[item:1]]") + "\n- b"
             + pinned.Add("[[item:2]]") + "\n- c" + pinned.Add("[[item:3]]") + "\n";
-        pinned.NotePinned(list);
+        pinned.EndLookup(pinned.AdoptMarkers(list), true);
         std::vector<bool> done;
         std::size_t filled = 0;
         expect(FillPinned("R2\nR2 is the cheapest.\n", pinned, done, &filled) == "R1\nR2\nR3\nR2 is the cheapest.\n"
@@ -5256,7 +5689,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(FillPinned("R1-R3\n", pinned, ranged) == "R1\nR2\nR3\n"
             && FillPinned("R2 to R3\n", pinned, ranged).empty(), "a range of a pinned list counts as its entries");
         RowBook plain;
-        plain.NotePinned("Nearest first:\n- a" + plain.Add("[[item:1]]") + "\n- b" + plain.Add("[[item:2]]") + "\n");
+        plain.EndLookup("Nearest first:\n- a" + plain.Add("[[item:1]]") + "\n- b" + plain.Add("[[item:2]]") + "\n",
+            true);
         std::vector<bool> none;
         expect(FillPinned("R2\n", plain, none) == "R2\n", "a list that is not pinned is left as the model wrote it");
     }
@@ -5376,13 +5810,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         list.clear();
         for (int i = 1; i <= 5; ++i)
             list += "- vendor " + std::to_string(i) + sold.Add("row " + std::to_string(i)) + "\n";
-        NoteWholeLists(list + "- (14 more not listed)\n", sold);
+        NoteWholeLists(sold.AdoptMarkers(list + "- (14 more not listed)\n"), sold);
         expect(sold.HiddenBehind({ 1, 2, 3 }) == 16, "what the lookup itself did not list is counted too");
 
         RowBook led;
         std::string const judged = "Verdict (worked out by the server): fine." + led.Add("[[good:fine]]") + "\n- a"
             + led.Add("[[item:1]]") + "\n- b" + led.Add("[[item:2]]") + "\n";
-        led.NoteLeads(judged);
+        led.NoteLeads(led.AdoptMarkers(judged));
         std::vector<bool> shownLeads;
         expect(FillPinned("R3\nR2\n", led, shownLeads) == "R1\nR3\nR2\n", "a verdict row goes in front of its lookup's rows");
         std::vector<bool> ownLead;
@@ -5398,14 +5832,15 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         std::string const gather = "Mining (does not have it):\nVerdict (worked out by the server): not learned."
             + skills.Add("[[warn:Mining not learned]]") + "\n- ore" + skills.Add("[[object:1]]")
             + "\nHerbalism (has skill 50):\n- herb" + skills.Add("[[object:2]]") + "\n";
-        skills.NoteLeads(gather);
+        skills.NoteLeads(skills.AdoptMarkers(gather));
         std::vector<bool> skillLeads;
         expect(FillPinned("R3\nR2\n", skills, skillLeads) == "R3\nR1\nR2\n",
             "a verdict row stands over the rows of its own section only");
 
         RowBook zone;
         zone.NoteLeads("Mining:\nVerdict (worked out by the server): nothing for Mining here."
-            + zone.Add("[[warn:nothing for Mining in this zone]]") + "\n", "find gathering");
+            + zone.Add("[[warn:nothing for Mining in this zone]]", RowKind::Verdict, LeadPlace::Among) + "\n",
+            "find gathering");
         zone.NoteLeads("Herbalism:\n- herb" + zone.Add("[[object:2]]") + "\n", "find gathering");
         std::vector<bool> zoneLeads;
         expect(FillPinned("R2\n", zone, zoneLeads) == "R1\nR2\n",
@@ -5432,7 +5867,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     for (int boss = 1; boss <= 3; ++boss)
     {
         bosses += "- boss " + std::to_string(boss) + ":\n";
-        for (int i = 1; i <= 5; ++i)
+        for (int i = 1; i <= 6; ++i)
             bosses += "  - drop " + std::to_string(boss) + "." + std::to_string(i)
                 + sectioned.Add("row " + std::to_string(boss) + "." + std::to_string(i)) + "\n";
     }
@@ -5442,12 +5877,33 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         && perBoss.find("drop 1.5" + std::string(RowTag)) == std::string::npos && perBoss.find("drop 1.5\n") != std::string::npos
         && perBoss.find("drop 3.4" + std::string(RowTag)) != std::string::npos
         && perBoss.find("drop 3.5" + std::string(RowTag)) == std::string::npos,
-        "three sections share twice the limit: four entries with a code each, the fifth as text");
-    expect(perBoss.find("(3 of the entries above have no handle") != std::string::npos,
+        "three sections share twice the limit: four entries with a code each, the others as text");
+    expect(perBoss.find("(6 of the entries above have no handle") != std::string::npos,
         "the note counts what every section lost");
-    expect(sectioned.Find(14) && !sectioned.Find(15), "rows cut from a later section cannot be used");
-    expect(sectioned.HiddenBehind({ 1, 2, 3, 4 }) == 1 && sectioned.HiddenBehind({ 1, 2, 3, 4, 6, 7, 8, 9 }) == 2,
+    expect(sectioned.Find(16) && !sectioned.Find(17), "rows cut from a later section cannot be used");
+    expect(sectioned.HiddenBehind({ 1, 2, 3, 4 }) == 2 && sectioned.HiddenBehind({ 1, 2, 3, 4, 7, 8, 9, 10 }) == 4,
         "each section is counted on its own");
+
+    // One entry more than a list keeps is kept as well, unless the lookup knows of others behind it.
+    {
+        auto const kept = [](std::size_t entries, std::size_t total, std::string const& behind)
+        {
+            RowBook book;
+            std::string list;
+            for (std::size_t i = 1; i <= entries; ++i)
+                list += "- entry" + book.Add("row " + std::to_string(i)) + "\n";
+
+            KeepTopRows(list + behind, 6, book, true, total);
+            std::size_t rows = 0;
+            for (std::size_t i = 1; i <= entries; ++i)
+                rows += book.Find(i) ? 1 : 0;
+
+            return rows;
+        };
+        expect(kept(7, 0, {}) == 7 && kept(8, 0, {}) == 6 && kept(7, 9, {}) == 6
+            && kept(7, 0, std::string("- (") + MoreChar + "2 more not listed)\n") == 6,
+            "a list keeps the one entry it would else count");
+    }
 
     // A replay holds its recorded rows back until a result that carries them is handed out.
     RowBook recorded;
@@ -5527,9 +5983,14 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(CodelessView("- zone 1 ^pick:is listed first\n- zone 2\n")
         == "- zone 1 - Verdict (worked out by the server): this entry is listed first\n- zone 2\n",
         "a remark on an entry that has no code is said the same way");
-    expect(CodelessView("Verdict (worked out by the server): (this says no; the server shows it first) no flight "
-        "master stands here. || handle R4\n") == "Verdict (worked out by the server): no flight master stands here.\n",
-        "without codes a verdict that says no is not said to be shown by the server");
+    {
+        RowBook refused;
+        std::string const no = refused.Add("[[warn:No flight master stands here]].", RowKind::No, LeadPlace::Among);
+        expect(CodelessView("Verdict (worked out by the server): (this says no; the server shows it first) no flight "
+            "master stands here." + no + "\n", &refused)
+            == "Verdict (worked out by the server): no flight master stands here.\n",
+            "without codes a verdict that says no is not said to be shown by the server");
+    }
     expect(CodelessView("- a || handle R1 and - b || handle R2\nR2-D2 || handle Rx\n")
         == "- a and - b\nR2-D2 || handle Rx\n", "every code on a line goes; what is no code stays");
     {
@@ -5540,20 +6001,16 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             list += "- item:" + std::to_string(i) + cut.Add("[[item:" + std::to_string(i) + "]]") + "\n";
 
         std::string const kept = KeepTopRows(list, 6, cut);
-        std::string const plain = CodelessView(kept);
-        expect(kept.find(CutNote) != std::string::npos && plain.find("handle") == std::string::npos
-            && plain.find("- item:36\n(4 more are not listed.)\n") != std::string::npos
-            && plain.find("- item:37") == std::string::npos,
-            "without codes the note under a cut list says only how many entries are not listed");
-
-        RowBook few;
-        std::string eight;
-        for (int i = 1; i <= 8; ++i)
-            eight += "- item:" + std::to_string(i) + few.Add("[[item:" + std::to_string(i) + "]]") + "\n";
-
-        expect(CodelessView(KeepTopRows(eight, 6, few))
-            == "- item:1\n- item:2\n- item:3\n- item:4\n- item:5\n- item:6\n- item:7\n- item:8\n",
-            "without codes a cut list that still holds every entry has no note");
+        std::size_t const note = kept.find(CutNote);
+        std::size_t const line = kept.rfind('\n', note) + 1;
+        RowBook::CutLine const* const said = cut.CutLineAt(
+            std::string_view(kept).substr(line, kept.find('\n', line) - line));
+        RowBook recorded;
+        recorded.AdoptMarkers(kept);
+        RowBook::CutLine const* const read = said ? recorded.CutLineAt(said->Text) : nullptr;
+        expect(said && said->Plain == 30 && said->Unlisted == 4 && said->Ranked && read && read->Plain == 30
+            && read->Unlisted == 4 && read->Ranked && !cut.CutLineAt("- item:1"),
+            "the note under a cut list is kept with its numbers, and read again from a recording");
     }
 
     // Names that become links: plurals, fragments of longer names, and a name two things share.
@@ -5811,7 +6268,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             + route.Add("[[warn:not discovered]]: then on foot to[[loc:440:51.0:29.3:>2706 yd S;Gadgetzan]]") + "\n";
         way += "Verdict (worked out by the server): (this says no; the server shows it first) npc:11868 will not "
                "teach it."
-            + route.Add("[[npc:11868]] [[loc:1637:81.7:19.5:>1139 yd SE;Orgrimmar]]will not train you") + "\n";
+            + route.Add("[[npc:11868]] [[loc:1637:81.7:19.5:>1139 yd SE;Orgrimmar]]will not train you", RowKind::No,
+                LeadPlace::Among)
+            + "\n";
         way += "- a line without a row\n";
         expect(CodelessView(way, &route, plain)
             == "These entries are the whole answer: show all of them, in this order.\n"
@@ -5855,7 +6314,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             // eleven flight points to find and one of another kind behind them.
             expect(readOf(12, 93).ends_with("Also: item:6" + under(93, 6, " 87 more are not listed here."))
                 && readOf(12, 11).ends_with("Also: item:6" + under(11, 6, " 5 more are not listed here."))
-                && readOf(7, 0).ends_with("Also: item:6" + under(7, 6, " 1 more is not listed here.")),
+                && readOf(8, 0).ends_with("Also: item:6" + under(8, 6, " 2 more are not listed here.")),
                 "the count is the one the server kept for the list, however short that is");
             expect(readOf(12, 0, false).ends_with("- [item:6]. Also: item:6\n(The 6 above are the server's picks for "
                                                   "the player and all that the answer lists. The others rank lower: "
@@ -5897,10 +6356,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                         + "Still in progress:\n- [quest:10].") != std::string::npos
                 && parts.ends_with("Also: quest:15" + under(30, 6, " 24 more are not listed here.")),
                 "of a result in sections each is read by its picks, with its own count under it");
-            std::string const log = readOf(8, 10, 8);
-            expect(log.find("- quest:7\n- quest:8" + under(8, 8, "") + "Still in progress:\n") != std::string::npos
-                && log.ends_with("Also: quest:14" + under(10, 6, " 4 more are not listed here.")),
-                "of a quest log every quest to hand in is read, and of the others those with a row");
+            std::string const log = readOf(16, 10, 16);
+            expect(log.find("Also: quest:14\n- quest:15\n- quest:16" + under(16, 16, "") + "Still in progress:\n")
+                    != std::string::npos
+                && log.ends_with("Also: quest:22" + under(10, 6, " 4 more are not listed here."))
+                && readOf(8, 10, 8).find("Also: quest:8\nStill in progress:\n") != std::string::npos,
+                "of a quest log every quest to hand in is read, up to fourteen with a row, and of the others those "
+                "with a row");
             expect(readOf(8, 10, 8, {}, "where do i go for triage?").ends_with("Also: quest:14\n- quest:15"
                     + under(10, 7, " 3 more are not listed here.")),
                 "an entry the question names is read wherever it stands");
@@ -5942,10 +6404,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             expect(read.ends_with("Also: Booty Bay: Neutral" + under(5, 2, " 3 more are not listed here.")),
                 "a list its lookup cut itself is read by its picks too");
             expect(CodelessView(text, &cut, plain, "how far am i with ratchet?")
-                        .ends_with("- Ratchet: Neutral" + under(5, 3, " 2 more are not listed here."))
-                && CodelessView(text + "These entries are the whole list asked for: " + WholeInOrder + ".\n", &cut,
-                        plain).find("- Gnomeregan: Neutral\n") != std::string::npos,
-                "an entry without a link is known by its name; asked for whole, the list is read whole");
+                        .ends_with("- Ratchet: Neutral" + under(5, 3, " 2 more are not listed here.")),
+                "an entry without a link is known by its name");
         }
         {
             // Every entry the lookup wrote has a row, and it counted more than it wrote.
@@ -5955,16 +6415,16 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             for (int i = 1; i <= 4; ++i)
                 text += "- npc:" + std::to_string(i) + cut.Add("[[npc:" + std::to_string(i) + "]]") + "\n";
 
-            NoteWholeLists(text + "- (3 more not listed)\n", cut);
-            std::string const silent = cut.EndLookup(text, true);
             std::string const said = "- (3 more not listed)\n";
+            RowBook written = cut;
+            NoteWholeLists(cut.AdoptMarkers(text + said), cut);
+            std::string const silent = cut.EndLookup(text, true);
+            NoteWholeLists(written.AdoptMarkers(text + said), written);
+            std::string const told = written.EndLookup(written.AdoptMarkers(text + said), true);
             expect(CodelessView(silent, &cut, plain).ends_with(under(7, 4, " 3 more are not listed here."))
-                && CodelessView(silent + said, &cut, plain).ends_with("Also: npc:4\n" + said),
+                && told == text + said && CodelessView(told, &written, plain).ends_with("Also: npc:4\n" + said),
                 "what a lookup counted and did not write is said, once");
         }
-        expect(CodelessView("Noted. " + std::string(MarkedByServer) + " Answer now.")
-            == "Noted. " + std::string(MarkedByAnswer) + " Answer now.",
-            "a model that writes the whole answer says itself that it is general knowledge");
     }
 
     // What the model says before its answer is dropped, and remembered.
@@ -5981,6 +6441,15 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         prose.Feed("Let me compare them.\n\nYes. It scores higher.\n", book);
         expect(prose.Finish() == "Let me compare them.\n\nYes. It scores higher.\n" && prose.Dropped().empty(),
             "a prose answer is not judged by its wording");
+
+        LeadTrimmer draft;
+        draft.Feed("The defense cap for tanking raid bosses stands at 540 defense.\n", book);
+        draft.RoundEnded();
+        std::string const answer = "The defense cap for tanking raid bosses is 540.\n\nThe defense cap for tanking "
+            "raid bosses is 540 at level 80.\n";
+        draft.Feed(answer, book);
+        expect(draft.Finish() == answer && draft.Dropped().size() == 1,
+            "a draft is what stands before the end of a round; two paragraphs with the same words both stay");
 
         LeadTrimmer only;
         only.Feed("Let me check that.", book);
@@ -6022,12 +6491,57 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         text += "- a, which is no Verdict (worked out by the server) of its own" + entry + "\n";
         text += "Pasted into a sentence: Verdict (worked out by the server): (this says no; the server shows it "
                 "first) nothing." + no + "\n";
-        adopted.EndLookup(text, true);
+        adopted.EndLookup(adopted.AdoptMarkers(text), true);
         expect(adopted.KindOf(1) == RowKind::Verdict && adopted.Adopted(1) && adopted.KindOf(2) == RowKind::Plain
             && adopted.KindOf(3) == RowKind::No && !adopted.Adopted(3) && adopted.Standing(3)
             && adopted.Certain() == std::vector<std::size_t>{ 3 }
             && adopted.Lookups().front().Adopted.Verdicts == 1 && adopted.Lookups().front().Adopted.Nos == 0,
-            "a marker counts at the start of a line and for a row still plain; a registered \"no\" leads without it");
+            "in a recording a marker counts at the start of a line and for a row still plain; a registered \"no\" "
+            "leads without it");
+
+        // The same rows, registered by the lookup: nothing is read from its words.
+        RowBook said;
+        said.BeginLookup("nearby", "{}");
+        std::string way = "Verdict (worked out by the server): two ways."
+            + said.Add("There are two ways.", RowKind::Verdict, LeadPlace::Among) + "\nThe way ("
+            + std::string(WholeInOrder) + "):\n- a" + said.Add("[[npc:1]]") + "\n- b" + said.Add("[[npc:2]]")
+            + "\nBeside it (" + std::string(AsideMark) + "):\n- c" + said.Add("[[npc:3]]") + "\n- (" + MoreChar
+            + "4 more not listed)\n";
+        way = said.EndLookup(way, true);
+        RowBook read;
+        read.Load(said.All());
+        read.BeginLookup("nearby", "{}");
+        read.EndLookup(read.AdoptMarkers(way), true);
+        expect(way.find_first_of(RowBookChars) == std::string::npos && said.Lookups().front().Adopted.Verdicts == 0
+            && said.Lookups().front().Adopted.Wholes == 0 && said.Lookups().front().SaysWhole
+            && said.KindOf(1) == RowKind::Verdict && !said.Opens(1) && said.Aside(4) && !said.Aside(3)
+            && said.Wholes() == std::vector<std::vector<std::size_t>>({ { 2, 3 } })
+            && said.Lists().back().Hidden == 4 && said.Lists().back().Unwritten,
+            "what a lookup says of its rows and lists is kept as data, and its text is given out without the marks");
+        nlohmann::json live = said.Meta();
+        nlohmann::json replayed = read.Meta();
+        for (nlohmann::json* const meta : { &live, &replayed })
+        {
+            meta->erase("adopted");
+            (*meta)["lookups"][0].erase("adopted");
+        }
+
+        expect(live == replayed, "a recording of that lookup is read as the same rows and lists");
+
+        // A sentence that says it covers every entry, and of several headings each its own list.
+        RowBook lists;
+        lists.EndLookup("Pieces; " + std::string(WholeEvery) + ":\n- a" + lists.Add("[[item:1]]") + "\n- b"
+            + lists.Add("[[item:2]]") + "\nOthers:\n- c" + lists.Add("[[item:3]]") + "\nSockets; "
+            + std::string(WholeEvery) + ":\n- d" + lists.Add("[[item:4]]") + "\n- e" + lists.Add("[[item:5]]") + "\n",
+            true);
+        RowBook sentence;
+        sentence.EndLookup("Found two." + sentence.Add("Two.", RowKind::Verdict, LeadPlace::Among) + "\n- a"
+            + sentence.Add("[[item:1]]") + "\nOthers:\n- b" + sentence.Add("[[item:2]]") + "\nOf these "
+            + std::string(WholeEvery) + ".\n", true);
+        expect(lists.Wholes() == std::vector<std::vector<std::size_t>>({ { 1, 2 }, { 4, 5 } })
+            && sentence.Wholes() == std::vector<std::vector<std::size_t>>({ { 2, 3 } })
+            && sentence.Pinned() == sentence.Wholes(),
+            "each list whose heading says so is whole, a sentence says it of every entry, and no conclusion is one");
 
         RowBook hidden;
         hidden.BeginLookup("find items", "{}");

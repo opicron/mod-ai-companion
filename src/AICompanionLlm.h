@@ -91,7 +91,8 @@ struct StreamResult
 //
 // A request field the server rejects as unsupported (temperature, max_tokens,
 // stream_options) is dropped or renamed and the request sent again; the
-// correction is remembered for that endpoint and model. Worker threads only.
+// correction is remembered for that endpoint and model. Worker threads only: each keeps its connection to the
+// server open for its next call.
 // `timeoutSeconds` bounds the silence between two pieces; `totalSeconds` bounds the whole call,
 // however steadily data keeps arriving; `connectSeconds` bounds the wait for the connection.
 StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& sink, uint32_t timeoutSeconds,
