@@ -3802,7 +3802,8 @@ void DropNowhere(std::vector<NameMatch>& matches)
 
 uint32 ClosestNamed(NameKind kind, std::string_view query, Resolved const& names, std::string& lead);
 
-std::string LookupNpc(std::string_view query)
+// `named` gets every NPC the name fits, the closest name first, also those past the ones listed.
+std::string LookupNpc(std::string_view query, std::vector<CreatureTemplate const*>& named)
 {
     uint32 id = 0;
     if (ParseIdQuery(query, id))
@@ -3856,6 +3857,11 @@ std::string LookupNpc(std::string_view query)
     }
 
     DropNowhere(matches);
+    std::sort(matches.begin(), matches.end());
+    for (NameMatch const& match : matches)
+        if (CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(match.Id))
+            named.push_back(creature);
+
     std::size_t total = 0;
     KeepBest(matches, total);
     std::string out = currency + (total > matches.size()
@@ -18247,6 +18253,7 @@ struct TownSpot
 {
     float  X = 0.0f;
     float  Y = 0.0f;
+    float  Z = 0.0f;
     uint32 Entry = 0;
 };
 
@@ -18271,7 +18278,7 @@ std::unordered_map<uint64, std::vector<TownSpot>> const& TownGrid()
                 || (creature->flags_extra & CREATURE_FLAG_EXTRA_TRIGGER))
                 continue;
 
-            out[TownCellKey(data.mapid, data.posX, data.posY)].push_back({ data.posX, data.posY, data.id });
+            out[TownCellKey(data.mapid, data.posX, data.posY)].push_back({ data.posX, data.posY, data.posZ, data.id });
         }
 
         return out;
@@ -18355,7 +18362,10 @@ bool InOtherSideTown(TeamId team, FactionTemplateEntry const* own, uint32 map, f
                     && (hostileToMine || (group && OpposingSideFaction(group, team))))
                     otherSide = true;
 
-                if (camps && away < CampRadius && creature->type == CREATURE_TYPE_HUMANOID
+                // Measured in height as well: the centaurs on the hill 54 yards above the Portal to Inner Maraudon
+                // made its cave a hostile camp, and the portal was open to nobody.
+                if (camps && away < CampRadius && std::abs(spot.Z - z) < CampRadius
+                    && creature->type == CREATURE_TYPE_HUMANOID
                     && (hostileToMine || (faction && faction->IsHostileToPlayers())
                         // Hostile by its list of enemy factions, not by a side's mask: the dwarves of
                         // Bael'dun Keep, whose anvil was offered to Horde characters.
@@ -32779,8 +32789,8 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
                     : Acore::StringFormat("is listed first: its level range holds level {} and its middle is nearest "
                           "to it of the zones listed with it on one continent", level);
             if (nearestZone.second == found[i].ZoneId && nearestZone.first > 0.0f && !standsInOne)
-                remark += Acore::StringFormat("{}is the nearest of these, about {:.0f} yards in a straight line",
-                    remark.empty() ? "" : " and ", nearestZone.first);
+                remark += Acore::StringFormat("{}is the nearest of these, {}", remark.empty() ? "" : " and ",
+                    FarnessWords(nearestZone.first));
 
             if (!remark.empty())
                 line.insert(PickSpot(line), Pick(remark));
@@ -41457,12 +41467,11 @@ std::string CreatureSpellsLine(CreatureTemplate const& creature)
 // What a kill of the creature does to standing with a faction, and up to which rank it counts: of a creature that
 // pays each side its own faction, the side asked about. For the asker the amount is what the core pays it (as
 // Reputation() counts it); for anyone else it is the data's own. Empty for a creature whose death pays nothing.
-std::string KillStandingLines(Player* player, CreatureTemplate const& creature, AskedFor const& whom)
+// Of several creatures (a name that fits them all) only what holds for each: the same faction, gained or lost, up to
+// the same rank. The amount may differ between them, as the core can pay less for a creature far below the asker.
+std::string KillStandingLines(Player* player, std::vector<CreatureTemplate const*> const& creatures,
+    AskedFor const& whom)
 {
-    ReputationOnKillEntry const* onKill = sObjectMgr->GetReputationOnKilEntry(creature.Entry);
-    if (!onKill)
-        return {};
-
     bool const own = player && whom.Is(player);
     TeamId const side = whom.Side != TEAM_NEUTRAL ? whom.Side : player ? player->GetTeamId(true) : TEAM_NEUTRAL;
     struct Pay
@@ -41470,46 +41479,123 @@ std::string KillStandingLines(Player* player, CreatureTemplate const& creature, 
         uint32 Faction;
         float  Value;
         uint32 Cap;
-        TeamId Side; // the side it goes to when the creature pays each side its own faction
+        TeamId Side; // the side it goes to when the creature pays each side its own faction, else TEAM_NEUTRAL
+        float  Least = 0.0f; // the amount without its sign, over all the creatures
+        float  Most = 0.0f;
     };
 
-    std::string out;
-    for (Pay const& pay : { Pay{ onKill->RepFaction1, onKill->RepValue1, onKill->ReputationMaxCap1, TEAM_ALLIANCE },
-             Pay{ onKill->RepFaction2, onKill->RepValue2, onKill->ReputationMaxCap2, TEAM_HORDE } })
+    auto const paysOf = [&](CreatureTemplate const& creature)
     {
-        FactionEntry const* faction = pay.Faction ? sFactionStore.LookupEntry(pay.Faction) : nullptr;
-        if (!faction || !faction->name[LOCALE_enUS] || pay.Value == 0.0f
-            || (onKill->TeamDependent && side != TEAM_NEUTRAL && side != pay.Side))
-            continue;
+        std::vector<Pay> pays;
+        ReputationOnKillEntry const* onKill = sObjectMgr->GetReputationOnKilEntry(creature.Entry);
+        if (!onKill)
+            return pays;
 
-        float const value = !own ? pay.Value
-            : player->CalculateReputationGain(REPUTATION_SOURCE_KILL, creature.maxlevel, pay.Value,
-                  static_cast<int32>(faction->ID)) * sWorld->getRate(RATE_REPUTATION_GAIN);
-        if (value == 0.0f)
-            continue;
+        for (Pay pay : { Pay{ onKill->RepFaction1, onKill->RepValue1, onKill->ReputationMaxCap1, TEAM_ALLIANCE },
+                 Pay{ onKill->RepFaction2, onKill->RepValue2, onKill->ReputationMaxCap2, TEAM_HORDE } })
+        {
+            FactionEntry const* faction = pay.Faction ? sFactionStore.LookupEntry(pay.Faction) : nullptr;
+            if (!faction || !faction->name[LOCALE_enUS] || pay.Value == 0.0f
+                || (onKill->TeamDependent && side != TEAM_NEUTRAL && side != pay.Side))
+                continue;
 
-        float const size = std::fabs(value);
-        std::string const amount = Acore::StringFormat(size == std::floor(size) ? "{:.0f}" : "{:.1f}", size);
-        std::string const name = CleanName(faction->name[LOCALE_enUS], 50);
+            if (own)
+                pay.Value = player->CalculateReputationGain(REPUTATION_SOURCE_KILL, creature.maxlevel, pay.Value,
+                    static_cast<int32>(faction->ID)) * sWorld->getRate(RATE_REPUTATION_GAIN);
+
+            if (pay.Value == 0.0f)
+                continue;
+
+            if (!onKill->TeamDependent || side != TEAM_NEUTRAL)
+                pay.Side = TEAM_NEUTRAL;
+
+            pay.Least = pay.Most = std::fabs(pay.Value);
+            pays.push_back(pay);
+        }
+
+        return pays;
+    };
+
+    std::vector<Pay> pays;
+    for (std::size_t i = 0; i < creatures.size() && (!i || !pays.empty()); ++i)
+    {
+        std::vector<Pay> const these = paysOf(*creatures[i]);
+        if (!i)
+        {
+            pays = these;
+            continue;
+        }
+
+        std::vector<Pay> shared;
+        for (Pay pay : pays)
+            for (Pay const& other : these)
+                if (other.Faction == pay.Faction && other.Cap == pay.Cap && other.Side == pay.Side
+                    && (other.Value > 0.0f) == (pay.Value > 0.0f))
+                {
+                    pay.Least = std::min(pay.Least, other.Least);
+                    pay.Most = std::max(pay.Most, other.Most);
+                    shared.push_back(pay);
+                    break;
+                }
+
+        pays = std::move(shared);
+    }
+
+    if (pays.empty())
+        return {};
+
+    // The first of several by link, the rest as a number.
+    constexpr std::size_t MaxNamed = 3;
+    bool const several = creatures.size() > 1;
+    std::size_t const named = std::min(creatures.size(), MaxNamed);
+    std::string killed;
+    std::string links;
+    for (std::size_t i = 0; i < named; ++i)
+    {
+        char const* const between = !i ? "" : i + 1 == creatures.size() ? " and " : ", ";
+        killed += between + NpcRef(creatures[i]->Entry);
+        links += between + Acore::StringFormat("[[npc:{}]]", creatures[i]->Entry);
+    }
+
+    if (creatures.size() > named)
+    {
+        std::string const more = Acore::StringFormat(" and {} more", creatures.size() - named);
+        killed += more;
+        links += more;
+    }
+
+    auto const points = [](float size)
+    {
+        return Acore::StringFormat(size == std::floor(size) ? "{:.0f}" : "{:.1f}", size);
+    };
+    std::string out;
+    for (Pay const& pay : pays)
+    {
+        bool const gain = pay.Value > 0.0f;
+        std::string const least = points(pay.Least);
+        std::string const most = points(pay.Most);
+        std::string const amount = least == most ? most : least + " to " + most;
+        std::string const name = CleanName(sFactionStore.LookupEntry(pay.Faction)->name[LOCALE_enUS], 50);
         // The cap is the last rank at which a kill still counts, a loss as well as a gain (ReputationMgr::SetReputation
         // leaves the faction alone above it); only a gain says it.
-        std::string const upTo = value < 0.0f ? std::string()
+        std::string const upTo = !gain ? std::string()
             : pay.Cap + 1 >= MAX_REPUTATION_RANK ? std::string(" at every rank")
             : Acore::StringFormat(" up to the end of {}", RankName(pay.Cap));
-        std::string const toSide = !onKill->TeamDependent || side != TEAM_NEUTRAL ? std::string()
+        std::string const toSide = pay.Side == TEAM_NEUTRAL ? std::string()
             : std::string(pay.Side == TEAM_ALLIANCE ? ", to Alliance characters" : ", to Horde characters");
-        uint32 const rank = own ? static_cast<uint32>(player->GetReputationRank(faction->ID)) : 0;
+        uint32 const rank = own ? static_cast<uint32>(player->GetReputationRank(pay.Faction)) : 0;
         bool const past = own && rank > pay.Cap;
-        out += Acore::StringFormat("A kill of it {} {} standing with {}{}{} ({}){}\n", value > 0.0f ? "gives" : "costs",
+        out += Acore::StringFormat("A kill of {} {} {} standing with {}{}{} ({}){}\n",
+            several ? "any of them (" + killed + ")" : std::string("it"), gain ? "gives" : "costs",
             amount, name, upTo, toSide,
             !own ? std::string("the data's amount, before any character's bonuses")
                 : "what one kill pays this character, its bonuses counted in"
-                    + (past ? Acore::StringFormat("; it is {} there already, so its kills no longer count",
-                                  RankName(rank))
+                    + (past ? Acore::StringFormat("; it is {} there already, so {} kills no longer count",
+                                  RankName(rank), several ? "their" : "its")
                             : std::string()),
-            DisplayRow(SentenceRow({}, Acore::StringFormat("[[npc:{}]]", creature.Entry),
-                Acore::StringFormat("{} {} standing with {} a kill{}{}", value > 0.0f ? "gives" : "takes", amount, name,
-                    upTo, toSide)
+            DisplayRow(SentenceRow({}, links,
+                Acore::StringFormat("{} {} standing with {} a kill{}{}",
+                    several ? gain ? "each give" : "each take" : gain ? "gives" : "takes", amount, name, upTo, toSide)
                     + AndPart(past ? Warn(Acore::StringFormat("no longer for you: you are {}", RankName(rank)))
                                    : std::string()))));
     }
@@ -41612,7 +41698,7 @@ std::string WholeNpc(Player* player, uint32 entry, AskedFor const& whom = {})
 
     // The standing its kill gives: "does killing Zulian Tiger give Zandalar reputation" had no word of it here.
     // Under a heading of its own, or its rows join the list above (a vendor's stock, its quests).
-    if (std::string const standing = KillStandingLines(player, *creature, whom); !standing.empty())
+    if (std::string const standing = KillStandingLines(player, { creature }, whom); !standing.empty())
         out += "\nWhat a kill of it does to standing:\n" + standing;
 
     // Also for one that drops nothing and is skinned or has a pocket to pick: the loot lookup lists those too.
@@ -42237,11 +42323,12 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
         if (name == "lookup_npc")
         {
             std::string out;
+            std::vector<CreatureTemplate const*> named;
             {
                 // Asked about someone else: how the NPC stands to the asker (its level gap, the way from where
                 // the asker is) says nothing of that character, so its own entry is written as for nobody asking.
                 NobodyAsking const nobodyAsking(whom.Stated());
-                out = LookupNpc(query);
+                out = LookupNpc(query, named);
             }
 
             uint32 const only = LastLookupMissed ? 0 : OnlyEntry(out, "npc:");
@@ -42269,6 +42356,12 @@ std::string RunTool(Player* player, std::string const& name, std::string const& 
 
             if (only)
                 out += WholeNpc(player, only, whom);
+            // Of several, what a kill does when it is the same for each of them: a question about "Venture Co. miners"
+            // has no one NPC whose full picture would say it.
+            else if (named.size() > 1)
+                if (std::string const standing = KillStandingLines(player, named, whom); !standing.empty())
+                    out += "\nWhat a kill of any of them does to standing (show for 'does killing them give "
+                           "reputation'):\n" + standing;
 
             return out;
         }
@@ -43074,9 +43167,10 @@ std::string ModelView(std::string const& result, RowBook const& rows, std::strin
                 own, list, anyAbove ? "" : " None of these is above the character's level.");
     }
 
-    // A route's verdict and steps say how far each part is, and the sentence under the rows repeated those yards:
-    // the model reads it without them, as it does when it writes the answer alone.
-    return tool == "flight_paths" ? WithoutDistances(out) : out;
+    // The model's sentence repeated the yards it read, which only the tooltip of a place link says: as when it writes
+    // the answer alone, it reads a route without them and everything else with how far off a thing is in words. Which
+    // is the nearest stands in the order of a list and in the line above.
+    return tool == "flight_paths" ? WithoutDistances(out) : DistancesAsWords(out);
 }
 
 std::string PlainStyles(std::string_view linked)

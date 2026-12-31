@@ -4101,6 +4101,316 @@ std::string DistancesInWords(std::string_view text, std::function<std::string(fl
     return out;
 }
 
+namespace
+{
+// The words that go with a figure of how far off a thing is or of where it is on the map. They never say that there
+// is one (its shape does), only how much of the sentence goes with it and whether what is left is one.
+constexpr std::array<std::string_view, 16> DegreeWords = { "about", "around", "roughly", "approximately", "nearly",
+    "almost", "just", "only", "some", "over", "under", "another", "barely", "a mere", "less than", "more than" };
+constexpr std::array<std::string_view, 9> WayEnds = { " in a straight line", " as the crow flies", " on foot",
+    " from where you stand", " from where you are", " from you", " from here", " from there", " from it" };
+constexpr std::array<std::string_view, 10> StandWords = { "is", "are", "was", "stands", "lies", "sits", "located",
+    "found", "'s", "'re" };
+constexpr std::array<std::string_view, 8> PlaceWords = { " in ", " at ", " on ", " near ", " inside ", " outside ",
+    " behind ", " by " };
+constexpr std::array<std::string_view, 24> Directions = { "north-east", "north-west", "south-east", "south-west",
+    "northeast", "northwest", "southeast", "southwest", "north east", "north west", "south east", "south west",
+    "north", "south", "east", "west", "NE", "NW", "SE", "SW", "N", "S", "E", "W" };
+
+// The word of `words` that stands in front of `end` (behind a space, or an apostrophe of its own); 0: none, else its
+// length.
+template <std::size_t Count>
+std::size_t WordBefore(std::string_view text, std::size_t end, std::array<std::string_view, Count> const& words)
+{
+    std::string const before = Lowered(text.substr(0, end));
+    for (std::string_view const word : words)
+        if (std::string_view(before).ends_with(word)
+            && (before.size() == word.size() || word[0] == '\'' || !IsWord(before[before.size() - word.size() - 1])))
+            return word.size();
+
+    return 0;
+}
+
+// The direction that starts at `at`, as its length; 0: none.
+std::size_t DirectionLength(std::string_view text, std::size_t at)
+{
+    for (std::string_view const name : Directions)
+        if (at < text.size() && StartsWith(text.substr(at), name)
+            && (at + name.size() == text.size() || !IsWord(text[at + name.size()])))
+            return name.size();
+
+    return 0;
+}
+
+// Where a direction starts behind the unit that ends at `at` (" north", " to the north"); npos: none does.
+std::size_t DirectionBehind(std::string_view text, std::size_t at)
+{
+    for (std::string_view const joint : { std::string_view(" to the "), std::string_view(" ") })
+        if (text.compare(at, joint.size(), joint) == 0 && DirectionLength(text, at + joint.size()))
+            return at + joint.size();
+
+    return std::string_view::npos;
+}
+
+// A figure in a sentence: a number of yards with its unit and "away" behind it, or a point on the map ("40.9, 62.7").
+struct WayFigure
+{
+    std::size_t From = 0;
+    std::size_t To = 0;
+    bool        Point = false;
+};
+
+// Whether a text states `number` yards as how far off a thing is (`far`), or as another length: a spell's range.
+bool StatesYards(std::string_view text, std::string const& number, bool far)
+{
+    for (std::size_t at = text.find(number); at != std::string_view::npos; at = text.find(number, at + 1))
+    {
+        std::size_t const end = at + number.size();
+        std::size_t const unit = (at && (IsWord(text[at - 1]) || text[at - 1] == '.')) ? 0 : YardsLength(text, end);
+        if (unit && far == (text.substr(end, unit).ends_with(" away")
+            || DirectionBehind(text, end + unit) != std::string_view::npos))
+            return true;
+    }
+
+    return false;
+}
+
+// The next such figure from `at` on. With "away" or a direction behind it, it is none only where the lookups give the
+// number as another length alone; without, it is one only where they give it as a distance alone.
+bool NextWay(std::string_view text, std::size_t at, std::string_view given, WayFigure& way)
+{
+    auto const digits = [&text](std::size_t from)
+    {
+        while (from < text.size() && IsDigit(text[from]))
+            ++from;
+
+        return from;
+    };
+    // The end of a number with a decimal ("40.9"), as the points of a map are written; 0: none starts there.
+    auto const decimal = [&](std::size_t from) -> std::size_t
+    {
+        std::size_t const dot = digits(from);
+        std::size_t const end = dot < text.size() && text[dot] == '.' ? digits(dot + 1) : dot;
+        return dot > from && dot - from <= 3 && end > dot + 1 && (end == text.size() || !IsWord(text[end])) ? end : 0;
+    };
+    while (at < text.size())
+    {
+        std::size_t const close = text.compare(at, 2, "[[") == 0 ? MarkerEnd(text, at) : std::string_view::npos;
+        if (close != std::string_view::npos || !IsDigit(text[at]) || (at && (IsWord(text[at - 1])
+            || text[at - 1] == '.')))
+        {
+            at = close != std::string_view::npos ? close + 2 : std::max(digits(at), at + 1);
+            continue;
+        }
+
+        way.From = at;
+        std::size_t end = digits(at);
+        std::string number(text.substr(at, end - at));
+        // "6,000": the comma parts the thousands.
+        while (end < text.size() && text[end] == ',' && digits(end + 1) == end + 4)
+        {
+            number += text.substr(end + 1, 3);
+            end += 4;
+        }
+
+        std::size_t const unit = YardsLength(text, end);
+        way.Point = false;
+        way.To = end + unit;
+        if (unit)
+        {
+            bool const said = text.substr(end, unit).ends_with(" away")
+                || DirectionBehind(text, way.To) != std::string_view::npos
+                || text.compare(way.To, 6, " from ") == 0;
+            bool const far = StatesYards(given, number, true);
+            bool const length = StatesYards(given, number, false);
+            if (said ? far || !length : far && !length)
+                return true;
+        }
+        else if (std::size_t const first = decimal(at); first && text.compare(first, 1, ",") == 0)
+        {
+            // "1.5, 2.5 or 3 sec" has the shape as well: a point is one a place link of the lookups holds, or stands
+            // behind "at" or alone in brackets.
+            std::size_t const next = first + (text.compare(first, 2, ", ") == 0 ? 2 : 1);
+            way.To = decimal(next);
+            if (way.To)
+            {
+                std::string const point = ":" + std::string(text.substr(at, first - at)) + ":"
+                    + std::string(text.substr(next, way.To - next));
+                bool const alone = at && text[at - 1] == '(' && text.compare(way.To, 1, ")") == 0;
+                way.Point = alone || given.find(point) != std::string_view::npos
+                    || (at && WordBefore(text, at - 1, std::array<std::string_view, 1>{ "at" }));
+                if (way.Point)
+                    return true;
+            }
+        }
+
+        at = std::max(end, at + 1);
+    }
+
+    return false;
+}
+
+// Takes a figure out of a sentence, with the words that belong to it. False, and the sentence stays as it is, where the
+// rest would not read as one ("its middle is about 4011 yards away").
+bool CutWay(std::string& text, WayFigure const& way)
+{
+    std::size_t from = way.From;
+    while (from && text[from - 1] == ' ')
+    {
+        std::size_t const degree = WordBefore(text, from - 1, DegreeWords);
+        if (!degree)
+            break;
+
+        from -= degree + 1;
+    }
+
+    // "at 40.9, 62.7", "at (40.9, 62.7)", "at 366 yards": the word goes with the figure.
+    std::size_t to = way.To;
+    bool const boxed = way.Point && from && text[from - 1] == '(' && text.compare(to, 1, ")") == 0;
+    std::size_t const front = boxed ? from - 1 : from;
+    bool const pinned = front >= 3 && Lowered(text.substr(front - 3, 3)) == "at "
+        && (front == 3 || !IsWord(text[front - 4]));
+    if (pinned)
+    {
+        from = front - 3;
+        to += boxed ? 1 : 0;
+    }
+
+    // "957 yards north-west of [place]" stays the direction it is; any other goes with the figure.
+    std::size_t const direction = way.Point ? std::string::npos : DirectionBehind(text, to);
+    std::size_t const directed = direction == std::string::npos ? 0 : DirectionLength(text, direction);
+    bool const related = directed && text.compare(direction + directed, 4, " of ") == 0;
+    if (directed && !related)
+        to = direction + directed;
+
+    for (std::string_view const end : WayEnds)
+        if (!way.Point && !related && text.compare(to, end.size(), end) == 0
+            && (to + end.size() == text.size() || !IsWord(text[to + end.size()])))
+            to += end.size();
+
+    // What stands in front of it, and what behind.
+    std::string const before = text.substr(0, from);
+    std::string const behind = text.substr(to);
+    auto const opens = [&before](std::string_view with) { return std::string_view(before).ends_with(with); };
+    bool const start = before.empty();
+    bool const bracket = opens("(");
+    std::size_t const joint = opens(" - ") ? 3 : opens(" \xE2\x80\x94 ") || opens(" \xE2\x80\x93 ") ? 5
+        : opens(", ") || opens("; ") ? 2 : 0;
+    bool const stands = !start && before.back() == ' ' && WordBefore(before, before.size() - 1, StandWords);
+    // A name in front ("in [place] at 40.9, 62.7"); a word in lower case may need what follows it ("is located at").
+    char const last = before.size() > 1 && before.back() == ' ' ? before[before.size() - 2] : ' ';
+    std::size_t const word = last == ' ' ? 0 : before.find_last_of(' ', before.size() - 2) + 1;
+    bool const name = last == ']' || last == ')'
+        || (word && IsWord(last) && std::isupper(static_cast<unsigned char>(before[word])));
+    bool const ends = behind.empty() || std::string_view(".!?;,:)").find(behind.front()) != std::string_view::npos
+        || StartsWith(behind, " - ") || StartsWith(behind, " \xE2\x80") || StartsWith(behind, " [[loc:");
+    bool const place = std::any_of(PlaceWords.begin(), PlaceWords.end(), [&behind](std::string_view preposition)
+    {
+        if (!StartsWith(behind, preposition) || behind.size() <= preposition.size())
+            return false;
+
+        std::string_view const what = std::string_view(behind).substr(preposition.size());
+        return std::isupper(static_cast<unsigned char>(what[0])) || StartsWith(what, "[[") || StartsWith(what, "the ");
+    });
+    bool const joined = StartsWith(behind, " and ") || StartsWith(behind, " but ");
+
+    std::string out;
+    if (related)
+    {
+        if (!start && !bracket && !joint && !stands && !name)
+            return false;
+
+        out = before + text.substr(way.To + 1);
+    }
+    else if (place && (start || bracket || joint || stands || name))
+        out = before + behind.substr(1);
+    else if (stands && directed > 2 && (ends || joined))
+        out = before + "to the " + text.substr(direction, directed) + behind;
+    else if (stands)
+        return false;
+    else if (name || (pinned && !way.Point && !start && !bracket && !joint && (ends || joined)))
+        out = before.substr(0, before.size() - 1) + behind; // "[npc] is nearest at 366 yards."
+    else if (bracket && StartsWith(behind, ")") && before.size() > 1
+        && !WordBefore(before, before.size() - 2, StandWords))
+    {
+        out = before.substr(0, before.size() - 1);
+        while (!out.empty() && out.back() == ' ')
+            out.pop_back();
+
+        out += behind.substr(1);
+    }
+    else if ((bracket || start) && StartsWith(behind, ", "))
+        out = before + behind.substr(2);
+    else if (joint && (ends || joined))
+    {
+        out = before.substr(0, before.size() - joint);
+        // Between two commas behind the thing a sentence is about ("[npc], 45 yards east, offers"), both go.
+        std::size_t const clause = out.rfind("; ") == std::string::npos ? 0 : out.rfind("; ") + 2;
+        bool verb = false;
+        for (std::size_t at = clause; at <= out.size() && !verb; ++at)
+            verb = (at == out.size() || out[at] == ' ') && WordBefore(out, at, StandWords);
+
+        bool const both = !verb && StartsWith(behind, ", ") && behind.size() > 2
+            && std::islower(static_cast<unsigned char>(behind[2]));
+        out += behind.substr(both ? 1 : 0);
+    }
+    else
+        return false;
+
+    if (start && !out.empty())
+        out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+
+    text = std::move(out);
+    return true;
+}
+}
+
+std::string WithoutWays(std::string_view line, std::string_view given,
+    std::function<bool(std::string const& sentence)> const& told)
+{
+    // Beside lookups that gave neither a place nor a way to one (a spell's) no figure is taken for one: "it needs a
+    // target at least 8 yards away".
+    if (!given.empty() && given.find("[[loc:") == std::string_view::npos
+        && given.find(" yards away") == std::string_view::npos)
+        return std::string(line);
+
+    std::string out;
+    bool changed = false;
+    for (std::size_t start = 0; start < line.size();)
+    {
+        // One sentence at a time; a full stop inside a link's marker ends none.
+        std::size_t end = start;
+        for (; end < line.size(); ++end)
+            if (std::size_t const close = line.compare(end, 2, "[[") == 0 ? MarkerEnd(line, end)
+                    : std::string_view::npos; close != std::string_view::npos)
+                end = close + 1;
+            else if ((line[end] == '.' || line[end] == '!' || line[end] == '?') && line.compare(end + 1, 1, " ") == 0)
+            {
+                ++end;
+                break;
+            }
+
+        std::string sentence(line.substr(start, end - start));
+        start = std::min(line.find_first_not_of(' ', end), line.size());
+        bool left = false; // it still states one
+        WayFigure way;
+        for (std::size_t at = 0; NextWay(sentence, at, given, way);)
+        {
+            bool const cut = CutWay(sentence, way);
+            changed = changed || cut;
+            left = left || !cut;
+            at = cut ? 0 : way.To;
+        }
+
+        if (left && told(sentence))
+            changed = true;
+        else
+            out += (out.empty() ? "" : " ") + sentence;
+    }
+
+    return changed ? out : std::string(line);
+}
+
 std::string CutAtLine(std::string text, std::size_t maxBytes)
 {
     if (text.size() <= maxBytes)
@@ -6095,6 +6405,58 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             == "- quest:6541: hand it in to npc:8582 Kadrak, far || handle R2\nThe nearest one, near to the "
                "north-east; its middle is far, within 30 yards, near [[loc:1:2.0:3.0:>99 yd N;X, 5 yards away]]",
             "how far off a thing is reads in words; a range and a marker stay as they are");
+
+        // The model's own words without distances and map points.
+        auto const without = [](std::string_view line, std::string_view given = {}, bool rowsTell = false)
+            { return WithoutWays(line, given, [rowsTell](std::string const&) { return rowsTell; }); };
+        expect(without("The nearest is [[npc:4221]] in Darnassus, just 1457 yards away.")
+                == "The nearest is [[npc:4221]] in Darnassus."
+            && without("Your nearest quest is [[quest:9648]], about 6,000 yards away; pick up [[quest:9581]].")
+                == "Your nearest quest is [[quest:9648]]; pick up [[quest:9581]]."
+            && without("It needs Herbalism 270; the nearest is at Draco'dar, about 6247 yards north.")
+                == "It needs Herbalism 270; the nearest is at Draco'dar."
+            && without("The nearest is Eral in Shattrath (410 yards away).") == "The nearest is Eral in Shattrath."
+            && without("[[npc:7]], 45 yards east, offers [[quest:1]]; [[npc:8]] is 9 yards north of it.")
+                == "[[npc:7]] offers [[quest:1]]; [[npc:8]] is north of it.",
+            "a distance goes out of a sentence with the words and commas that belong to it");
+        expect(without("Tukk is only 111 yards away in Shadowprey Village, where you stand.")
+                == "Tukk is in Shadowprey Village, where you stand."
+            && without("The nearest is [[quest:6142]], just 119 yards away on the [[npc:11562]].")
+                == "The nearest is [[quest:6142]], on the [[npc:11562]]."
+            && without("The anvil is 96 yards south.") == "The anvil is to the south."
+            && without("About 40 yards north, [[npc:7]] sells it.") == "[[npc:7]] sells it."
+            && without("One stands in Ratchet, 9 yards east [[loc:17:60.7:39.7]].")
+                == "One stands in Ratchet [[loc:17:60.7:39.7]].",
+            "where the distance stood in the middle the rest closes up around it");
+        expect(without("[[npc:29506]] is in Dalaran at 44.5, 28.2.") == "[[npc:29506]] is in Dalaran."
+            && without("You're in Booty Bay, at 27.1, 77.4 in Stranglethorn Vale.")
+                == "You're in Booty Bay, in Stranglethorn Vale."
+            && without("It is in Tanaris (51.0, 29.3) [[loc:440:51.0:29.3]].")
+                == "It is in Tanaris [[loc:440:51.0:29.3]]."
+            && without("[[npc:7]] stands in Ratchet at (40.9, 62.7).") == "[[npc:7]] stands in Ratchet."
+            && without("Its coordinates are (40.9, 62.7).") == "Its coordinates are (40.9, 62.7).",
+            "the bare numbers of a map point go too, a place link stays");
+        std::string_view const both = "npc:7 X, 40 yards north [[loc:17:60.7:39.7]]; npc:8 Y, 60 yards south; it hits "
+            "all within 40 yards";
+        expect(without("[[npc:8]] is nearest at 60 yards.", both) == "[[npc:8]] is nearest."
+            && without("[[npc:8]] is at 60 yards.", both) == "[[npc:8]] is at 60 yards."
+            && without("[[npc:7]] hits all within 40 yards.", both, true) == "[[npc:7]] hits all within 40 yards."
+            && without("[[npc:7]] is 40 yards away in Ratchet.", both) == "[[npc:7]] is in Ratchet.",
+            "a number given as a distance and as another length is a distance only where the words say so");
+        expect(without("Its middle is about 4011 yards away. Go there.")
+                == "Its middle is about 4011 yards away. Go there."
+            && without("Its middle is about 4011 yards away. Go there.", {}, true) == "Go there."
+            && without("The inn is located at 40.9, 62.7.") == "The inn is located at 40.9, 62.7."
+            && without("The inn is located at 40.9, 62.7.", {}, true).empty(),
+            "a sentence that is none without its figure is left out when the rows tell the rest, and else stays");
+        for (std::string_view const other : { "It has a 30 yard range.", "It hits all within 8 yards.",
+                 "Stay up to 35 yards away.", "Ranks come at levels 20, 40 and 60.", "It lasts 1.5, 2.5 or 3 sec.",
+                 "[[npc:7]] [[loc:1:2.0:3.0:>99 yd N;X]] waits." })
+            expect(without(other, "in Ratchet [[loc:17:60.7:39.7]]; range 35 yd. Hits within 8 yards.", true) == other,
+                "a spell's range, levels and what a marker holds are no way to a place");
+        expect(without("It needs a target at least 8 yards away.", "range 35 yd", true)
+                == "It needs a target at least 8 yards away.",
+            "beside lookups that gave no place no figure is a way to one");
 
         // How long a list is that an answer of the model's own shows a part of.
         {

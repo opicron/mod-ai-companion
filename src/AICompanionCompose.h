@@ -129,6 +129,9 @@ struct ComposedAnswer
 //    (a whole list keeps its order). Where those words hold no code of a shown row, it is the entry that a verdict
 //    over the list links ("Go for [X] first"), and without one the first shown row that has more to say: a lookup
 //    gives that only to a list it ranks.
+// 11. How far off a thing is and the bare numbers of a map point go out of the model's own lines (WithoutWays): the
+//    tooltip of a place link says both. They are known by their shape and by what the lookups state in yards. A
+//    sentence that is none without them is left out when the shown rows hold the rest of it, and stays when not.
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
     ComposeHooks const& hooks);
 

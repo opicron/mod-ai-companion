@@ -455,6 +455,15 @@ std::string WithoutDistances(std::string_view text);
 // "about " that goes on with "away" or a direction is one: a spell's range stays, and so does every marker.
 std::string DistancesInWords(std::string_view text, std::function<std::string(float yards)> const& words);
 
+// A line of the model's own without how far off a thing is and where it stands on the map: both are in the tooltip of
+// the place's link. A figure is known by its shape (a number of yards with "away" or a direction behind it, two map
+// numbers side by side) and goes with the words that belong to it, where the rest is still a sentence: "[npc] is only
+// 111 yards away in Shadowprey Village" reads "[npc] is in Shadowprey Village". Else the sentence it stands in is left
+// out when `told` says that the rows tell the rest of it, and stays when not. What `given` (the texts of the lookups)
+// states as another length is no distance: a spell's range stays.
+std::string WithoutWays(std::string_view line, std::string_view given,
+    std::function<bool(std::string const& sentence)> const& told);
+
 // "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
 // written after the name it stands for turns into. The bracket goes.
 std::string CollapseEcho(std::string_view text);

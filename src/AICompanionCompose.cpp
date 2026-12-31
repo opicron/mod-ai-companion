@@ -11,6 +11,7 @@
 #include <iterator>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -1659,6 +1660,8 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
                 answer.Notes.emplace_back("the model's note behind a row still held a row code: left out");
             else if (RepeatsRow(link(said), text))
                 answer.Notes.emplace_back("the model's note behind a row only repeated the row: left out");
+            else if (WithoutWays(said, hooks.Results, [](std::string const&) { return true; }) != said)
+                answer.Notes.emplace_back("the model's note behind a row said how far off it is: left out");
             else
                 text += "  " + (said.find("[[") == std::string::npos ? "[[dim:" + CleanPart(said) + "]]" : said);
         }
@@ -1853,9 +1856,11 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     {
         // No row at all: the model's words are the answer, in the order written. The line rules (a bullet in
         // front of a link, an entry of the model's own listed twice, runs of blank lines) are the old ones.
+        // With no row to tell the rest, a sentence that cannot do without its distance stays.
         std::string whole;
         for (OwnText const& text : texts)
-            whole += (text.Blank ? std::string() : link(namedText(text))) + "\n";
+            whole += (text.Blank ? std::string() : WithoutWays(link(namedText(text)), hooks.Results,
+                [](std::string const&) { return false; })) + "\n";
 
         LineTidier tidier;
         std::string tidy = CollapseEcho(tidier.Apply(whole));
@@ -2008,6 +2013,47 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         return names.empty() ? names : what + " named what no lookup of the question gave (" + names + "): left out";
     };
 
+    // What the shown rows and the entries behind them hold, read once an answer has a line to hold against them.
+    std::optional<Held> heldByAll;
+    auto const allShown = [&]() -> Held const&
+    {
+        if (heldByAll)
+            return *heldByAll;
+
+        Held& held = heldByAll.emplace();
+        for (std::size_t const row : shownRows)
+        {
+            std::string_view const behind = EntryBehind(hooks.Results, row);
+            bool const verdict = Leads(rows.KindOf(row));
+            Held entry;
+            Hold(entry, behind, true, hooks, plain);
+            held.Level = held.Level || (verdict && entry.Numbers.count(std::to_string(hooks.Level)));
+            // The link of an NPC, an item or a quest shows the level its entry gives. What a verdict counted and the
+            // levels of a dungeon's enemies stand nowhere the player looks: a sentence that says them adds them.
+            if (verdict || !OpensWithLevelled(behind))
+                entry.Numbers.clear();
+
+            held.Words += entry.Words;
+            held.Things.merge(entry.Things);
+            held.Targets.merge(entry.Targets);
+            held.Zones.merge(entry.Zones);
+            held.Numbers.merge(entry.Numbers);
+            Hold(held, asShown(row), false, hooks, plain);
+        }
+
+        return held;
+    };
+    // How far off a thing is and where on the map stand in the tooltip of its place link, not in the model's words.
+    auto const placed = [&](std::string const& line, std::string const& what)
+    {
+        std::string said = WithoutWays(line, hooks.Results,
+            [&](std::string const& sentence) { return !AddsFact(sentence, allShown(), hooks, plain); });
+        if (said != line)
+            answer.Notes.emplace_back(what + " said how far off or where on the map a thing is: taken out");
+
+        return said;
+    };
+
     // The sentence is the last line of the model's own, unless that line is an entry it wrote itself (parts two
     // spaces apart), stands in round brackets, or is a row word for word.
     bool haveSentence = false;
@@ -2068,6 +2114,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             sentence.clear();
         }
 
+        sentence = placed(sentence, "the model's sentence");
         haveSentence = !sentence.empty();
     }
 
@@ -2075,13 +2122,14 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
     for (auto line = kept.begin(); line != kept.end();)
     {
         std::string const invented = unbacked(line->Linked, "a line of the model's own");
-        if (invented.empty())
+        if (!invented.empty())
+            answer.Notes.push_back(invented);
+        else if (line->Linked = placed(line->Linked, "a line of the model's own"); !line->Linked.empty())
         {
             ++line;
             continue;
         }
 
-        answer.Notes.push_back(invented);
         line = kept.erase(line);
     }
 
@@ -2140,27 +2188,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         // gear is fine for level 34; the only real upgrade is [Sickle Axe] from Maraudon" under the verdict and the
         // axe's row, whose entry says where it drops). One with no fact at all can only restate the verdict. One that
         // adds a link, number, place or name stays, and is read part by part below.
-        Held held;
-        for (std::size_t const row : shownRows)
-        {
-            std::string_view const behind = EntryBehind(hooks.Results, row);
-            bool const verdict = Leads(rows.KindOf(row));
-            Held entry;
-            Hold(entry, behind, true, hooks, plain);
-            held.Level = held.Level || (verdict && entry.Numbers.count(std::to_string(hooks.Level)));
-            // The link of an NPC, an item or a quest shows the level its entry gives. What a verdict counted and the
-            // levels of a dungeon's enemies stand nowhere the player looks: a sentence that says them adds them.
-            if (verdict || !OpensWithLevelled(behind))
-                entry.Numbers.clear();
-
-            held.Words += entry.Words;
-            held.Things.merge(entry.Things);
-            held.Targets.merge(entry.Targets);
-            held.Zones.merge(entry.Zones);
-            held.Numbers.merge(entry.Numbers);
-            Hold(held, asShown(row), false, hooks, plain);
-        }
-
+        Held const& held = allShown();
         auto const addsNothing = [&](std::string const& words) { return !AddsFact(words, held, hooks, plain); };
         if (haveSentence)
         {
@@ -3355,6 +3383,24 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             && beside({ "where is trayexir", "[[npc:10369]] stands in [[loc:14:56.5:73.1:Sen'jin Village]].", "Verdict",
                 "He repairs.", "- repairs" }, 34, "[[npc:10369]] is at 56.5, 73.1.") == "R1 R2",
             "a distance in yards and a place's own coordinates are no reason to keep a sentence");
+        {
+            RowBook book;
+            book.BeginLookup("nearby", "{}");
+            std::string const result = Entry(book, "- npc:10369 Trayexir, 111 yards away",
+                "[[npc:10369]] [[loc:14:56.5:73.1:>111 yd S;Sen'jin Village]]sells [[item:1]].");
+            book.EndLookup(result, true);
+            auto const text = [&](std::string_view said)
+            {
+                ComposeHooks asked = known;
+                asked.Results = result;
+                return SentenceOf(ComposeAnswer(said, book, {}, asked));
+            };
+            expect(text("R1\n\n[[npc:10369]] is only 111 yards away in Sen'jin Village, and Mining is taught there.\n")
+                    == "[[npc:10369]] is in Sen'jin Village, and Mining is taught there."
+                && text("R1\n\n[[npc:10369]] is 111 yards away. Mining is taught there.\n")
+                    == "Mining is taught there.",
+                "the model's sentence is shown without the distance the place link of a row holds");
+        }
         expect(beside({ "what glyphs should a warrior take", "This list is for a level 36 Warrior.", "Verdict",
                 "[[item:43432]] and [[item:45797]] are crafted.", "- glyphs" }, 20,
                 "For a level 36 Warrior the top ones are Whirlwind and Shield Wall.") == "R1 R2",
