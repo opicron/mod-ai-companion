@@ -32,6 +32,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -137,7 +138,7 @@ struct Job
     // Rounds are filled in on the world thread only.
     bool              Eval = false;
     uint32            Level = 0; // the asking character's; 0: a replay of a recording that does not hold it
-    Clock::time_point Started{};
+    Clock::time_point Started{}; // of every question: its time (AICompanion.RequestDeadlineSeconds) counts from here
     nlohmann::json    Lookups = nlohmann::json::array();
     uint32            Rounds = 0;
 
@@ -146,19 +147,17 @@ struct Job
     uint32 LookupCount = 0;
 
     // The model called general_knowledge, and no later round of lookups found anything: the answer comes from what
-    // the model knows, and the server says so under the model's words when it is complete (Flush). LinesBelowWords:
-    // how many lines of a composed answer stand under the model's last line of its own. World thread only.
+    // the model knows, and under a row answer put together when it is complete the server says so (Flush).
+    // LinesBelowWords: how many lines of a composed answer stand under the model's last line of its own. World
+    // thread only.
     bool        GeneralKnowledge = false;
     std::size_t LinesBelowWords = 0;
-    // The same for the second answer of the question, which is words of the model's whatever the row answer is: the
-    // row answer loses its mark when it has none, or gets one for what only it says. World thread only.
-    bool        SaidGeneral = false;
 
-    // The count lines of the server in the answer ("(N more not shown)"), as they stand in it: the history text
-    // leaves them out. World thread only.
+    // The lines of the server's under the model's words in the answer ("(N more not shown)", GeneralKnowledgeLine),
+    // as they stand in it: the history text leaves them out. World thread only.
     std::vector<std::string> CountLines;
 
-    // The line rules' memory for the answer being streamed. World thread only.
+    // The line rules' memory for a row answer; one the model writes alone has none. World thread only.
     LineTidier Tidy;
     bool       Finished = false; // the last piece of the answer has been prepared for sending
 
@@ -169,6 +168,22 @@ struct Job
     // The handles the answer has shown as entries so far: a range ("R2-R6") means those of them
     // that lie between its ends. World thread only.
     std::vector<std::size_t> Listed;
+
+    // AICompanion.StreamRows: the answer goes out while the model writes it, each row when its code has arrived.
+    // Stream is fixed when the job is created. Early: the rows that went out before the model wrote the answer.
+    // FirstOut, FirstRow, LastRow: when the first text of any kind, the first row and the last row went to the
+    // player, also of an answer the composer put together. World thread only.
+    bool                     Stream = false;
+    RowStream                Rowing;
+    std::vector<std::size_t> Early;
+    Clock::time_point        FirstOut{};
+    Clock::time_point        FirstRow{};
+    Clock::time_point        LastRow{};
+    bool                     RowsOnTheWay = false; // a row is in the outbox: LastRow is when that is empty
+
+    // AICompanion.CacheBlockTokens: the request as the filler was worked out for it (PlaceFiller); StartBytes is 0
+    // when it was not. World thread only.
+    PromptShape Shape;
 
     // Which pinned groups of rows (see RowBook::NotePinned) the answer has shown whole. World thread only.
     std::vector<bool> PinnedDone;
@@ -188,13 +203,26 @@ struct Job
     // The results of the lookups of this question, one under the other: what a line of the model's own is held
     // against (UnbackedNames). World thread only.
     std::string Given;
-    // The same as an answer the model writes alone reads them (ToolCall::Alone): what its numbers are held against
-    // (CountLists). World thread only.
-    std::string GivenAlone;
+
+    // A round of an answer that goes out while it is written (one the model writes alone, or AICompanion.StreamRows)
+    // goes on to the player as it comes, also before a lookup has returned anything. Loose: what the round writes is
+    // then not the answer yet (the worker's). TakenBack: it was not, lookups followed or the call failed, and what
+    // went on is taken back (TakePending). Both guarded by Sink.Mutex. Retract: the addon has to be told so.
+    // Retracted: how often it was, for the evaluation record. These two are the world thread's.
+    bool   Loose = false;
+    bool   TakenBack = false;
+    bool   Retract = false;
+    uint32 Retracted = 0;
 
     // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
     // world thread only after the job is done.
     std::vector<std::string> Checks;
+    // As they are: the model was cut off in the middle of the answer and there is no more of it (Flush says so).
+    bool BrokeOff = false;
+
+    // The worker's too: what stands under the newest lookup result and under no earlier one, the style's reminder, with
+    // AICompanion.StreamRows behind what the player sees already (ToolCall::Told).
+    std::string Reminder;
 
     // Also the worker's: what the player is told instead of a backend error, and what the model
     // calls of this request used.
@@ -222,7 +250,8 @@ struct Job
 
     // A question answered with rows gets a second answer, written by the model alone from the same lookups: with
     // AICompanion.EvalAlsoModel a question asked from the console, for its evaluation record only; with
-    // AICompanion.Answer "both" a player's own, which is shown that answer under the row answer (ShowModel).
+    // AICompanion.Answer "both" a player's own, which is shown that answer under the row answer (ShowModel) while it
+    // is being written: what has arrived of it waits in Sink.Held.
     // AlsoModel, ShowModel, ModelNote and Asked are fixed when the job is created. Results, ModelTools and
     // SelfAnswered are the worker's, and so is Model until the worker sets ModelDone (guarded by Sink.Mutex).
     // RowsDone and ModelSent are the world thread's.
@@ -235,6 +264,7 @@ struct Job
     bool                        SelfAnswered = false; // the server wrote the answer itself: nothing was found
     ModelAnswer                 Model;
     bool                        ModelDone = false;
+    std::string                 ModelRaw;      // received of that answer and not gone on yet (the world thread's)
     bool                        ModelSent = false; // the player has been handed what came of that answer
     Clock::time_point           RowsDone{};    // when the row answer was complete: its time stops there
     std::string                 ModelStyleName; // the instructions that answer is written under ("prose")
@@ -243,15 +273,23 @@ struct Job
     // through the link list of the question. RowLinks is what the rows and the texts of its lookups link; List is
     // the names Linkify knows with those behind them, made again when ListStale; HeldWords is how many words of
     // a line the model is still writing stay back for the longest name of the list, LongNames the names that
-    // have more words than that; Ahead is what has gone on of that line. A row answer uses none of this. World
-    // thread only.
+    // have more words than that; Ahead is what has gone on of that line, ProseBegun whether anything of the answer
+    // has. GivenIds is what the question gave the model by its id: nothing else is linked (GivenLinks). Of a row
+    // answer only the words of AICompanion.StreamRows use this. World thread only.
     LinkNames                RowLinks;
     LinkNames                List;
+    TargetSet                GivenIds;
     bool                     ListStale = true;
     std::size_t              HeldWords = 0;
     std::vector<std::string> LongNames;
     std::string              Ahead;
     std::size_t              AheadDiffered = 0; // lines that read differently when whole than what had gone on
+    bool                     ProseBegun = false;
+
+    // No worker has taken the question yet, as far as the world thread knows, and the place in the queue the addon
+    // was told last (see WatchQueue). World thread only.
+    bool        Waiting = true;
+    std::size_t Place = 0;
 
     // When the addon last got a keepalive for this question (see Flush). World thread only.
     Clock::time_point KeptAlive = Clock::now();
@@ -285,9 +323,16 @@ struct Session
     bool                 Styled = true; // the addon draws styled parts (protocol 2); false: plain words
     bool                 PlaceLabels = true; // the addon shows a place link's own label (protocol 3)
     bool                 LinkLevels = true;  // the addon reads a node's skill and a dungeon's levels (protocol 4)
+    // The addon reads what an NPC's and a quest's link say of the player (protocol 5). Off until it says so: an
+    // older one shows the fields behind a quest's title as part of it.
+    bool                 LinkStanding = false;
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
+
+    // The last request without a conversation in front of it that the model server counted (PlaceFiller). It
+    // outlives a RESET: the next question starts as that one did.
+    PromptShape Counted;
 
     Clock::time_point LastRequest{};
 };
@@ -418,6 +463,25 @@ nlohmann::json BuildMessages(Config const& config, Session const& session, std::
     return messages;
 }
 
+// AICompanion.CacheBlockTokens: puts the filler into the character state of a question's request, in front of the lines
+// that change from question to question (`settled`). Not behind a conversation: there the exchanges stand in front of
+// the state, and the next request, one exchange longer, differs from this one before it ever gets to the state.
+void PlaceFiller(Config const& config, Session const& session, Job& job, std::size_t settled)
+{
+    if (!config.cacheBlockTokens || !session.History.empty())
+        return;
+
+    std::string const& rules = job.Messages.front()["content"].get_ref<std::string const&>();
+    std::string& asked = job.Messages.back()["content"].get_ref<std::string&>();
+    std::size_t const at = asked.find(job.Snapshot) + settled;
+    std::hash<std::string_view> const hash;
+    job.Shape.Start = hash(rules) * 31 + hash(std::string_view(asked).substr(0, at));
+    job.Shape.StartBytes = ToolDefinitionsFor().size() + rules.size() + at;
+    job.Shape.Rest = asked.substr(at);
+    job.Shape.Filler = FillerTokens(session.Counted, job.Shape, config.cacheBlockTokens);
+    asked.insert(at, FillerLine(job.Shape.Filler));
+}
+
 // The style of an answer the model writes alone (AICompanion.Answer = "model"): its file in AICompanion.StylesDir,
 // and without that file the built-in style, which has no rows either.
 constexpr char const* ModelStyle = "prose";
@@ -426,6 +490,24 @@ constexpr char const* ModelStyle = "prose";
 std::string DefaultStyle(Config const& config)
 {
     return config.answerByModel ? ModelStyle : config.style;
+}
+
+// The row style, and the one with the instructions for AICompanion.StreamRows, which takes its place while that is on.
+constexpr char const* RowStyle = "handles";
+constexpr char const* StreamStyle = "rows-stream";
+
+// The style a question is answered in. Without the file of the streaming style it is the row style, put together when
+// it is complete: its instructions ask for another order of lines than the one that goes out while it is written.
+void SetStyle(Config const& config, Job& job, std::string const& name)
+{
+    if (config.streamRows && (name == RowStyle || name == StreamStyle))
+    {
+        job.Style = LoadStyle(config.stylesDir, StreamStyle);
+        job.Stream = job.Style.Rows && !job.Style.Form;
+    }
+
+    if (!job.Stream)
+        job.Style = LoadStyle(config.stylesDir, name);
 }
 
 // Whether this job gets a second answer, written by the model alone, and the note that closes the request for it:
@@ -459,7 +541,7 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
     auto job = std::make_shared<Job>();
     job->Id = id;
     job->UserText = std::move(session.PartialText);
-    job->Style = LoadStyle(config.stylesDir, styleName);
+    SetStyle(config, *job, styleName);
     job->Eval = eval;
     job->Started = Clock::now();
     ClearPartial(session);
@@ -468,7 +550,8 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
     if (session.Links.size() > MaxLinkNamesKept)
         session.Links.clear();
 
-    std::string const snapshot = BuildSnapshot(player);
+    std::size_t settled = 0;
+    std::string const snapshot = BuildSnapshot(player, &settled);
     job->Snapshot = snapshot;
     job->Level = player->GetLevel();
     job->Character = player->GetName();
@@ -495,6 +578,7 @@ void Submit(Player* player, Session& session, Config const& config, std::string 
     }
 
     job->Messages = BuildMessages(config, session, snapshot, job->UserText, job->Style.Rules);
+    PlaceFiller(config, session, *job, settled);
     if (!session.History.empty())
         job->PreviousAbout = session.History.back().About;
 
@@ -671,14 +755,27 @@ std::string ShownText(nlohmann::json const& messages)
     return out;
 }
 
+// Throws away what a round wrote that is no part of the answer: what is held back, and of an answer that goes out
+// while it is written what has gone on already (Job::Loose). The caller holds Sink.Mutex.
+void DropRound(Job& job)
+{
+    job.Sink.Held.clear();
+    if (!job.Loose)
+        return;
+
+    job.Sink.Pending.clear();
+    job.TakenBack = true;
+}
+
 // Moves text held back for checking to the player, or throws it away.
 void ReleaseHeld(Job& job, bool show)
 {
     std::lock_guard<std::mutex> guard(job.Sink.Mutex);
     if (show)
-        job.Sink.Pending += job.Sink.Held;
+        job.Sink.Pending += std::exchange(job.Sink.Held, {});
+    else
+        DropRound(job);
 
-    job.Sink.Held.clear();
     job.Sink.Hold = false;
 }
 
@@ -686,7 +783,7 @@ void ReleaseHeld(Job& job, bool show)
 void DiscardHeld(Job& job)
 {
     std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-    job.Sink.Held.clear();
+    DropRound(job);
 }
 
 uint32 SecondsLeft(Clock::time_point deadline)
@@ -718,60 +815,20 @@ void Note(Job& job, Config const& config, std::string text)
     job.Checks.push_back(std::move(text));
 }
 
-// Puts the server's "(N more not shown)" line where it belongs: directly under the last entry, before
-// a sentence that follows the entries. After the sentence it read as "more of what the sentence says".
-// With no entry in the text (they were sent on already), it goes at the end as before.
-void AddUnderEntries(std::string& text, std::string const& line, bool atEnd = false)
+// Puts the server's "(N more not shown)" line under a row answer: the model's sentence stands above the entries, so
+// the last line is an entry.
+void AddUnderEntries(std::string& text, std::string const& line)
 {
     if (line.empty())
         return;
 
-    // With rows the sentence stands above the entries, so the last line is an entry.
-    if (atEnd)
-    {
-        while (text.size() > 1 && text.back() == '\n' && text[text.size() - 2] == '\n')
-            text.pop_back();
+    while (text.size() > 1 && text.back() == '\n' && text[text.size() - 2] == '\n')
+        text.pop_back();
 
-        if (!text.empty() && text.back() != '\n')
-            text += '\n';
+    if (!text.empty() && text.back() != '\n')
+        text += '\n';
 
-        text += line;
-        return;
-    }
-
-    std::size_t lastEntryEnd = std::string::npos;
-    for (std::size_t start = 0; start < text.size();)
-    {
-        std::size_t const end = std::min(text.find('\n', start), text.size());
-        std::string_view const row = std::string_view(text).substr(start, end - start);
-        // An entry has parts two spaces apart, or is one link alone; a sentence that starts with a link
-        // ("[[npc:1]] is nearest") is no entry.
-        if (row.find("  [[") != std::string_view::npos || row.find("]]  ") != std::string_view::npos
-            || (row.substr(0, 2) == "[[" && row.size() > 4 && row.substr(row.size() - 2) == "]]"
-                && row.find("]] ") == std::string_view::npos))
-            lastEntryEnd = end;
-
-        start = end + 1;
-    }
-
-    bool const sentenceAfter = lastEntryEnd != std::string::npos
-        && text.find_first_not_of("\n ", lastEntryEnd) != std::string::npos;
-    if (!sentenceAfter)
-    {
-        // Directly under the last entry: a blank line between them detached the count from its list.
-        if (lastEntryEnd != std::string::npos)
-            while (text.size() > 1 && text.back() == '\n' && text[text.size() - 2] == '\n')
-                text.pop_back();
-
-        text += line;
-        return;
-    }
-
-    std::string under = line;
-    while (!under.empty() && under.back() == '\n')
-        under.pop_back();
-
-    text.insert(lastEntryEnd, "\n" + under);
+    text += line;
 }
 
 // The kind of lookup a call is: its name and, for the lookups that take one, the kind asked for
@@ -870,8 +927,10 @@ void PrimeFor(Job& job, Config const& config, nlohmann::json primer)
         if (wait)
         {
             Clock::time_point const began = Clock::now();
-            // The primer ends by itself (SendPrimer); half of the question's time is kept for its own calls.
-            Clock::time_point const until = began + std::chrono::seconds(config.deadlineSeconds / 2);
+            // The primer ends by itself (SendPrimer); half of the time the question has left is kept for its own
+            // calls.
+            Clock::time_point const until = began
+                + std::chrono::seconds(SecondsLeft(job.Started + std::chrono::seconds(config.deadlineSeconds)) / 2);
             // Cancel has no signal of its own, so wake up regularly to notice it.
             while (Primers.Sending() && Running && !job.Sink.Cancel.load() && Clock::now() < until)
                 PrimerSignal.wait_for(lock, std::chrono::milliseconds(100));
@@ -906,12 +965,18 @@ void PrimeFor(Job& job, Config const& config, nlohmann::json primer)
                            { "ago_ms", std::chrono::duration<double, std::milli>(Clock::now() - last.Ended).count() } };
 }
 
+// What a player is told whose question was still in the queue, or had only just left it, when its time was over.
+constexpr char const* WaitedTooLong = "The companion is busy: your question waited too long for its turn. "
+                                      "Try again in a moment.";
+
 // The whole conversation with the model for one request: generate, answer any
 // tool calls, generate again, until the model produces a plain answer.
 //
-// Three things are caught on the way, each retried once: an answer given without any lookup that
+// Three things are caught on the way, each retried once: a row answer given without any lookup that
 // links ids nobody showed the model or only announces a lookup (held back, so the player never
-// sees it), an empty answer, and an answer cut off by the token limit.
+// sees it), an empty answer, and an answer cut off by the token limit. An answer that goes out while
+// it is written (one the model writes alone, or AICompanion.StreamRows) is never held back or read:
+// its links are decided by their ids (GivenLinks).
 void RunJob(Job& job)
 {
     Config const config = GetConfig();
@@ -944,9 +1009,11 @@ void RunJob(Job& job)
     bool continued = false;
     bool grown = false;
     bool declared = false;    // the round before was only the model's word that it answers from what it knows
+    bool seesRows = false;    // the player has a row of the answer (AICompanion.StreamRows): it may need no more text
     // A model that reasons first spends reply tokens on it, so it gets more of them.
     uint32 maxTokens = config.maxTokens + (config.thinking ? config.thinkingTokens : 0);
-    Clock::time_point const deadline = Clock::now() + std::chrono::seconds(config.deadlineSeconds);
+    // The time in the queue counts: it is the same wait for the player.
+    Clock::time_point const deadline = job.Started + std::chrono::seconds(config.deadlineSeconds);
 
     for (uint32 round = 0; round < MaxRounds; ++round)
     {
@@ -992,11 +1059,17 @@ void RunJob(Job& job)
         // Until a lookup has returned something usable, a round is kept back until it is over: its
         // text may be an answer from memory, to be checked first, or words said before a lookup,
         // which are not shown. After that the text is passed on as it arrives, line by line.
-        bool const held = !verified || job.Style.Form;
-        bool const check = !verified && !checkedOnce && !lastRound;
+        // An answer that goes out while it is written is passed on as it arrives from the first round on; where
+        // lookups follow, or the call fails and is made again, that round is taken back.
+        // A row answer that goes out only when it is complete (Flush) is held all the way: of a call that fails
+        // half-way nothing was seen, so it can be made again.
+        bool const streams = !job.Style.Rows || job.Stream;
+        bool const held = !streams || (!verified && !sawContent);
+        bool const check = !streams && !verified && !checkedOnce && !lastRound;
         {
             std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-            job.Sink.Hold = held;
+            job.Sink.Hold = held && !streams;
+            job.Loose = held && streams;
         }
 
         // One call to the model, repeated after a pause when it fails in a way that can pass (a
@@ -1045,11 +1118,18 @@ void RunJob(Job& job)
         {
             Note(job, config, Acore::StringFormat("stopped after {} s (AICompanion.RequestDeadlineSeconds)",
                 config.deadlineSeconds));
-            if (sawContent)
+            // The player has a part of the answer, or its rows without what the model had left to write.
+            if (sawContent || seesRows)
+            {
+                sawContent = true;
+                job.BrokeOff = true;
                 break;
+            }
 
             ReleaseHeld(job, false);
-            Finish(job, "The answer took too long and was stopped. Try again, or ask a narrower question.");
+            bool const queued = job.Dequeued - job.Started > std::chrono::seconds(config.deadlineSeconds) / 2;
+            Finish(job, queued ? WaitedTooLong
+                : "The answer took too long and was stopped. Try again, or ask a narrower question.");
             return;
         }
 
@@ -1101,7 +1181,7 @@ void RunJob(Job& job)
 
         if (result.ToolCalls.empty())
         {
-            if (result.Content.empty() && !retriedEmpty && !lastRound && !result.TimedOut)
+            if (result.Content.empty() && !retriedEmpty && !lastRound && !result.TimedOut && !seesRows)
             {
                 retriedEmpty = true;
                 ReleaseHeld(job, false);
@@ -1134,7 +1214,7 @@ void RunJob(Job& job)
             }
 
             ReleaseHeld(job, true);
-            sawContent = sawContent || !result.Content.empty();
+            sawContent = sawContent || seesRows || !result.Content.empty();
 
             // Cut off in the middle of the answer: let the model carry on where it stopped.
             if (result.Truncated && !continued && !lastRound && !result.Content.empty())
@@ -1148,15 +1228,18 @@ void RunJob(Job& job)
                 continue;
             }
 
+            job.BrokeOff = result.TimedOut || result.Truncated;
             break;
         }
 
         // Lookups follow, so whatever was held back before them ("Let me check...") is not an answer
-        // and is not shown. Text that was already passed on ends its line here.
-        ReleaseHeld(job, false);
+        // and is not shown. Text that was already passed on ends its line here, and so does what a row answer wrote
+        // behind an earlier lookup: entries stand in it, and the composer tells them from the talk around them.
+        bool const kept = !held || (!streams && verified && !job.Style.Form);
+        ReleaseHeld(job, kept);
         {
             std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-            if (!held && !result.Content.empty() && result.Content.back() != '\n')
+            if (kept && !result.Content.empty() && result.Content.back() != '\n')
                 job.Sink.Pending += "\n";
 
             job.Sink.Pending += RoundMark;
@@ -1190,7 +1273,8 @@ void RunJob(Job& job)
         }
 
         // A lookup that could not be carried out (unknown name, bad arguments) is no evidence. While
-        // none has worked, the next text stays held back and is checked like an answer from memory.
+        // none has worked, the next text of a row answer that is put together when it is complete stays held back
+        // and is checked like an answer from memory.
         bool const anyUsable = std::any_of(result.ToolCalls.begin(), result.ToolCalls.end(),
             [](ToolCall const& call) { return call.Usable && call.Name != GeneralKnowledgeTool; });
         verified = verified || anyUsable;
@@ -1198,8 +1282,8 @@ void RunJob(Job& job)
         // it gave the model something to look up: its round is not one that found nothing.
         bool const offered = std::any_of(result.ToolCalls.begin(), result.ToolCalls.end(),
             [](ToolCall const& call) { return call.Offers; });
-        // The model's word that it answers from what it knows (general_knowledge) is no evidence and no miss: the
-        // answer that follows it stays held back and is checked like any answer from memory.
+        // The model's word that it answers from what it knows (general_knowledge) is no evidence and no miss: such a
+        // row answer that follows it stays held back and is checked like any answer from memory.
         declared = std::all_of(result.ToolCalls.begin(), result.ToolCalls.end(),
             [](ToolCall const& call) { return call.Name == GeneralKnowledgeTool; });
 
@@ -1242,10 +1326,12 @@ void RunJob(Job& job)
 
         // Results are full of stats, and the model copies them into its answer unless told right here.
         // The reminder stands once, under the newest result: a copy under every round's results
-        // reads as being told to stop looking things up.
-        if (!job.Style.Reminder.empty())
-        {
-            std::string const reminder = "\n\n" + job.Style.Reminder;
+        // reads as being told to stop looking things up. So does what the player sees already.
+        seesRows = seesRows || result.ToolCalls.back().SeesRows;
+        std::string const& told = result.ToolCalls.back().Told;
+        std::string const newest = told + (told.empty() || job.Style.Reminder.empty() ? "" : "\n\n")
+                                 + job.Style.Reminder;
+        if (std::string const reminder = "\n\n" + std::exchange(job.Reminder, newest); reminder.size() > 2)
             for (auto& message : job.Messages)
                 if (message.value("role", std::string()) == "tool")
                     if (std::string content = message["content"].get<std::string>();
@@ -1256,9 +1342,9 @@ void RunJob(Job& job)
                         message["content"] = std::move(content);
                     }
 
-            job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + reminder;
-        }
-
+        if (!job.Reminder.empty())
+            job.Messages.back()["content"] = job.Messages.back()["content"].get<std::string>() + "\n\n"
+                + job.Reminder;
     }
 
     ReleaseHeld(job, true);
@@ -1314,8 +1400,9 @@ ModelAnswer WriteModelAnswer(Job& job)
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
         failed = !job.Sink.Error.empty();
-        // What this call writes stays out of the stream of the row answer: the record, and a player who is shown
-        // both answers, take it whole when the call is over (Flush).
+        // What this call writes stays out of the stream of the row answer. A player who is shown both answers gets it
+        // from there while it is written (Flush); the record takes it whole.
+        job.Sink.Held.clear();
         job.Sink.Hold = true;
     }
 
@@ -1331,7 +1418,7 @@ ModelAnswer WriteModelAnswer(Job& job)
     Config const config = GetConfig();
     nlohmann::json body = {
         { "model", config.model },
-        { "messages", ModelMessages(job.Messages, job.Asked, job.Results, job.Style.Reminder, job.ModelNote) },
+        { "messages", ModelMessages(job.Messages, job.Asked, job.Results, job.Reminder, job.ModelNote) },
         { "stream", true },
         { "max_tokens", config.maxTokens + (config.thinking ? config.thinkingTokens : 0) },
         { "temperature", config.temperature }
@@ -1347,7 +1434,6 @@ ModelAnswer WriteModelAnswer(Job& job)
     StreamResult result = StreamChat(config, body, job.Sink, std::min(config.timeoutSeconds, config.deadlineSeconds),
         config.deadlineSeconds);
     answer.Seconds = std::chrono::duration<double>(Clock::now() - began).count();
-    DiscardHeld(job);
     answer.Raw = std::move(result.Content);
     answer.PromptTokens = result.PromptTokens;
     answer.CachedTokens = result.CachedTokens;
@@ -1470,13 +1556,15 @@ void WorkerLoop()
     }
 }
 
-// What the server writes under an answer the model declared to come from what it knows (a general_knowledge call,
-// see Job::GeneralKnowledge): the same words every time and the server's own, so the player can tell such an
-// answer from one read from the game's data.
+// What the server writes under a row answer whose words the model declared to come from what it knows (a
+// general_knowledge call, see Job::GeneralKnowledge): the same words every time and the server's own, so the player
+// can tell such an answer from one read from the game's data. An answer that goes out while it is written says it
+// itself (MarkedByAnswer).
 constexpr char const* GeneralKnowledgeLine = "This is [[warn:general knowledge]], not this server's data.";
 
 // An answer as it goes into the conversation history: links kept, styled parts and money as plain
-// words, a waypoint as its distance, the server's count lines (Job::CountLines) left out.
+// words, a waypoint as its distance, the server's own lines (Job::CountLines) left out: read as its own earlier
+// answer, the model would start to write them itself.
 std::string HistoryText(std::string const& shown, std::vector<std::string> const& countLines)
 {
     std::string text;
@@ -1499,18 +1587,12 @@ std::string HistoryText(std::string const& shown, std::vector<std::string> const
 
     std::string out;
     std::string const plain = PlainStyles(text);
-    // The server's line under an answer from general knowledge is not the model's: read as its own earlier answer,
-    // the model would start to write that line itself.
-    std::string const marked = PlainStyles(GeneralKnowledgeLine);
     for (std::size_t start = 0; start < plain.size();)
     {
         std::size_t const end = std::min(plain.find('\n', start), plain.size());
         std::string_view const line = std::string_view(plain).substr(start, end - start);
         start = end + 1;
         if (std::find(countLines.begin(), countLines.end(), line) != countLines.end())
-            continue;
-
-        if (line == marked)
             continue;
 
         out.append(line);
@@ -1594,7 +1676,10 @@ std::string RecordedResult(Job& job, ToolCall& call)
         job.Rows.NoteReadFirst(first->get<std::size_t>());
 
     if (auto const offer = recorded.find("offer"); offer != recorded.end() && offer->is_boolean() && offer->get<bool>())
-        job.Rows.NoteOffer();
+    {
+        auto const names = recorded.find("names");
+        job.Rows.NoteOffer(names != recorded.end() && names->is_boolean() && names->get<bool>());
+    }
 
     return job.Rows.EndLookup(result, call.Usable);
 }
@@ -1609,17 +1694,7 @@ std::string ProseView(std::string const& result, RowBook const& rows, std::strin
         ThingNameOf);
 }
 
-// How many entry lines an answer the model writes alone may hold: the lists its lookups call whole, each as far
-// as a list shown whole may reach, and two more as a row answer gets them. 0 when no lookup gave such a list:
-// the usual backstop then holds.
-std::size_t WholeEntries(RowBook const& rows)
-{
-    std::size_t entries = 0;
-    for (std::vector<std::size_t> const& group : rows.Wholes())
-        entries += std::min(group.size(), MaxPinnedEntries);
-
-    return entries ? entries + 2 : 0;
-}
+void OpenAnswer(Job& job, Session& session, Config const& config, std::size_t before, ToolCall& last);
 
 // Answers tool calls the worker is waiting on. They read the Player, hence here on the world thread.
 void ServeTools(Player* player, Session& session, Job& job, Config const& config)
@@ -1634,6 +1709,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
     }
 
     LinkNames& links = session.Links;
+    std::size_t const lookupsServed = job.Rows.Lookups().size();
     ++job.Rounds;
     for (ToolCall& call : calls)
     {
@@ -1711,20 +1787,14 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         // An answer the model writes alone is run through the link list of its question: what this result and
         // its rows link goes into that list. The text such an answer is written from is made here, where the
         // rows are; for the second answer of a test question it travels with the call.
-        if (!job.Style.Rows || job.AlsoModel)
+        if (!job.Style.Rows || job.AlsoModel || job.Stream)
         {
             CollectAnswerLinks(call.Result, job.Rows, job.RowLinks);
             job.ListStale = true;
-            call.Alone = ProseView(call.Result, job.Rows, job.UserText);
-            // A route says how far each of its steps is, and an answer written from it told the way by those
-            // yards, which such an answer is never to state (its place links lead there): it reads the route
-            // without them.
-            // Everywhere else it reads how far off a thing is in words: of the yards it may not name it made
-            // "all nearby" for three places over 3,600 yards off.
-            call.Alone = ClassicToolName(call.Name, call.Arguments) == "flight_paths"
-                ? WithoutDistances(call.Alone) : DistancesAsWords(call.Alone);
-            job.GivenAlone += call.Alone + "\n";
         }
+
+        if (!job.Style.Rows || job.AlsoModel)
+            call.Alone = ProseView(call.Result, job.Rows, job.UserText);
 
         // The model reads each entry as the row the player would get, plus the entry's other facts.
         // With a style without rows it writes the whole answer itself, and reads the same without the codes.
@@ -1736,6 +1806,10 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             bool const otherLevel = given.is_object() && given.contains("for_level");
             call.View = ModelView(call.Result, job.Rows, ClassicToolName(call.Name, call.Arguments),
                 otherLevel ? 0 : player ? player->GetLevel() : job.Level);
+            // The server adds nothing to an answer that goes out while it is written: that one says it itself.
+            if (std::size_t const mark = job.Stream ? call.View.find(MarkedByServer) : std::string::npos;
+                mark != std::string::npos)
+                call.View.replace(mark, MarkedByServer.size(), MarkedByAnswer);
         }
         else
             call.View = call.Alone;
@@ -1756,7 +1830,10 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                 job.Lookups.back()["read_first"] = *job.Rows.Lookups().back().ReadFirst;
 
             if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().Offer)
+            {
                 job.Lookups.back()["offer"] = true;
+                job.Lookups.back()["names"] = job.Rows.Lookups().back().Names;
+            }
         }
     }
 
@@ -1769,12 +1846,8 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
     else if (std::any_of(calls.begin(), calls.end(), [](ToolCall const& call) { return call.Usable; }))
         job.GeneralKnowledge = false;
 
-    job.SaidGeneral = job.GeneralKnowledge;
-
-    // A list the lookups call whole is given whole by a model that writes alone, too: the backstop on entry
-    // lines lets that many through, as it does for a row answer.
-    if (!job.Style.Rows)
-        job.Tidy.Allow(WholeEntries(job.Rows));
+    if (job.Stream && !calls.empty())
+        OpenAnswer(job, session, config, lookupsServed, calls.back());
 
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
@@ -1788,8 +1861,10 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 // Sends as much of `outbox` as fits in a few addon messages, turning [[kind:id]]
 // markers into link tokens. Returns how many bytes of `outbox` were consumed.
 // Text that may still become a marker or a complete UTF-8 sequence is held back
-// unless `final`. `levels`: the addon reads the levels some links carry (protocol 4, see ResolveLink).
-std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels)
+// unless `final`. `levels`: the addon reads the levels some links carry (protocol 4, see ResolveLink); `standing`:
+// also what NPC and quest links say of the player (protocol 5).
+std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels,
+    bool standing)
 {
     std::string_view const text = outbox;
     std::size_t offset = 0;
@@ -1836,7 +1911,8 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
             break;
 
         std::string const link = close != std::string_view::npos && close - marker <= MaxMarkerLength
-            ? ResolveLink(text.substr(marker + 2, close - marker - 2), levels) : std::string();
+            ? ResolveLink(text.substr(marker + 2, close - marker - 2), levels, standing ? player : nullptr)
+            : std::string();
         if (link.empty())
         {
             // Not a marker we understand: let the brackets through as ordinary text.
@@ -1859,13 +1935,13 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
     return offset;
 }
 
-// A piece of an answer the model wrote alone, as it is shown. The names of the question's link list become
-// links, the longest name first (LinkListed); then come the checks every answer gets: each marker against the
-// game, one link for a thing written twice, a place's name as the label of its link, and the line rules of
-// `tidy`. The piece is complete lines, or with no `tidy` the one line that is still being written. Each line is
-// done by itself: what a line comes to then does not depend on which lines happened to arrive with it. World
-// thread only.
-std::string ShownProse(std::string const& piece, LinkNames const& list, LineTidier* tidy)
+// A piece of an answer the model wrote alone, as it is shown: its links are made and nothing else is done to it. An
+// id the model was not given (`given`) makes no link (GivenLinks). The names of the question's link list become
+// links, the longest name first (LinkListed); then come the checks every link gets: each marker against the game,
+// one link for a thing written twice, a place's name as the label of its link. The piece is complete lines or the
+// one line that is still being written. Each line is done by itself: what a line comes to then does not depend on
+// which lines happened to arrive with it. World thread only.
+std::string ShownProse(std::string const& piece, LinkNames const& list, TargetSet const& given)
 {
     static LinkNames const none;
     std::string shown;
@@ -1873,7 +1949,8 @@ std::string ShownProse(std::string const& piece, LinkNames const& list, LineTidi
     {
         std::size_t const end = std::min(piece.find('\n', start), piece.size() - 1) + 1;
         std::size_t linked = 0;
-        shown += CollapseEcho(Linkify(LinkListed(piece.substr(start, end - start), list), none, true, linked, tidy));
+        std::string const line = GivenLinks(std::string_view(piece).substr(start, end - start), given);
+        shown += Linkify(LinkListed(line, list), none, true, linked, nullptr, {}, false);
         start = end;
     }
 
@@ -1891,12 +1968,20 @@ std::string GivenBefore(Job const& job, Session const& session)
     return given;
 }
 
-// How long the lists behind an answer are that the model wrote alone, held against the server's counts: the line on
-// what it leaves out, and what it says itself of that without ground (CountLists). `shown`: with its links made.
-ListCounts CountsOf(std::string const& shown, Job const& job, Session const& session)
+// The things and places the model was given for this question by their ids: in the character state, the conversation
+// (the lookups it is told stood behind an answer included), the question (a link in it comes with its id), the lookup
+// results and their rows.
+TargetSet GivenTargets(Job const& job, Session const& session)
 {
-    return CountLists(shown, job.Given, job.Rows,
-        GivenBefore(job, session) + job.UserText + "\n" + job.GivenAlone, ThingNameOf);
+    TargetSet given;
+    CollectTargets(GivenBefore(job, session) + job.UserText + "\n" + job.Given, given);
+    for (ChatTurn const& turn : session.History)
+        CollectTargets(turn.Question + "\n" + turn.Lookups, given);
+
+    for (std::string const& row : job.Rows.All())
+        CollectTargets(row, given);
+
+    return given;
 }
 
 // The names of the conversation as this question means them. Every dungeon is listed by its name alone
@@ -1922,47 +2007,19 @@ LinkNames QuestionLinks(Session const& session, Job const& job)
     return names;
 }
 
-// The second answer of a question, complete, as a player is shown it: what Flush does piece by piece with the text
-// of a style without rows (links for the names of the question's link list, the line rules, the count of entries
-// that are left out, the mark of an answer from general knowledge), done on the whole text at once. `cut` receives
-// what was left out of the model's own words. World thread only: links are checked against the game.
-std::string ModelShown(std::string text, Job const& job, Session const& session,
-    std::vector<std::string>* cut = nullptr)
+// The second answer of a question, complete, as a player is shown it: what NextProse does piece by piece, done on the
+// whole text at once. World thread only: links are checked against the game.
+std::string ModelShown(std::string text, Job const& job, Session const& session)
 {
     if (std::size_t const stray = text.rfind("</think>"); stray != std::string::npos)
         text.erase(0, stray + 8);
 
     LinkNames list = QuestionLinks(session, job);
     MergeLinkNames(list, job.RowLinks);
-    LineTidier tidy;
-    tidy.Allow(WholeEntries(job.Rows));
-    std::string shown = ShownProse(text, list, &tidy);
+    std::string shown = ShownProse(text, list, GivenTargets(job, session));
+    shown.erase(0, std::min(shown.find_first_not_of("\n "), shown.size()));
     while (!shown.empty() && shown.back() == '\n')
         shown.pop_back();
-
-    if (shown.empty())
-        return shown;
-
-    ListCounts counts = CountsOf(shown, job, session);
-    shown = std::move(counts.Text);
-    if (cut)
-        *cut = std::move(counts.Dropped);
-
-    // The entries the backstop left out are among those a list's own count says.
-    if (counts.Lines.empty())
-    {
-        shown += '\n';
-        AddUnderEntries(shown, tidy.Finish());
-    }
-
-    while (!shown.empty() && shown.back() == '\n')
-        shown.pop_back();
-
-    // By the rule of the row answer (see Flush): the model said so itself, or it asked for no lookup and states
-    // what it was not given.
-    if (job.SaidGeneral
-        || (!job.LookupCount && FromMemory(PlainStyles(shown), GivenBefore(job, session), job.UserText)))
-        shown += Acore::StringFormat("\n{}", GeneralKnowledgeLine);
 
     return shown;
 }
@@ -1998,7 +2055,7 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "row_meta", job.Rows.Meta() },
         { "checks", job.Checks },
         { "prompt_parts", job.PromptParts },
-        { "dropped", job.Lead.Dropped() },
+        { "dropped", job.Stream ? job.Rowing.Unshown() : job.Lead.Dropped() },
         { "usage", { { "model_calls", job.ModelCalls }, { "prompt_tokens", job.PromptTokens },
                      { "cached_tokens", job.CachedTokens }, { "completion_tokens", job.CompletionTokens },
                      { "reasoning_bytes", job.ReasoningBytes } } },
@@ -2013,11 +2070,10 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
     if (job.AlsoModel)
     {
         ModelAnswer const& model = given ? *given : job.Model;
-        std::vector<std::string> cut;
         record["model_style"] = job.ModelStyleName;
         record["reply_model_raw"] = model.Raw;
-        record["reply_model"] = ModelShown(model.Raw, job, session, &cut);
-        record["model_cut"] = cut; // the parts of it that stated a number nothing holds (CountLists)
+        record["reply_model"] = ModelShown(model.Raw, job, session);
+        record["model_cut"] = nlohmann::json::array(); // nothing is taken out of that answer
         record["model_seconds"] = model.Seconds;
         record["model_usage"] = { { "prompt_tokens", model.PromptTokens },
                                   { "completion_tokens", model.CompletionTokens },
@@ -2045,12 +2101,39 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
     record["primer_wait_ms"] = job.PrimerWaitMs;
     record["last_primer"] = job.LastPrimer;
     record["calls"] = std::move(calls);
+    record["filler_tokens"] = job.Shape.Filler; // AICompanion.CacheBlockTokens; "snapshot" is without it
+    // When a player had the first text, the first row and the last row of the row answer, from the question's arrival;
+    // null when there was none. With AICompanion.StreamRows also the rows that did not wait for the model's text.
+    auto const since = [&job](Clock::time_point at) -> nlohmann::json
+    {
+        return at == Clock::time_point{} ? nlohmann::json()
+            : nlohmann::json(std::chrono::duration<double, std::milli>(at - job.Started).count());
+    };
+    record["first_text_ms"] = since(job.FirstOut);
+    record["first_row_ms"] = since(job.FirstRow);
+    record["last_row_ms"] = since(job.LastRow);
+    record["taken_back"] = job.Retracted; // how often text the player had was taken back (Job::Loose)
+    if (job.Stream)
+        record["early_rows"] = job.Early;
 
     std::ofstream file(config.evalFile, std::ios::app);
     file << record.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
     if (!file)
         LOG_ERROR("module.aicompanion", "mod-ai-companion: cannot write AICompanion.EvalFile \"{}\"",
             config.evalFile);
+}
+
+// Something of a row answer goes to the player now, with a row in it or without: the times of its evaluation record.
+void NoteSent(Job& job, bool row)
+{
+    Clock::time_point const now = Clock::now();
+    if (job.FirstOut == Clock::time_point{})
+        job.FirstOut = now;
+
+    if (row && job.FirstRow == Clock::time_point{})
+        job.FirstRow = now;
+
+    job.RowsOnTheWay = job.RowsOnTheWay || row;
 }
 
 // AICompanion.Compose: a complete answer of a style that works with rows is put together by the composer
@@ -2130,6 +2213,9 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
         job.GeneralKnowledge = false;
     }
 
+    if (!answer.Shown.empty())
+        NoteSent(job, !answer.Listed.empty());
+
     job.Listed = std::move(answer.Listed);
     job.Finished = true;
     // Exactly what goes to the player is what is remembered and recorded.
@@ -2180,6 +2266,7 @@ LinkNames const& LinkListOf(Session const& session, Job& job)
         // The names Linkify knows first: the thing a name stands for there stays the one it links to.
         job.List = QuestionLinks(session, job);
         MergeLinkNames(job.List, job.RowLinks);
+        job.GivenIds = GivenTargets(job, session);
         job.HeldWords = std::clamp(LongestNameWords(job.List), MinHeldWords, MaxHeldWords);
         job.LongNames.clear();
         for (auto const& entry : job.List)
@@ -2193,21 +2280,201 @@ LinkNames const& LinkListOf(Session const& session, Job& job)
 }
 
 // The line of an answer the model writes alone that is still being written, as far as it can go on to the
-// player now, links made. The links are made on the whole line so far. Nothing of it goes on while the line
-// rules cannot tell yet what they will do with it (an entry listed before, or one past the backstop, is left out
-// whole), and its last words stay back: a name may still grow by as many words as the longest of the list has
-// (`words`; a name of `longNames` by more), and so may a marker that is not closed yet.
-std::string SettledLine(std::string_view raw, LinkNames const& list, LineTidier const& tidy, std::size_t words,
+// player now, links made. The links are made on the whole line so far. Its last words stay back: a name may still
+// grow by as many words as the longest of the list has (`words`; a name of `longNames` by more), and so may a
+// marker that is not closed yet.
+std::string SettledLine(std::string_view raw, LinkNames const& list, TargetSet const& given, std::size_t words,
     std::vector<std::string> const& longNames)
 {
     if (std::size_t const stray = raw.rfind("</think>"); stray != std::string_view::npos)
         raw.remove_prefix(stray + 8);
 
-    std::string const line = ShownProse(std::string(raw.substr(0, OpenMarkerStart(raw))), list, nullptr);
-    if (tidy.Starts(line) != LineTidier::Start::Shown)
+    std::string const line = ShownProse(std::string(raw.substr(0, OpenMarkerStart(raw))), list, given);
+    return line.substr(0, SettledLength(line, words, longNames));
+}
+
+// The next part of an answer the model writes alone, links made, taken from the front of `raw`, the text of it that
+// has not gone on: its complete lines, all of it when the answer is `over`, and of the line that is still being
+// written as much as is settled (SettledLine). The addon adds each message to the text as it comes, wherever in a line
+// it ends. World thread only.
+std::string NextProse(std::string& raw, bool over, Job& job, Session const& session, Config const& config)
+{
+    if (raw.empty() && !job.AheadDiffered)
         return {};
 
-    return line.substr(0, SettledLength(line, words, longNames));
+    std::size_t const lineEnd = raw.rfind('\n');
+    std::size_t const ready = over ? raw.size() : lineEnd == std::string::npos ? 0 : lineEnd + 1;
+    std::string lines = raw.substr(0, ready);
+    raw.erase(0, ready);
+    for (std::size_t mark = lines.find(RoundMark); mark != std::string::npos; mark = lines.find(RoundMark, mark))
+        lines.erase(mark, RoundMark.size());
+
+    // A closing reasoning tag in the middle of the text: what came before it was the model thinking aloud.
+    if (std::size_t const stray = lines.rfind("</think>"); stray != std::string::npos)
+        lines.erase(0, stray + 8);
+
+    LinkNames const& list = LinkListOf(session, job);
+    std::string next = ShownProse(lines, list, job.GivenIds);
+    // What went on of the first of these lines while it was being written is not sent again.
+    if (ready && !job.Ahead.empty())
+    {
+        std::size_t same = 0;
+        while (same < job.Ahead.size() && same < next.size() && next[same] == job.Ahead[same])
+            ++same;
+
+        if (same < job.Ahead.size())
+            ++job.AheadDiffered;
+
+        next.erase(0, same);
+        job.Ahead.clear();
+    }
+
+    if (!over && !raw.empty())
+    {
+        std::string const ahead = SettledLine(raw, list, job.GivenIds, job.HeldWords, job.LongNames);
+        if (ahead.size() > job.Ahead.size() && ahead.compare(0, job.Ahead.size(), job.Ahead) == 0)
+        {
+            next += ahead.substr(job.Ahead.size());
+            job.Ahead = ahead;
+        }
+    }
+
+    // Noted when the answer is over: until then the notes are the worker's to write.
+    if (over && job.AheadDiffered)
+    {
+        Note(job, config, Acore::StringFormat("{} line(s) that went on while they were being written read "
+            "differently when whole", job.AheadDiffered));
+        job.AheadDiffered = 0;
+    }
+
+    // Models often open with an empty line.
+    if (!job.ProseBegun)
+        next.erase(0, std::min(next.find_first_not_of("\n "), next.size()));
+
+    job.ProseBegun = job.ProseBegun || !next.empty();
+    return next;
+}
+
+// Takes the text the worker has handed over: as it is for what is made of it, without the round marks for the record.
+// The caller holds the lock of the sink.
+void TakePending(Job& job, Session& session)
+{
+    // What has gone on of the answer so far is no part of it (Job::Loose): the answer starts anew.
+    if (std::exchange(job.TakenBack, false))
+    {
+        job.Retract = job.Retract || !session.Shown.empty();
+        session.Raw.clear();
+        session.Outbox.clear();
+        session.Reply.clear();
+        session.Shown.clear();
+        job.Ahead.clear();
+        job.AheadDiffered = 0;
+        job.ProseBegun = false;
+        job.Rowing = RowStream();
+        job.FirstOut = job.FirstRow = job.LastRow = Clock::time_point{};
+        job.RowsOnTheWay = false;
+    }
+
+    session.Raw += job.Sink.Pending;
+    for (std::size_t at = 0;;)
+    {
+        std::size_t const mark = job.Sink.Pending.find(RoundMark, at);
+        session.Reply.append(job.Sink.Pending, at, mark == std::string::npos ? mark : mark - at);
+        if (mark == std::string::npos)
+            break;
+
+        at = mark + RoundMark.size();
+    }
+
+    job.Sink.Pending.clear();
+}
+
+// AICompanion.StreamRows: one step of an answer that goes out while the model writes it. `next` asks the RowStream for
+// what can go to the player now; what it returns is sent, remembered and recorded as it is. World thread only.
+void StreamStep(Job& job, Session& session, Config const& config,
+    std::function<std::string(StreamHooks const& hooks)> const& next)
+{
+    StreamHooks hooks;
+    std::optional<LinkNames> names; // made for the first row of the step: most steps have none
+    std::string linkedNow;
+    hooks.Link = [&](std::string const& line)
+    {
+        if (!names)
+            names = QuestionLinks(session, job);
+
+        std::size_t consumed = 0;
+        std::string linked = Linkify(line, *names, true, consumed, nullptr, session.Shown + linkedNow);
+        linkedNow += linked + "\n";
+        return linked;
+    };
+    hooks.Plain = [](std::string const& linked) { return PlainAnswer(linked); };
+    // The opening words, as those of an answer the model writes alone: only their links are made.
+    hooks.Words = [&](std::string const& line, bool whole)
+    {
+        std::string raw = whole ? line + "\n" : line;
+        std::string words = NextProse(raw, false, job, session, config);
+        while (whole && !words.empty() && words.back() == '\n')
+            words.pop_back();
+
+        return words;
+    };
+    std::size_t const rowsBefore = job.Rowing.Shown().size();
+    std::string const part = next(hooks);
+    if (part.empty())
+        return;
+
+    NoteSent(job, job.Rowing.Shown().size() > rowsBefore);
+    session.Shown += part;
+    std::string const known = session.PlaceLabels ? part : UnlabelPlaces(part);
+    session.Outbox += session.Styled ? known : PlainStyles(known);
+}
+
+// The lookups of a round are served, those after the first `before` of the question: the rows that open the answer
+// whatever the model writes go to the player now, behind what the model wrote before it asked for the lookups. Under
+// the last result of the round it reads what the player sees and so what is left to write.
+void OpenAnswer(Job& job, Session& session, Config const& config, std::size_t before, ToolCall& last)
+{
+    {
+        std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+        TakePending(job, session);
+    }
+
+    StreamStep(job, session, config, [&](StreamHooks const& hooks)
+    {
+        std::string part = job.Rowing.Next(session.Raw, false, job.Rows, hooks);
+        std::size_t const shown = job.Rowing.Shown().size();
+        // The model has said that its answer comes from what it knows: its words are the answer then, and with a row
+        // sent it would be told to write none.
+        if (!job.GeneralKnowledge)
+            part += job.Rowing.Open(job.Rows, before, hooks);
+
+        job.Early.insert(job.Early.end(), job.Rowing.Shown().begin() + static_cast<std::ptrdiff_t>(shown),
+            job.Rowing.Shown().end());
+        return part;
+    });
+    last.Told = job.Rowing.Told(job.Rows);
+    last.SeesRows = !job.Rowing.Shown().empty();
+}
+
+// The rest of such an answer, once the model has written all of it: what the steps for a complete answer keep of it.
+void FinishStream(Job& job, Session& session, Config const& config)
+{
+    StreamStep(job, session, config,
+        [&](StreamHooks const& hooks) { return job.Rowing.Next(session.Raw, true, job.Rows, hooks); });
+    for (AnswerLine const& line : job.Rowing.Lines())
+        if (line.Kind == AnswerLine::Type::Count)
+            job.CountLines.push_back(PlainStyles(line.Text));
+
+    if (std::size_t const lines = job.Rowing.Unshown().size())
+        Note(job, config, Acore::StringFormat("words of the model's behind a row: not shown ({} line(s))", lines));
+
+    // A second answer, which the model writes alone, begins with nothing of this one (NextProse).
+    std::string nothing;
+    NextProse(nothing, true, job, session, config);
+    job.Ahead.clear();
+    job.ProseBegun = false;
+    job.Listed = job.Rowing.Shown();
+    job.Finished = true;
 }
 
 // A question asked from the console whose character goes before its answer is complete and sent (it logged out):
@@ -2254,21 +2521,85 @@ void WriteAbortRecord(Config const& config, Session const& session)
 // same words every time, so the player can tell where the one ends and the other begins.
 constexpr char const* ModelAnswerLine = "Written by the model:";
 
-// The answer the model wrote alone, as a player who is shown both answers gets it under ModelAnswerLine: as the
-// record has it ("reply_model"), or a line that none came, with why for staff (the backend's words can name hosts).
-// World thread only, once the worker has set ModelDone.
-std::string ModelPart(Job const& job, Session const& session, Config const& config, Player const* player)
+// What has come of the answer the model writes alone since the last flush, for a player who is shown both answers and
+// gets it under ModelAnswerLine while it is written. Where no answer came, or it broke off, the server says so at its
+// end, with why for staff (the backend's words can name hosts). World thread only, once the row answer has been sent.
+std::string NextModelPart(Job& job, Session const& session, Config const& config, Player const* player)
 {
-    std::string const shown = job.Model.Error.empty() ? ModelShown(job.Model.Raw, job, session) : std::string();
-    if (!shown.empty())
-        return shown;
+    bool over = false;
+    {
+        std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+        job.ModelRaw += job.Sink.Held;
+        job.Sink.Held.clear();
+        over = job.ModelDone;
+    }
 
-    std::string line = "The model wrote no answer this time.";
+    std::string part = NextProse(job.ModelRaw, over, job, session, config);
+    if (!over)
+        return part;
+
+    job.ModelSent = true;
+    while (!part.empty() && part.back() == '\n')
+        part.pop_back();
+
+    if (job.ProseBegun && job.Model.Error.empty())
+        return part;
+
+    part += job.ProseBegun ? "\nThe model's answer broke off here." : "The model wrote no answer this time.";
     if (!job.Model.Error.empty()
         && (config.debug || (player && player->GetSession()->GetSecurity() >= SEC_GAMEMASTER)))
-        line += " (" + job.Model.Error + ")";
+        part += " (" + job.Model.Error + ")";
 
-    return line;
+    return part;
+}
+
+// What the server writes under an answer that ends in the middle: the time or the room for it ran out, or the model
+// server failed.
+constexpr char const* BrokeOffLine = "The answer broke off before it was complete.";
+
+// While a question waits for a free worker: tells the addon its place in the queue when that changes, and that a
+// worker has taken it (place 0) if it had been told one. A question whose time is over leaves the queue here: all
+// workers are busy, and the next one to be free may be minutes away. World thread only.
+void WatchQueue(Player* player, Job& job, Config const& config)
+{
+    if (!job.Waiting)
+        return;
+
+    std::size_t place = 0;
+    bool late = false;
+    {
+        std::lock_guard<std::mutex> guard(QueueMutex);
+        auto const own = std::find_if(Queue.begin(), Queue.end(),
+            [&job](std::shared_ptr<Job> const& queued) { return queued.get() == &job; });
+        if (own != Queue.end())
+        {
+            // One its player has stopped takes no time: the worker passes it over.
+            place = 1 + static_cast<std::size_t>(std::count_if(Queue.begin(), own,
+                [](std::shared_ptr<Job> const& ahead) { return !ahead->Sink.Cancel.load(); }));
+            late = SecondsLeft(job.Started + std::chrono::seconds(config.deadlineSeconds)) < MinRoundSeconds;
+            if (late)
+                Queue.erase(own);
+        }
+    }
+
+    job.Waiting = place && !late;
+    if (late)
+    {
+        // For the record's "queue_ms": it waited until now.
+        job.Dequeued = Clock::now();
+        Finish(job, WaitedTooLong);
+        // No worker will write the second answer, and Flush waits for one.
+        std::lock_guard<std::mutex> guard(job.Sink.Mutex);
+        job.Model.Error = "not asked for: the question waited too long in the queue";
+        job.ModelDone = true;
+    }
+    // A free worker takes a question at once, but it may still be waking up now: that is no queue to tell of.
+    else if (place != job.Place && Clock::now() - job.Started >= std::chrono::seconds(1))
+    {
+        job.Place = place;
+        if (player)
+            Send(player, Acore::StringFormat("K~{}~{}", job.Id, place));
+    }
 }
 
 // Sends what the worker produced since the last flush. Returns false when the session should be dropped.
@@ -2288,37 +2619,52 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     }
 
     Job& job = *session.Active;
+    WatchQueue(player, job, config);
     ServeTools(player, session, job, config);
 
     bool done = false;
     std::string error;
     {
         std::lock_guard<std::mutex> guard(job.Sink.Mutex);
-        session.Raw += job.Sink.Pending;
-        for (std::size_t at = 0;;)
-        {
-            std::size_t const mark = job.Sink.Pending.find(RoundMark, at);
-            session.Reply.append(job.Sink.Pending, at, mark == std::string::npos ? mark : mark - at);
-            if (mark == std::string::npos)
-                break;
-
-            at = mark + RoundMark.size();
-        }
-
-        job.Sink.Pending.clear();
+        TakePending(job, session);
         done = job.Sink.Done;
         error = job.Sink.Error;
+    }
+
+    // Sent in front of anything new: what OpenAnswer above has put into the outbox waits there until SendText.
+    if (std::exchange(job.Retract, false))
+    {
+        ++job.Retracted;
+        if (player)
+            Send(player, "X~" + job.Id);
     }
 
     // This call completes the answer: what the server adds once under a complete answer is added in it.
     bool const closing = done && !job.Finished;
 
-    // Links and the line rules (duplicate entries, repeated names) work on whole lines, so the answer
-    // goes out line by line: everything up to the last line break, and the rest once it is complete.
-    std::size_t const lineEnd = session.Raw.rfind('\n');
+    // An answer the model writes alone goes on while it is being written, as it is: only its links are made. What is
+    // done to `text` below is done to an answer with rows.
+    if (!job.Style.Rows)
+    {
+        std::string const next = NextProse(session.Raw, done, job, session, config);
+        session.Shown += next;
+        std::string const known = session.PlaceLabels ? next : UnlabelPlaces(next);
+        session.Outbox += session.Styled ? known : PlainStyles(known);
+    }
+
+    // AICompanion.StreamRows: a row goes out when its code has arrived. Nothing is left for the steps below then.
+    if (job.Stream && !job.Finished)
+    {
+        if (done)
+            FinishStream(job, session, config);
+        else
+            StreamStep(job, session, config, [&](StreamHooks const& hooks)
+                { return job.Rowing.Next(session.Raw, false, job.Rows, hooks); });
+    }
+
     // With rows the answer goes out whole, when it is over: the model's sentence is written last and shown
     // first, above the entries, so nothing can be sent before it is there.
-    std::size_t const ready = done ? session.Raw.size() : job.Style.Rows || lineEnd == std::string::npos ? 0 : lineEnd + 1;
+    std::size_t const ready = done && job.Style.Rows ? session.Raw.size() : 0;
 
     // With rows, what the model says before its answer (its plan, a draft) is held back and dropped:
     // nothing goes out until the first entry arrives or the answer is over.
@@ -2376,29 +2722,9 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 job.Tidy.Allow(std::min(filled, MaxPinnedEntries) + 2);
         }
 
-        std::string const piece = job.Style.Rows
-            ? ExpandRows(SortHandleRuns(text), job.Rows, &job.Listed)
-            : text;
+        std::string const piece = ExpandRows(SortHandleRuns(text), job.Rows, &job.Listed);
         std::size_t linked = 0;
-        // An answer the model writes alone is run through the link list of its question; a row answer is not.
-        std::string tidy = job.Style.Rows
-            ? CollapseEcho(Linkify(piece, session.Links, true, linked, &job.Tidy, session.Shown))
-            : ShownProse(piece, LinkListOf(session, job), &job.Tidy);
-
-        // What went on of the first of these lines while it was being written is not sent again.
-        if (!job.Ahead.empty())
-        {
-            std::size_t same = 0;
-            while (same < job.Ahead.size() && same < tidy.size() && tidy[same] == job.Ahead[same])
-                ++same;
-
-            // Counted here and noted when the answer is over: until then the notes are the worker's to write.
-            if (same < job.Ahead.size())
-                ++job.AheadDiffered;
-
-            tidy.erase(0, same);
-            job.Ahead.clear();
-        }
+        std::string tidy = CollapseEcho(Linkify(piece, session.Links, true, linked, &job.Tidy, session.Shown));
 
         // Whether the answer ends with a sentence of the model's under its entries. A row written as a
         // sentence ("[Nergal] sells [Roasted Quail], 40s for 5.") is told from it by the row book, not by
@@ -2582,34 +2908,10 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         std::string const known = session.PlaceLabels ? tidy : UnlabelPlaces(tidy);
         session.Outbox += session.Styled ? known : PlainStyles(known);
     }
-    else if (ready)
-        // The line that was being written is over and left nothing to show: what went on of it is done with.
-        job.Ahead.clear();
-
-    // An answer the model writes alone goes on while its line is still being written, as far as that line is
-    // settled (see SettledLine): the addon adds each message to the text as it comes, wherever in a line it ends.
-    // The line is run through the line rules when it is whole, above, and what went on of it is taken off there.
-    if (!job.Style.Rows && !done && !session.Raw.empty())
-    {
-        LinkNames const& list = LinkListOf(session, job);
-        std::string const ahead = SettledLine(session.Raw, list, job.Tidy, job.HeldWords, job.LongNames);
-        if (ahead.size() > job.Ahead.size() && ahead.compare(0, job.Ahead.size(), job.Ahead) == 0)
-        {
-            std::string const more = ahead.substr(job.Ahead.size());
-            job.Ahead = ahead;
-            session.Shown += more;
-            std::string const known = session.PlaceLabels ? more : UnlabelPlaces(more);
-            session.Outbox += session.Styled ? known : PlainStyles(known);
-        }
-    }
 
     if (done && !job.Finished)
     {
         job.Finished = true;
-        if (job.AheadDiffered)
-            Note(job, config, Acore::StringFormat("{} line(s) that went on while they were being written read "
-                "differently when whole", job.AheadDiffered));
-
         // Each cut list gets its count directly under its own last row. Where a row of a list cannot be found
         // in the text, the one count at the end stays.
         bool placed = false;
@@ -2684,20 +2986,11 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             lists > 1 && tail.size() > 1 && tail.front() == '(')
             tail = Acore::StringFormat("(over the {} lists above: {}", lists, tail.substr(1));
 
-        // An answer the model writes alone has been sent as it came: what the lists of its lookups hold beyond it is
-        // said at its end. (A count of its own that nothing holds is only left out of the second answer.)
-        if (!job.Style.Rows)
-            if (ListCounts const counts = CountsOf(session.Shown, job, session); !counts.Lines.empty())
-                tail = counts.Lines.size() > 1
-                    ? Acore::StringFormat("(over the {} lists above: {} more not shown)\n", counts.Lines.size(),
-                        counts.Left)
-                    : counts.Lines.front() + "\n";
-
         if (!tail.empty())
             job.CountLines.push_back(tail.substr(0, tail.find('\n')));
 
-        AddUnderEntries(session.Shown, tail, job.Style.Rows);
-        AddUnderEntries(session.Outbox, tail, job.Style.Rows);
+        AddUnderEntries(session.Shown, tail);
+        AddUnderEntries(session.Outbox, tail);
         while (!session.Outbox.empty() && session.Outbox.back() == '\n')
             session.Outbox.pop_back();
 
@@ -2705,9 +2998,10 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             session.Shown.pop_back();
     }
 
-    // An answer the model gave without a lookup and without that call, but with facts nothing it was shown holds
+    // A row answer the model gave without a lookup and without that call, but with facts nothing it was shown holds
     // (see FromMemory), is one from what it knows all the same.
-    if (closing && !job.LookupCount && !job.GeneralKnowledge && !job.SelfAnswered && error.empty())
+    bool const marks = closing && job.Style.Rows && !job.Stream && !job.SelfAnswered && error.empty();
+    if (marks && !job.LookupCount && !job.GeneralKnowledge)
     {
         if (FromMemory(PlainStyles(session.Shown), GivenBefore(job, session), job.UserText))
         {
@@ -2716,9 +3010,10 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         }
     }
 
-    // An answer from what the model knows (Job::GeneralKnowledge) says so in a line of the server's. The call of
-    // general_knowledge or the check above decides it. Not where the server answered itself or gave an error.
-    if (closing && job.GeneralKnowledge && !job.SelfAnswered && error.empty() && !session.Shown.empty())
+    // A row answer from what the model knows (Job::GeneralKnowledge) says so in a line of the server's. The call of
+    // general_knowledge or the check above decides it. Not where the server answered itself or gave an error. An
+    // answer that goes out while it is written says it itself (MarkedByAnswer).
+    if (marks && job.GeneralKnowledge && !session.Shown.empty())
     {
         Note(job, config, "the answer is marked as general knowledge");
         // Directly under the model's own words: under the rows that stand below them it read as said of the rows.
@@ -2733,12 +3028,42 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
         under(session.Shown, GeneralKnowledgeLine);
         under(session.Outbox, session.Styled ? GeneralKnowledgeLine : PlainStyles(GeneralKnowledgeLine));
+        job.CountLines.push_back(PlainStyles(GeneralKnowledgeLine));
+    }
+
+    // Text that just stops reads as an answer that ends there.
+    if (closing && job.BrokeOff && error.empty())
+    {
+        std::string const line = (session.Shown.empty() || session.Shown.back() == '\n' ? "" : "\n")
+                               + std::string(BrokeOffLine);
+        session.Shown += line;
+        session.Outbox += line;
+        job.CountLines.emplace_back(BrokeOffLine);
+    }
+
+    // The second answer of a player's question goes out while it is being written, once the row answer is sent and the
+    // server's line stands under it (below). It never goes into Shown: the history keeps the row answer only.
+    // (SelfAnswered is the worker's to write until the row answer is done.)
+    bool const showModel = done && job.ShowModel && error.empty() && !job.SelfAnswered;
+    bool const second = showModel && job.RowsDone != Clock::time_point{};
+    if (second && !job.ModelSent)
+    {
+        std::string const part = NextModelPart(job, session, config, player);
+        std::string const known = session.PlaceLabels ? part : UnlabelPlaces(part);
+        session.Outbox += session.Styled ? known : PlainStyles(known);
     }
 
     if (player)
-        session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, done, session.LinkLevels));
+        session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, second ? job.ModelSent : done,
+            session.LinkLevels, session.LinkStanding));
     else
         session.Outbox.clear();
+
+    if (job.RowsOnTheWay && session.Outbox.empty())
+    {
+        job.LastRow = Clock::now();
+        job.RowsOnTheWay = false;
+    }
 
     // The addon gives up on a question after 45 s without a message for it. A queue, a slow model call, a retry
     // and the second answer of "both" each can be silent longer, so a sign of life goes out while the question
@@ -2755,9 +3080,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     // A question that also gets an answer written by the model alone (AICompanion.EvalAlsoModel, AICompanion.Answer
     // "both"): the row answer is complete and sent, and its time stops here. Its record, and the end of the answer
     // a player is shown, wait for the worker's second answer.
-    // A player who is shown both gets the server's line under the rows at once: more is coming. Neither goes into
-    // Shown, so the history keeps the row answer only.
-    bool const showModel = job.ShowModel && error.empty() && !job.SelfAnswered;
+    // A player who is shown both gets the server's line under the rows at once: more is coming.
     if (job.AlsoModel)
     {
         if (job.RowsDone == Clock::time_point{})
@@ -2765,7 +3088,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
             job.RowsDone = Clock::now();
             if (showModel)
             {
-                session.Outbox += Acore::StringFormat("\n\n{}", ModelAnswerLine);
+                session.Outbox += Acore::StringFormat("\n\n{}\n", ModelAnswerLine);
                 return true;
             }
         }
@@ -2776,13 +3099,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     }
 
     if (showModel && !job.ModelSent)
-    {
-        job.ModelSent = true;
-        std::string const part = "\n" + ModelPart(job, session, config, player);
-        std::string const known = session.PlaceLabels ? part : UnlabelPlaces(part);
-        session.Outbox += session.Styled ? known : PlainStyles(known);
         return true;
-    }
 
     if (job.Eval)
         WriteEvalRecord(config, job, session, error);
@@ -2794,8 +3111,13 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         // Players get a plain sentence; the backend's own words go to staff and to the log.
         bool const detail = config.debug || job.PublicError.empty()
             || (player && player->GetSession()->GetSecurity() >= SEC_GAMEMASTER);
+        std::string reason = detail ? error : job.PublicError;
+        // The model server failed behind a part of the answer that the player has already.
+        if (!job.PublicError.empty() && !session.Shown.empty())
+            reason = BrokeOffLine + (detail ? " (" + error + ")" : std::string(" Try again in a moment."));
+
         if (player)
-            SendError(player, job.Id, detail ? error : job.PublicError);
+            SendError(player, job.Id, reason);
     }
     else
     {
@@ -2845,6 +3167,16 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 session.History.pop_front();
         }
     }
+
+    // What the server counted for the first call, of which a failed try has no count: the next filler goes by it.
+    if (job.Shape.StartBytes)
+        for (CallTiming const& call : job.Timings)
+            if (call.PromptTokens)
+            {
+                job.Shape.Tokens = call.PromptTokens;
+                session.Counted = std::move(job.Shape);
+                break;
+            }
 
     bool const replay = job.Replay;
     session.Active.reset();
@@ -3090,6 +3422,7 @@ void HandleMessage(Player* player, std::string_view payload)
             session.Styled = protocol >= 2;
             session.PlaceLabels = protocol >= 3;
             session.LinkLevels = protocol >= 4;
+            session.LinkStanding = protocol >= 5;
             remembers = !session.History.empty();
         }
 
@@ -3199,7 +3532,7 @@ std::string ReplayFromConsole(std::string const& style, uint32 line, std::string
     static uint32 counter = 0;
     job->Id = "r" + std::to_string(++counter % 100000);
     job->UserText = record.value("question", std::string());
-    job->Style = LoadStyle(config.stylesDir, style == "default" ? DefaultStyle(config) : style);
+    SetStyle(config, *job, style == "default" ? DefaultStyle(config) : style);
     job->Eval = true;
     job->Replay = true;
     job->Started = Clock::now();

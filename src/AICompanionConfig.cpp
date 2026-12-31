@@ -58,6 +58,7 @@ void LoadConfig()
     c.thinkingTokens  = sConfigMgr->GetOption<uint32>("AICompanion.ThinkingTokens", 1500);
     c.primeCache      = sConfigMgr->GetOption<bool>("AICompanion.PrimeCache", false);
     c.primeIdleSeconds = sConfigMgr->GetOption<uint32>("AICompanion.PrimeCacheIdleSeconds", 0);
+    c.cacheBlockTokens = sConfigMgr->GetOption<uint32>("AICompanion.CacheBlockTokens", 0);
     c.workers         = sConfigMgr->GetOption<uint32>("AICompanion.Workers", 2);
     c.maxQueue        = sConfigMgr->GetOption<uint32>("AICompanion.MaxQueue", 8);
     c.flushIntervalMs = sConfigMgr->GetOption<uint32>("AICompanion.FlushIntervalMs", 200);
@@ -74,6 +75,7 @@ void LoadConfig()
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
     c.shortDefinitions = sConfigMgr->GetOption<bool>("AICompanion.ShortDefinitions", false);
     c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", true);
+    c.streamRows      = sConfigMgr->GetOption<bool>("AICompanion.StreamRows", false);
     c.evalFile        = sConfigMgr->GetOption<std::string>("AICompanion.EvalFile", "");
     c.evalAlsoModel   = sConfigMgr->GetOption<bool>("AICompanion.EvalAlsoModel", false);
     c.travelEnabled   = sConfigMgr->GetOption<bool>("AICompanion.Travel.Enable", false);
@@ -86,6 +88,7 @@ void LoadConfig()
     c.retries         = std::min<uint32_t>(c.retries, 5);
     c.thinkingTokens  = std::min<uint32_t>(c.thinkingTokens, 16000);
     c.primeIdleSeconds = std::min<uint32_t>(c.primeIdleSeconds, 3600);
+    c.cacheBlockTokens = std::min<uint32_t>(c.cacheBlockTokens, 2048);
     c.workers         = std::clamp<uint32_t>(c.workers, 1, 16);
     c.flushIntervalMs = std::clamp<uint32_t>(c.flushIntervalMs, 50, 2000);
     c.historyTurns    = std::min<uint32_t>(c.historyTurns, 50);

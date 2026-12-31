@@ -1138,7 +1138,7 @@ bool ReadAs(std::string_view typed, std::string_view word)
 }
 
 std::string NameAsked(NameIndex const& names, std::string_view question, std::string_view given,
-    std::function<bool(std::uint32_t given, std::uint32_t asked)> const& alike)
+    std::function<bool(std::uint32_t given, std::uint32_t asked)> const& alike, bool longer)
 {
     std::string const asked = NormalName(question);
     std::string const name = NormalName(given);
@@ -1153,7 +1153,7 @@ std::string NameAsked(NameIndex const& names, std::string_view question, std::st
     NameFound const own = names.FindExact(NameQuery(name), 1);
     // The question's own words for a thing there is; or words that are neither the question's nor a name, which is
     // for the search for close names.
-    if (said != own.Hits.empty())
+    if (said != own.Hits.empty() && !(longer && said))
         return {};
 
     std::vector<std::string_view> words;
@@ -1715,6 +1715,15 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
             && meant("what does purple elekk cost", "Great Purple Elekk") == "purple elekk"
             && meant("where do i get deadly poison", "Deadly Poison IX") == "deadly poison",
             "a word the question has typed wrong, cut short or as a number is no word put to the name");
+        auto const inFull = [&names, &alike](char const* question, char const* given)
+        {
+            return NameAsked(names, question, given, alike, true);
+        };
+        expect(inFull("where do i get bolt of runecloth", "Runecloth") == "bolt of runecloth"
+            && inFull("is runecloth in a bolt of runecloth", "Runecloth").empty()
+            && inFull("where do i get runecloth", "Runecloth").empty()
+            && meant("where do i get bolt of runecloth", "Runecloth").empty(),
+            "asked for the longer name, a name the question holds in a longer one gives way to that one");
         expect(meant("can i afford it", "Great Purple Elekk").empty() && meant("", "Redemption").empty()
             && meant("purple elekk", "").empty() && meant("purple elekk", "Purple Elek").empty()
             && NameAsked(NameIndex(), "purple elekk", "Great Purple Elekk", alike).empty(),

@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 #include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -100,6 +101,32 @@ private:
     bool     _worked = false; // the last primer was answered
 };
 
+// AICompanion.CacheBlockTokens. Some model servers keep of a request only the state at its last whole block of
+// tokens, and a later request that reads the same up to that block goes on from there; one that differs before it
+// is read from its first word (measured on a vLLM build with blocks of 256: 17 s against 1.5 s). Where the block
+// ends inside the words of the question, no other question of that character ever gets there. A line of filler in
+// the character state, in front of the lines that change from question to question, moves the end of the request on
+// until its last whole block ends before those lines.
+
+// A question's request without a conversation in front of it, as FillerTokens looks at it: what stays the same for a
+// character up to the filler, and what stands behind the filler.
+struct PromptShape
+{
+    std::size_t Start = 0;      // a hash of the part in front of the filler, the lookup definitions left out
+    std::size_t StartBytes = 0; // its length, the lookup definitions included
+    std::string Rest;           // the lines of the state that change, and the question
+    std::size_t Filler = 0;     // how many tokens of filler stand between the two
+    uint32_t    Tokens = 0;     // what the model server counted for the whole request; 0: nothing (yet)
+};
+
+// How many tokens of filler the request `next` gets, less than one block, going by the last request of the same
+// character that the model server counted. The filler stays as it was while the kept block of `last` can be reached:
+// a change costs a cold start itself, so it waits for a question that has one coming anyway. 0 without a count.
+std::size_t FillerTokens(PromptShape const& last, PromptShape const& next, std::size_t block);
+
+// The filler: a line of its own without a word or a number in it, one token for each mark. Empty for 0.
+std::string FillerLine(std::size_t tokens);
+
 // What is wrong with a tool call's arguments according to that tool's "parameters" schema, written
 // for the model, or empty when they are acceptable. Lenient where the tools are: a number may come
 // as text, and an empty value counts as left out.
@@ -131,6 +158,14 @@ inline constexpr char const* WholeInOrder = "show all of them, in this order";
 inline constexpr char const* WholeEvery = "show every one";
 inline constexpr char const* WholeAll = "show them all";
 inline constexpr std::array<char const*, 3> WholeMarks = { WholeInOrder, WholeEvery, WholeAll };
+
+// Who says of an answer from the model's own knowledge that it is one, in the result of general_knowledge. Under a row
+// answer put together when it is complete the server does. One that goes out while it is written (one the model writes
+// alone, or AICompanion.StreamRows) gets no line of the server's: that model reads the second in place of the first.
+inline constexpr std::string_view MarkedByServer = "The game adds a line of its own under your answer that says it is "
+    "general knowledge, not this server's data: do not write that yourself.";
+inline constexpr std::string_view MarkedByAnswer = "What you answer now is general knowledge, not this server's data, "
+    "and nothing else tells the player so: your answer says it itself, once.";
 
 // Put into the stream of the model's text where a round that went on to lookups ends (a line of
 // its own). Never shown.
@@ -278,6 +313,7 @@ public:
         bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
+        bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
         Adoption                 Adopted;
     };
 
@@ -317,11 +353,13 @@ public:
     void NoteNearest();
     // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
-    // later only the entries with a row, however short the list is (CodelessView).
+    // later only the entries with a row (CodelessView).
     void NoteReadFirst(std::size_t entries);
     // The lookup that is running lists what the character could do next (the quests to pick up), which is looked up
     // beside many questions: next to another lookup its verdict does not open the answer (see ComposeAnswer).
-    void NoteOffer();
+    // `names`: it holds only the names that may be meant, and the lookup of one of them answers: no row of it opens
+    // an answer before the model has written (see RowStream).
+    void NoteOffer(bool names = false);
 
     RowKind KindOf(std::size_t row) const;
     // Whether the kind of a row was read from marker text, not registered by its lookup.
@@ -433,36 +471,14 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // With `rows` the model also reads what the rows hold: an entry that has a row reads "<the row in plain words>.
 // Also: <the entry's own line>" (`plain` gives a row as the player reads it; a place the row labels stands in
 // it by its name), a verdict line keeps its opening words in front, and the note under a cut list becomes the
-// server's count of the entries, so that the model need not count them. Of a long list or section, of the nearest
-// few of many and of a list that goes by turn (RowBook::NoteReadFirst) the entries without a row are left out: given
-// them all, the model retold up to 36, one a line. Not where the result says it is whole, and not an entry with
-// something in it that `question` names (`nameOf`: the name of a thing, by "npc:12").
+// server's count of the entries, so that the model need not count them. Of a list or section the lookup cut, however
+// short, the entries without a row are left out, and how many those are is said in their place: given them all, the
+// model retold up to 36, one a line, and the server adds no count to such an answer. Not where the result says it is
+// whole, not what is due in a list that goes by turn (RowBook::NoteReadFirst), and not an entry with something in it
+// that `question` names (`nameOf`: the name of a thing, by "npc:12").
 std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
     std::function<std::string(std::string const& row)> const& plain = {}, std::string_view question = {},
     std::function<std::string(std::string_view target)> const& nameOf = {});
-
-// A route's text for that same reader, without the distances it states. An answer the model writes alone names
-// no distance (the place link leads there), and a way was still told by its yards: what the model does not read
-// it cannot write. The number goes with its unit and the direction stays ("957 yards north-west of X" reads
-// "north-west of X", a row's "118 yd west" reads "west"); a distance that ends its clause goes whole (", 2706
-// yards away"). Nothing inside a [[...]] marker is touched. Only for a text in which every count of yards is
-// such a distance: a spell's range is a fact of its own.
-std::string WithoutDistances(std::string_view text);
-
-// A lookup's text for that same reader with how far off a thing is in words (`words`, from the yards): ", 3654 yards
-// away" reads ", far off" and "about 957 yards north-west" reads "some way off to the north-west". Read as numbers,
-// which it may not name, three quests over 3,600 yards off became "all nearby". Only a distance behind ", " or
-// "about " that goes on with "away" or a direction is one: a spell's range stays, and so does every marker.
-std::string DistancesInWords(std::string_view text, std::function<std::string(float yards)> const& words);
-
-// A line of the model's own without how far off a thing is and where it stands on the map: both are in the tooltip of
-// the place's link. A figure is known by its shape (a number of yards with "away" or a direction behind it, two map
-// numbers side by side) and goes with the words that belong to it, where the rest is still a sentence: "[npc] is only
-// 111 yards away in Shadowprey Village" reads "[npc] is in Shadowprey Village". Else the sentence it stands in is left
-// out when `told` says that the rows tell the rest of it, and stays when not. What `given` (the texts of the lookups)
-// states as another length is no distance: a spell's range stays.
-std::string WithoutWays(std::string_view line, std::string_view given,
-    std::function<bool(std::string const& sentence)> const& told);
 
 // "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
 // written after the name it stands for turns into. The bracket goes.
@@ -607,12 +623,6 @@ public:
     // Lets more entries through than the usual backstop (a list the server said to show whole).
     void Allow(std::size_t entries) { _max = std::max(_max, entries); }
 
-    // What Apply will do with a line that is still being written, of which `begun` has arrived: show it as it
-    // stands (Shown), leave it out (Dropped: an entry listed before, or one past the backstop), or that is not
-    // settled yet (Open: it depends on what follows, or on the whole line). Nothing is remembered.
-    enum class Start : std::uint8_t { Open, Shown, Dropped };
-    Start Starts(std::string_view begun) const;
-
 private:
     std::vector<std::string> _seen;
     std::string _lastLine; // the last line let through, to drop one written twice
@@ -708,6 +718,17 @@ std::size_t LongestNameWords(std::map<std::string, std::string> const& names);
 // the way a row shows money.
 std::string LinkListed(std::string_view text, std::map<std::string, std::string> const& names);
 
+// Things and places by their kind and id ("item:17744", "loc:440:51.0:29.3").
+using TargetSet = std::set<std::string, std::less<>>;
+
+// Adds every thing and place that `text` holds by its id (a character state, a lookup result, a row).
+void CollectTargets(std::string_view text, TargetSet& targets);
+
+// The text of an answer the model wrote alone, with a link only to what it was given: a marker, or a bare id, of a
+// thing or place that is not in `given` stays as plain words ("[[item:999]]" is "item 999", a place its label or its
+// coordinates). The id alone decides. What holds no id (a member, a name, money) is left as it stands.
+std::string GivenLinks(std::string_view text, TargetSet const& given);
+
 // Where a piece of the model's text that is still arriving has to stop for now: in front of a marker that is
 // not closed yet ("... [[loc:440:38"), or of a single "[" at its very end, which may open one.
 std::size_t OpenMarkerStart(std::string_view text);
@@ -729,25 +750,6 @@ std::size_t UnfinishedNameStart(std::string_view line, std::vector<std::string> 
 // that neither `given` nor the question holds. An answer that states neither ("Your quest log is empty.", "Which
 // quest do you mean?") is not one. `answer`: with its styled parts as plain words (PlainStyles).
 bool FromMemory(std::string_view answer, std::string_view given, std::string_view question);
-
-// What an answer the model wrote alone says of how long the lists behind it are, held against the server's counts.
-struct ListCounts
-{
-    std::string              Text;    // the answer, with the lines in and the parts out
-    std::vector<std::string> Lines;   // the count lines put in ("(20 more not shown)")
-    std::size_t              Left = 0; // the sum of their counts
-    std::vector<std::string> Dropped; // the parts left out
-};
-
-// `shown`: the answer with its links; `results`: the texts of the lookups, with their row codes; `read`: all the
-// model read for it. Under the last line that names an entry of a list the lookup cut stands how many of its
-// entries the answer leaves out, as under a row answer, unless the answer ends by saying that number itself; each
-// section of a lookup is a list, or all of them together where two hold the same entry. `nameOf`: an entry the
-// answer names without a link is known by it.
-// Behind the entries, a part of the model's own (up to a "; " or a full stop) with a number that is neither such a
-// count nor in anything it read is left out.
-ListCounts CountLists(std::string_view shown, std::string_view results, RowBook const& rows, std::string_view read,
-    LinkNameOf const& nameOf = {});
 
 // Runs the built-in checks of the functions above. Returns one line per failure; `passed` receives
 // the number of checks that held.

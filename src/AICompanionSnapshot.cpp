@@ -402,7 +402,7 @@ std::string DescribePet(Player* player)
 }
 }
 
-std::string BuildSnapshot(Player* player)
+std::string BuildSnapshot(Player* player, std::size_t* settled)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
     uint8 const cls = player->getClass();
@@ -650,6 +650,7 @@ std::string BuildSnapshot(Player* player)
 
     tail += locks.empty() ? "Instance locks: none (saved to no dungeon or raid)\n" : "Instance locks:\n" + locks;
 
+    std::size_t const changing = tail.size();
     // At the level cap the next-level field is 0: the line was left out, and "am I max level" had no fact. Rested
     // experience and the flag that turns experience off are the character's own state, read from the core.
     std::string const noGain = player->HasPlayerFlag(PLAYER_FLAGS_NO_XP_GAIN) ? "; experience gain is turned off"
@@ -726,6 +727,9 @@ std::string BuildSnapshot(Player* player)
             ? "(the rest of the group was left out for length; a lookup of the party lists every member)\n"
             : "(the rest of the character state was left out for length)\n";
     }
+
+    if (settled)
+        *settled = out.size() + changing;
 
     return out + tail;
 }

@@ -133,6 +133,23 @@ AICompanion.PrimeCache = 0
 #     Default:     0
 AICompanion.PrimeCacheIdleSeconds = 0
 
+# AICompanion.CacheBlockTokens
+#     Description: For a model server that reuses an earlier prompt in whole
+#                  blocks of tokens and keeps of each request only the last
+#                  one (seen on a vLLM build with a sliding-window model).
+#                  Where that block ends inside the words of a question, the
+#                  next question of the same character is read from its first
+#                  word. With the size of the server's block here, a line of
+#                  "= = =" marks, shorter than one block, is put into the
+#                  character state so that the block ends in front of what
+#                  changes from question to question. How long it has to be is
+#                  worked out from the token counts the server returns. A
+#                  question asked inside a conversation gets none. Leave it at
+#                  0 for a server that keeps every block.
+#     Range:       0 (off) - 2048; 256 for the vLLM build described above
+#     Default:     0
+AICompanion.CacheBlockTokens = 0
+
 # AICompanion.Workers
 #     Description: Number of worker threads doing HTTP. This is the number of
 #                  replies that can stream at the same time. Read at startup only.
@@ -215,13 +232,15 @@ AICompanion.Style = ""
 #                  row style. "model": the model writes the whole answer
 #                  from the lookup results, in the style "prose" (prose.txt
 #                  in AICompanion.StylesDir; without that file the built-in
-#                  style). The server still turns the names and ids the
-#                  lookups gave into links, checks every link, labels places
-#                  and keeps its limit on list entries. "both", for testing
-#                  in the game: the row answer as with "rows", sent as soon
-#                  as it is complete; under it the server's line "Written by
-#                  the model:" and then the answer the model writes alone
-#                  from the same lookups, made by one more model call as
+#                  style). It is sent while it is written. The server turns
+#                  the names and ids the lookups gave into links, checks
+#                  every link and labels places; it adds no line of its own
+#                  and takes none out. "both", for testing in the game: the
+#                  row answer as with "rows", sent as soon as it is
+#                  complete; under it the server's line "Written by the
+#                  model:" and then, while it is written, the answer the
+#                  model writes alone from the same lookups, made by one more
+#                  model call as
 #                  AICompanion.EvalAlsoModel describes, in the same answer
 #                  before it is closed. Where that call brings no answer, a
 #                  line says so (with the reason for game masters and with
@@ -280,6 +299,23 @@ AICompanion.ShortDefinitions = 0
 #                  with either setting.
 #     Default:     1
 AICompanion.Compose = 1
+
+# AICompanion.StreamRows
+#     Description: Show an answer of a style with rows while the model writes
+#                  it. The row that opens the answer goes out as soon as the
+#                  lookups are done; every other row goes out when the model
+#                  has written its code. The model writes one opening sentence
+#                  when no row was sent, and codes only when one was; words it
+#                  writes anywhere else are not shown. Uses the style file
+#                  "rows-stream.txt" in AICompanion.StylesDir in place of
+#                  "handles.txt"; without that file answers stay as with 0.
+#                  An answer given without a lookup is shown as it is written
+#                  too; when lookups follow after all, that text is taken
+#                  back. The model itself says when an answer is general
+#                  knowledge.
+#     Default:     0 (the answer is shown when it is complete, see
+#                  AICompanion.Compose)
+AICompanion.StreamRows = 0
 
 # AICompanion.EvalFile
 #     Description: File that questions asked with the console command

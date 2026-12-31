@@ -45,6 +45,10 @@ struct ToolCall
     bool        Usable = true; // false when the lookup could not be carried out (unknown name, bad arguments)
     bool        Offers = false; // it missed and still registered rows: the names it offers in place of the one asked
     std::string MissedName; // it missed because nothing has this name (LastMissedName); empty otherwise
+    // AICompanion.StreamRows, on the last call of a round: what the player sees of the answer already and so what is
+    // left to write (RowStream::Told), and whether that is a row at least.
+    std::string Told;
+    bool        SeesRows = false;
 };
 
 struct StreamResult

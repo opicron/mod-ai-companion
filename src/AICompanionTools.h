@@ -84,7 +84,8 @@ std::string ToolInstructionsFor();
 std::string ClassicToolName(std::string const& name, std::string const& argumentsJson);
 
 // The one tool that looks nothing up: the model calls it to say that it answers from what it knows, where no
-// lookup holds the answer. The session then marks that answer as general knowledge in the server's own words.
+// lookup holds the answer. The session then marks a row answer that is put together when it is complete as general
+// knowledge in the server's own words; one that goes out while it is written says it itself (MarkedByAnswer).
 inline constexpr std::string_view GeneralKnowledgeTool = "general_knowledge";
 
 // Runs one tool call and returns its result as text for the model. Unknown
@@ -176,9 +177,10 @@ std::string AnswerSubject(Player* player, std::vector<AnswerLinks> const& answer
 // much of `raw` the result covers. Reads the world data to check markers: world thread only.
 // With `tidier`, `raw` must be complete lines of an answer that is still arriving (pass final = true
 // for each piece); without it, final = true means `raw` is the whole answer. `shown` is what the answer has shown
-// before: of the things of one name, the one it links already is meant (ChooseLinkTarget).
+// before: of the things of one name, the one it links already is meant (ChooseLinkTarget). `lineRules` false: the
+// links are made and no line is touched (an answer the model writes alone).
 std::string Linkify(std::string_view raw, LinkNames const& names, bool final, std::size_t& consumed,
-    LineTidier* tidier = nullptr, std::string_view shown = {});
+    LineTidier* tidier = nullptr, std::string_view shown = {}, bool lineRules = true);
 
 // What a line of the model's own (links made) names that the game knows and that `given` does not hold. `given`
 // is what the model was shown for the question: the results and rows of its lookups, the character state, the
@@ -199,10 +201,6 @@ bool IsTellingName(std::string_view words, std::string_view question, std::strin
 // A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
 // evaluation record and for tests.
 std::string PlainAnswer(std::string_view linked);
-
-// A lookup's text with the distances it states in words (DistancesInWords), the words the lookups use themselves:
-// "a few steps away", "close by", "some way off", "far off".
-std::string DistancesAsWords(std::string_view text);
 
 // The name of a thing by its link ("quest:9793" gives "The Dead Mire"); empty when there is none.
 std::string ThingNameOf(std::string_view target);
@@ -246,8 +244,10 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
 // Turns the body of a [[...]] marker, such as "item:49623", into a wire link
 // token (see AICompanionProtocol.h). Returns an empty string when the marker
 // is malformed or names something that does not exist. With `levels` (an addon of protocol 4) a node's link
-// carries the skill it needs and a dungeon's link its levels.
-std::string ResolveLink(std::string_view marker, bool levels = false);
+// carries the skill it needs and a dungeon's link its levels. With `asker` (an addon of protocol 5) an NPC's link
+// carries how it stands to that character now, a quest's link the level it is taken from and how far the character
+// is with it. World thread only.
+std::string ResolveLink(std::string_view marker, bool levels = false, Player* asker = nullptr);
 }
 
 #endif

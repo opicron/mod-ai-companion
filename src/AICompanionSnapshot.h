@@ -3,6 +3,7 @@
 #ifndef MOD_AI_COMPANION_SNAPSHOT_H
 #define MOD_AI_COMPANION_SNAPSHOT_H
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -65,8 +66,9 @@ std::string FreeBagSlotsText(Player* player, bool row = false);
 
 // Compact plain-text description of the character for the prompt: identity,
 // talents, location, gold, equipped gear, quest log, professions.
-// Reads live Player state, so world thread only.
-std::string BuildSnapshot(Player* player);
+// Reads live Player state, so world thread only. `settled`: where its last lines begin, the ones that change from
+// question to question though nothing was done in between (experience, cooldowns, place, time).
+std::string BuildSnapshot(Player* player, std::size_t* settled = nullptr);
 
 // English name of a talent tree of a class, by tab page (0 to 2).
 char const* TreeName(unsigned char cls, unsigned char tab);

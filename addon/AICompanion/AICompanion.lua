@@ -14,13 +14,14 @@
 --
 -- Escapes in D/ERR text: "\n" newline, "\\" backslash, and server-made links
 --   \Li<entry>^<quality>^<name>\E                        item
---   \Lq<id>^<level>^<title>\E                            quest
---   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
+--   \Lq<id>^<level>^<title>[^<required level>^<status>]\E             quest
+--   \Ln<entry>^<name>^<subname>^<levels>^<location>[^<reaction>]\E    NPC
 
 local PREFIX = "AICMP"
 -- 2: styled parts and money (see BuildLink); 3: place links may carry a label; 4: object links may carry the
--- gathering skill a node needs, dungeon links the Dungeon Finder's levels
-local PROTOCOL = 4
+-- gathering skill a node needs, dungeon links the Dungeon Finder's levels; 5: NPC links may carry how the NPC
+-- stands to the player, quest links the level the quest is taken from and how far the player is with it
+local PROTOCOL = 5
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -80,6 +81,21 @@ local STYLE_COLORS = {
     b = "|cffff4040",
 }
 
+-- What an NPC's and a quest's link say of the player: the word the server sent, as a tooltip line and its colour.
+-- A word that is not listed adds no line.
+local REACTION_LINES = {
+    hostile = { "Hostile to you", 1, 0.25, 0.25 },
+    unfriendly = { "Unfriendly to you", 1, 0.5, 0.25 },
+    neutral = { "Neutral to you", 1, 1, 0 },
+    friendly = { "Friendly to you", 0.25, 0.82, 0.25 },
+}
+local QUEST_STATUS_LINES = {
+    active = { "In progress", 1, 0.82, 0 },
+    ready = { "Ready to hand in", 0.25, 0.82, 0.25 },
+    failed = { "Failed", 1, 0.25, 0.25 },
+    done = { "Completed", 0.25, 0.82, 0.25 },
+}
+
 -- Shown between a transcript kept from an earlier session and what follows.
 local SESSION_DIVIDER = "--- earlier session above: not remembered by the AI ---"
 
@@ -117,6 +133,8 @@ local wayInfo = {}
 local pendingWay, trimNext, lastWayKey
 -- Game object links, by object id.
 local objectInfo = {}
+-- Quest links, by quest id: what the client's own quest tooltip does not say.
+local questInfo = {}
 
 local frame, scroll, child, input, button, measure
 local blocks = {}
@@ -189,14 +207,18 @@ local function BuildLinkText(token)
                 .. ":0:0:0:0:0:0:0:" .. UnitLevel("player") .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "q" then
-        local id, level, title = body:match("^(%d+)%^(%-?%d+)%^(.*)$")
+        -- What the quest asks and how far the player is come last (protocol 5); an older server sends three fields.
+        local id, level, title, required, status = body:match("^(%d+)%^(%-?%d+)%^([^%^]*)%^?(%d*)%^?(.*)$")
         if id then
+            questInfo[id] = { required = required, status = status }
             return COLOR_QUEST .. "|Hquest:" .. id .. ":" .. level .. "|h[" .. Sanitize(title) .. "]|h|r"
         end
     elseif kind == "n" then
-        local id, name, subname, level, location = body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^([^%^]*)%^(.*)$")
+        -- How the NPC stands to the player comes last (protocol 5); an older server sends five fields.
+        local id, name, subname, level, location, reaction =
+            body:match("^(%d+)%^([^%^]*)%^([^%^]*)%^([^%^]*)%^([^%^]*)%^?(.*)$")
         if id then
-            npcInfo[id] = { name = name, subname = subname, level = level, location = location }
+            npcInfo[id] = { name = name, subname = subname, level = level, location = location, reaction = reaction }
             return COLOR_NPC .. "|Haicnpc:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "m" then
@@ -279,7 +301,7 @@ local function BuildLinkText(token)
     return ""
 end
 
-local SUBJECT_PATTERNS = { n = "^%d+%^([^%^]*)", o = "^%d+%^([^%^]*)", q = "^%d+%^%-?%d+%^(.*)$" }
+local SUBJECT_PATTERNS = { n = "^%d+%^([^%^]*)", o = "^%d+%^([^%^]*)", q = "^%d+%^%-?%d+%^([^%^]*)" }
 
 local WAY_KEYS = { n = "aicnpc:", o = "aicobj:", d = "aicdgn:", q = "quest:" }
 
@@ -556,16 +578,27 @@ local function WaypointSubject(block, link)
     return rest:match("|H[^|]*|h%[(.-)%]|h") or ""
 end
 
--- The lines a link's tooltip gets for what a click does: how far the thing is and where (when the
--- server sent that with the row), "Click for a waypoint", "Alt-click to travel there". Returns the
--- text of the first line added, or nil.
+-- The lines a link's tooltip gets from us: the level a quest is taken from and how far the player is
+-- with it, then what a click does: how far the thing is and where (when the server sent that with the
+-- row), "Click for a waypoint", "Alt-click to travel there". Returns the text of the first line added,
+-- or nil.
 local function AddClickLines(link, travel)
     local first
     local function add(text, r, g, b)
         GameTooltip:AddLine(text, r, g, b)
         first = first or text
     end
-    local wayKind, _, way = WayFor(link)
+    local wayKind, wayId, way = WayFor(link)
+    local quest = wayKind == "quest" and questInfo[wayId]
+    if quest then
+        if (tonumber(quest.required) or 0) > 1 then
+            add("Requires level " .. quest.required, 1, 1, 1)
+        end
+        local status = QUEST_STATUS_LINES[quest.status or ""]
+        if status then
+            add(unpack(status))
+        end
+    end
     if way then
         local yards, direction = way.distance:match("^(%d+) yd ?(.*)$")
         if yards then
@@ -720,6 +753,10 @@ local function OnLinkEnter(self, link)
         end
         if info.level ~= "" then
             GameTooltip:AddLine("Level " .. info.level, 1, 0.82, 0)
+        end
+        local reaction = REACTION_LINES[info.reaction or ""]
+        if reaction then
+            GameTooltip:AddLine(unpack(reaction))
         end
         if info.location ~= "" then
             GameTooltip:AddLine(info.location, 0.4, 0.8, 1, true)
@@ -1040,6 +1077,16 @@ local function SetStatus(text)
     DrawStatus()
 end
 
+-- Where the question stands in the server's queue: 1 is the next to be answered. 0 comes once it is being answered,
+-- and only to a question that was told a place before.
+local function ShowQueuePlace(place)
+    if place > 0 then
+        SetStatus("The companion is busy. Your question is number " .. place .. " in line")
+    else
+        SetStatus("Thinking")
+    end
+end
+
 -- Called every frame while the panel is shown.
 local function AnimateStatus()
     if not statusEntry or GetTime() - statusTick < 0.4 then
@@ -1098,7 +1145,15 @@ local function RetractAnswer()
     end
     state.entries = kept
     current = nil
-    Relayout()
+    -- What the text taken back left open: its last link and waypoint belong to nothing that comes after.
+    lineSubject = nil
+    pendingWay, trimNext, lastWayKey = nil, nil, nil
+    if statusEntry then
+        Relayout()
+    else
+        -- The call that wrote it broke off and is made again: an empty panel would look like the end.
+        SetStatus("Thinking")
+    end
 end
 
 local function ToolCalled(description)
@@ -1303,7 +1358,18 @@ local function OnServerMessage(message)
             state.dividerChecked = true
             local last = state.entries[#state.entries]
             local alreadyMarked = last and last.prefix and last.prefix:find(SESSION_DIVIDER, 1, true)
-            if not rest:find("~history", 1, true) and not alreadyMarked then
+            local remembered = rest:find("~history", 1, true)
+            if not remembered then
+                -- What the links of an earlier session said of the player: it may be out of date, or of another
+                -- character of this account, which shares the saved transcript.
+                for _, info in pairs(npcInfo) do
+                    info.reaction = nil
+                end
+                for _, info in pairs(questInfo) do
+                    info.status = nil
+                end
+            end
+            if not remembered and not alreadyMarked then
                 Note(SESSION_DIVIDER)
             end
         end
@@ -1344,7 +1410,12 @@ local function OnServerMessage(message)
         ToolCalled(Decode(body))
     elseif verb == "K" then
         -- The server is still working on the question (a slow model call, a retry, the second answer):
-        -- the time of this message, set above, is all it carries, and it keeps the timeout from firing.
+        -- the time of this message, set above, keeps the timeout from firing. A server that has a queue says behind
+        -- the id where the question stands in it; one before that says nothing there.
+        local place = tonumber(body)
+        if place then
+            ShowQueuePlace(place)
+        end
     elseif verb == "END" then
         FlushLooseWaypoint()
         FinishAnswer()
@@ -1859,8 +1930,11 @@ local function CreateUI()
             if state.ready then
                 SendRaw("CANCEL~" .. state.activeId)
             end
+            local begun = current ~= nil
             FinishAnswer()
-            if state.ready then
+            if begun then
+                Note("The answer broke off here: no response from the server.", COLOR_ERROR)
+            elseif state.ready then
                 Note("No response from the server.", COLOR_ERROR)
             else
                 Note("The server does not have the AI companion module loaded.", COLOR_ERROR)
@@ -1913,6 +1987,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             placeNames = db.placeNames or placeNames
             wayInfo = db.wayInfo or wayInfo
             objectInfo = db.objectInfo or objectInfo
+            questInfo = db.questInfo or questInfo
             state.restoredEntries = #db.transcript > 0
             for _, saved in ipairs(db.transcript) do
                 local entry = { prefix = saved.prefix, text = saved.text, continued = saved.continued,
@@ -1936,7 +2011,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         SendRaw("HELLO~" .. PROTOCOL)
     elseif event == "PLAYER_LOGOUT" then
         db.transcript, db.npcInfo, db.dungeonInfo, db.memberInfo, db.placeNames = nil, nil, nil, nil, nil
-        db.objectInfo, db.wayInfo = nil, nil
+        db.objectInfo, db.wayInfo, db.questInfo = nil, nil, nil
         if db.keepTranscript then
             db.transcript = {}
             for _, entry in ipairs(state.entries) do
@@ -1948,7 +2023,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
             db.memberInfo, db.placeNames, db.objectInfo = memberInfo, placeNames, objectInfo
-            db.wayInfo = wayInfo
+            db.wayInfo, db.questInfo = wayInfo, questInfo
             -- And the place in it.
             db.atEnd = stickToEnd
             db.scrollOffset = (frame and frame:IsShown()) and scroll:GetVerticalScroll() or restoreOffset

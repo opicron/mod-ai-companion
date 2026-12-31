@@ -265,9 +265,11 @@ NameAny FindAny(std::span<NameIndex const* const> kinds, std::string_view query,
 //   that stand nowhere in the question (Great Purple Elekk for "purple elekk"), not even typed wrong, cut short or as
 //   a number ("gret purple elekk", "deadly poison 9").
 // Two names are often as near as that and different things (a recipe and what it makes): of the second kind only a
-// name of whose things one is `alike` one of the name given is taken.
+// name of whose things one is `alike` one of the name given is taken. With `longer`, a name given that is one and
+// stands in the question gives way too, to a longer name there that holds it: Razor Hill of a question about Razor
+// Hill Barracks, which is a place of its own.
 std::string NameAsked(NameIndex const& names, std::string_view question, std::string_view given,
-    std::function<bool(std::uint32_t given, std::uint32_t asked)> const& alike);
+    std::function<bool(std::uint32_t given, std::uint32_t asked)> const& alike, bool longer = false);
 
 // Runs the built-in checks of the functions above, in the manner of RunSelfTests. Returns one line per failure;
 // `passed` receives the number of checks that held.

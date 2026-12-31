@@ -24,6 +24,7 @@ struct Config
     uint32_t    thinkingTokens = 1500;
     bool        primeCache = false; // send the unchanging start of the request on its own before a question
     uint32_t    primeIdleSeconds = 0; // send it once when no question followed an answer for so long; 0: never
+    uint32_t    cacheBlockTokens = 0; // the model server's cache block, for the filler (FillerTokens); 0: no filler
     uint32_t    workers = 2;
     uint32_t    maxQueue = 8;
     uint32_t    flushIntervalMs = 200;
@@ -39,6 +40,7 @@ struct Config
     std::string compactTools; // experiment: compact tools that stand in for several lookups ("me,route")
     bool        shortDefinitions = false; // the lookups offered with their short descriptions (ToolDefinitionsFor)
     bool        compose = true; // a complete rows answer is put together by the composer (AICompanionCompose.h)
+    bool        streamRows = false; // a rows answer goes out while the model writes it (RowStream), style "rows-stream"
     std::string evalFile;
     bool        evalAlsoModel = false; // a console question answered with rows gets a model-written answer as well
     bool        travelEnabled = false;

@@ -17,7 +17,8 @@
 //   GO~<kind>~<id>                        NOTE~<escaped text>
 //   GO~zonexy~<zone>~<x>~<y>
 //                                         T~<id>~<tool name> <arguments>
-//                                         K~<id>
+//                                         K~<id>[~<place>]
+//                                         X~<id>
 //
 // GO asks to be taken to a link's target (kind npc, quest, dungeon or object), or to
 // a point on a zone map (zone = area id or English name, x and y = map
@@ -31,7 +32,12 @@
 //
 // K is a keepalive, sent about every 15 s while a question is open, so a slow
 // answer is not given up on. Any message with the question's id counts as one,
-// so an addon that does not know K still waits.
+// so an addon that does not know K still waits. While the question waits for a free worker,
+// one more goes out whenever its place in the queue changes: 1 is the next to be taken, 0 says
+// that it is being answered now. A K without a place says nothing about it.
+//
+// X takes back all text of the answer sent so far: the model said it before a lookup, or
+// its call failed and is made again. The answer starts anew with the next D.
 //
 // Text in D messages is escaped so a message never contains a raw newline:
 // backslash -> "\\", newline -> "\n". Carriage returns and other control
@@ -41,8 +47,11 @@
 // own sequences that the model cannot forge. Links use them, with fields
 // separated by '^':
 //   \Li<entry>^<quality>^<name>\E                        item
-//   \Lq<id>^<level>^<title>\E                            quest
-//   \Ln<entry>^<name>^<subname>^<levels>^<location>\E    NPC
+//   \Lq<id>^<level>^<title>[^<required level>^<status>]\E   quest; the level it is taken from and how far the
+//                                                        player is with it (active, ready, failed, done; empty:
+//                                                        none of these) from protocol 5
+//   \Ln<entry>^<name>^<subname>^<levels>^<location>[^<reaction>]\E   NPC; how it stands to the player (hostile,
+//                                                        unfriendly, neutral, friendly) from protocol 5
 //   \Ld<id>^<name>^<type>^<entrance>[^<levels>]\E        dungeon or raid; levels ("18-25", the Dungeon
 //                                                        Finder's) from protocol 4
 //   \Lo<entry>^<name>^<location>[^<skill>]\E             game object (altar, chest, ...); skill ("Mining 175",
@@ -66,8 +75,9 @@ namespace AICompanion
 {
 constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
-// 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links
-constexpr unsigned         ProtocolVersion = 4;
+// 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links;
+// 5: what NPC and quest links say of the player who asked, as it is when the link is sent
+constexpr unsigned         ProtocolVersion = 5;
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

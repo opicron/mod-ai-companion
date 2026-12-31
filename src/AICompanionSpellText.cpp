@@ -1662,4 +1662,50 @@ std::string SpellAuraText(uint32 spellId)
 {
     return Render(spellId, true);
 }
+
+std::string WithoutUnknown(std::string text)
+{
+    constexpr std::size_t None = std::string::npos;
+    constexpr std::string_view Units[] = { "sec", "min", "hour", "yard", "yd" };
+    for (std::size_t at = text.find(NotComputed); at != None; at = text.find(NotComputed, at))
+    {
+        // The two ends of a range ("X-X", "X to X") are one value.
+        std::size_t end = at + NotComputed.size();
+        if (std::size_t const second = text.find(NotComputed, end); second != None && second - end <= 4)
+            end = second + NotComputed.size();
+
+        // "... per combo point: 1 point : X damage 2 points: ...": such a list closes its text and says nothing now.
+        std::size_t const before = at ? text.find_last_not_of(' ', at - 1) : None;
+        std::size_t const head = before != None && before && text[before] == ':'
+            ? text.find_last_of(".:", before - 1) : None;
+        if (head != None)
+            return text.substr(0, head) + ".";
+
+        if (At(text, end) == '%')
+            ++end;
+
+        std::string_view const rest = std::string_view(text).substr(end);
+        bool const counts = At(rest, 0) == ' ' && IsLetter(At(rest, 1)); // "X Fire damage"
+        std::size_t const space = at > 1 ? text.rfind(' ', at - 2) : None;
+        std::size_t const word = space == None ? 0 : space + 1; // the one in front of the value
+        if (counts && std::any_of(std::begin(Units), std::end(Units),
+                [&rest](std::string_view unit) { return rest.substr(1).starts_with(unit); }))
+            text.replace(at, end - at, "?"); // "every sec" would be a wrong number
+        else if (rest.starts_with(" (") || rest.starts_with(" of "))
+            text.replace(at, end - at, "part"); // "plus an additional part (based on weapon damage)"
+        else if (counts && std::string_view(text).substr(word, at - word) != "by ")
+            text.erase(at, end + 1 - at);
+        else
+        {
+            // Nothing is left for the word in front to lead to: "increases your energy by X.", "plus ammo, plus X."
+            at = word ? word - 1 : 0;
+            if (at && text[at - 1] == ',')
+                --at;
+
+            text.erase(at, end - at);
+        }
+    }
+
+    return text;
+}
 }

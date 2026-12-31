@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <initializer_list>
 #include <nlohmann/json.hpp>
 
@@ -298,6 +299,61 @@ void PrimerGate::Sent(bool worked)
 {
     _sending = false;
     _worked = worked;
+}
+
+std::size_t FillerTokens(PromptShape const& last, PromptShape const& next, std::size_t block)
+{
+    // A block with fewer tokens than this behind it, the marks a chat template closes the question with, is not found
+    // again by a later request (measured: never with four or fewer, always with five).
+    constexpr double TurnTokens = 5.0;
+    // Tokens are counted from bytes here, by the rate of the whole request: a block that ends this close to the
+    // first difference may be past it.
+    constexpr double Doubt = 8.0;
+    // Room for a question so many bytes longer than this one.
+    constexpr double SpareBytes = 160.0;
+
+    std::size_t const bytes = last.StartBytes + last.Rest.size();
+    if (!block || !bytes || last.Tokens <= last.Filler + TurnTokens)
+        return 0;
+
+    double const size = static_cast<double>(block);
+    double const perByte = static_cast<double>(last.Tokens - last.Filler) / static_cast<double>(bytes);
+    double const end = last.Tokens - TurnTokens;
+    std::size_t const same = static_cast<std::size_t>(
+        std::mismatch(last.Rest.begin(), last.Rest.end(), next.Rest.begin(), next.Rest.end()).first
+        - last.Rest.begin());
+    if (last.Start == next.Start && last.StartBytes == next.StartBytes
+        && std::floor(end / size) * size + Doubt <= end - perByte * static_cast<double>(last.Rest.size() - same))
+        return last.Filler;
+
+    // Where the changing lines of the new request would begin inside a block with the filler as it was, and between
+    // which two places they have to: a little behind the start of the block, for the doubt in the count, and far
+    // enough from its end for the lines and the question.
+    double at = std::fmod(end - perByte * static_cast<double>(last.Rest.size())
+        + perByte * (static_cast<double>(next.StartBytes) - static_cast<double>(last.StartBytes)), size);
+    if (at < 0.0)
+        at += size;
+
+    double const low = size / 16.0;
+    double const high = std::max(low,
+        size - low - perByte * (static_cast<double>(next.Rest.size()) + SpareBytes));
+    if (at >= low && at <= high)
+        return last.Filler;
+
+    double const moved = static_cast<double>(last.Filler) + size + (low + high) / 2.0 - at;
+    return static_cast<std::size_t>(std::lround(moved)) % block;
+}
+
+std::string FillerLine(std::size_t tokens)
+{
+    if (!tokens)
+        return {};
+
+    std::string line = "=";
+    for (std::size_t i = 1; i < tokens; ++i)
+        line += " =";
+
+    return line + "\n";
 }
 
 std::string ArgumentProblem(nlohmann::json const& parameters, nlohmann::json const& arguments)
@@ -2271,10 +2327,13 @@ void RowBook::NoteReadFirst(std::size_t entries)
         _lookups[_openLookup - 1].ReadFirst = entries;
 }
 
-void RowBook::NoteOffer()
+void RowBook::NoteOffer(bool names)
 {
-    if (_openLookup)
-        _lookups[_openLookup - 1].Offer = true;
+    if (!_openLookup)
+        return;
+
+    _lookups[_openLookup - 1].Offer = true;
+    _lookups[_openLookup - 1].Names = names;
 }
 
 std::string RowBook::EndLookup(std::string result, bool usable)
@@ -2778,6 +2837,9 @@ nlohmann::json RowBook::Meta() const
 
         if (lookup.Offer)
             lookups.back()["offer"] = true;
+
+        if (lookup.Names)
+            lookups.back()["names"] = true;
     }
 
     nlohmann::json lists = nlohmann::json::array();
@@ -2908,6 +2970,7 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
                 lookup.ReadFirst = number(entry, "read_first");
 
             lookup.Offer = flag(entry, "offer", false);
+            lookup.Names = flag(entry, "names", false);
 
             if (nlohmann::json const* const counts = field(entry, "adopted"))
             {
@@ -3469,12 +3532,12 @@ std::string UnlabelPlaces(std::string_view text)
             out.append(text.substr(i, close + 2 - i));
         else if (body.size() > colon + 1 && body[colon + 1] == '>')
         {
-            // A waypoint, "loc:440:51.2:28.7:>193 yd SW;Gadgetzan": the distance as plain words,
-            // and the place after it when it has a map position.
+            // A waypoint, "loc:440:51.2:28.7:>193 yd SW;Gadgetzan": the plain place link, or the place's name when it
+            // has no map position. How far off it is belongs in a tooltip alone, which such an addon has not.
             std::string_view const rest = body.substr(colon + 2);
-            out += "[[dim:" + std::string(Trimmed(rest.substr(0, rest.find(';')))) + "]]";
-            if (body.substr(0, colon).find(":0:0") == std::string_view::npos)
-                out += "  [[" + std::string(body.substr(0, colon)) + "]]";
+            out += body.substr(0, colon).find(":0:0") == std::string_view::npos
+                ? "[[" + std::string(body.substr(0, colon)) + "]]"
+                : "[[dim:" + std::string(Trimmed(rest.substr(rest.find(';') + 1))) + "]]";
         }
         else
             out += "[[dim:" + std::string(Trimmed(body.substr(colon + 1))) + "]]  [["
@@ -3651,46 +3714,70 @@ std::string NamedPlaces(std::string const& row)
     return out;
 }
 
-// How a result KeepTopRows cut is given to a model that writes the whole answer itself.
+// How a result with cut lists is given to a model that writes the whole answer itself.
 struct ListRead
 {
-    bool                  Single = false;    // the result is one list, not sections
-    bool                  Nearest = false;   // it holds the nearest few of many (RowBook::NoteNearest)
-    bool                  PicksOnly = false; // no list of it is given further than its last entry with a row
-    std::set<std::size_t> Unread;            // where the lines begin that are left out
-    std::size_t           UnreadEntries = 0; // how many of those are entries
-    std::size_t           Plain = 0;         // the entries without a row that a list cut so holds all the same
+    std::set<std::size_t>              Unread; // where the lines begin that are left out
+    std::map<std::size_t, std::string> Counts; // the server's word under a cut list, by where the line behind it begins
 };
 
-// The most entries a cut list, or a section of a result, may have for the model to read those without a row too. In
-// 475 recorded answers the lists of up to 21 (flight points, the quests of a zone, the herbs and ores of one) were
-// retold well; of 26 to 46 creatures or quests every one was given a line, and no such answer was good.
-constexpr std::size_t MaxWholeListRead = 24;
-
 std::size_t ThingIdLength(std::string_view text, std::size_t at);
-bool HoldsName(std::string_view text, std::vector<std::string> const& linked, std::string const& name,
-    std::string_view results = {});
+bool HoldsName(std::string_view text, std::string const& name);
 
-// `named`: whether the question names something a line links. Such an entry is read, however far down it stands.
+// How many entries of a list that model does not read: the answer says it, the server adds nothing to that answer.
+std::string NotListed(std::size_t left)
+{
+    return left ? " " + std::to_string(left) + (left == 1 ? " more is" : " more are") + " not listed here."
+                : std::string();
+}
+
+// The server's word under a list or section of which that model reads the first `above` entries only. `total` is how
+// many entries the server counted, 0 when it kept no count. Of the nearest few of many no number is given.
+std::string CutCount(std::size_t above, std::size_t total, bool nearest)
+{
+    std::string const read = std::to_string(above) + " above are the ";
+    if (nearest)
+        return "(The " + read + "nearest and the answer: say nothing of how many more there are.)";
+
+    std::string const picks = read + "server's picks for the player and all that the answer lists.";
+    if (!total)
+        return "(The " + picks + " The others rank lower: write no number of them.)";
+
+    return "(Counted by the server: " + std::to_string(total) + " entries in this list; the " + picks
+        + NotListed(total - std::min(above, total)) + ")";
+}
+
+// What is read of a list or section the lookup cut, however short it is: its entries with a row. Given the others too,
+// the model retold them all, one a line (21 flight points, 35 factions). `named`: whether the question names the thing
+// of a line. Such an entry is read, however far down it stands.
 ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bool(std::string_view line)> const& named)
 {
     ListRead read;
-    std::size_t const note = result.find(CutNote);
-    if (note == std::string_view::npos)
+    // A list that says it is the whole answer, or was asked for whole, is read whole.
+    if (SaysWhole(result))
         return read;
+
+    // The list ends at the note of KeepTopRows. Without one the lookup may have cut it itself (the reputations).
+    std::size_t const note = result.find(CutNote);
+    bool const cutHere = note != std::string_view::npos;
+    std::size_t const stop = cutHere ? result.rfind('\n', note) + 1 : result.size();
+    bool const ranked = cutHere
+        && result.substr(note, result.find('\n', note) - note).find("they rank lower") != std::string_view::npos;
 
     struct Section
     {
-        std::vector<std::size_t> Picks;  // the rows of its entries
-        std::vector<std::size_t> Behind; // where the lines of the entries behind the last of those begin
+        std::vector<std::size_t> Picks;      // the rows of its entries
+        std::size_t              Named = 0;  // how many of those the question names
+        std::vector<std::size_t> Behind;     // where the lines of the entries behind the last of those begin
+        std::size_t              End = 0;    // where the line behind it begins
+        std::size_t              Lists = 0;  // how many lists of it the server counted
+        std::size_t              Hidden = 0; // the entries those have beyond the ones with a row
     };
     std::vector<Section> sections(1);
     std::vector<std::size_t> entries; // where each entry of the result begins
-    bool const ranked = result.substr(note, result.find('\n', note) - note).find("they rank lower")
-        != std::string_view::npos;
     auto const lineAt = [result](std::size_t start)
         { return result.substr(start, std::min(result.find('\n', start), result.size()) - start); };
-    for (std::size_t start = 0; start < note; start += lineAt(start).size() + 1)
+    for (std::size_t start = 0; start < stop; start += lineAt(start).size() + 1)
     {
         std::string_view const line = Trimmed(lineAt(start));
         std::size_t const tag = line.rfind(RowTag);
@@ -3700,12 +3787,16 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
             && ReadHandle(line.substr(tag + RowTag.size()), number, length))
         {
             sections.back().Picks.push_back(number);
+            sections.back().Named += named && named(line) ? 1 : 0;
             sections.back().Behind.clear();
             entries.push_back(start);
         }
         // Sections as KeepTopRows reads them. It ranks one list only, whatever headings stand in that.
         else if (!ranked && tag == std::string_view::npos && line.ends_with(':'))
+        {
+            sections.back().End = start;
             sections.emplace_back();
+        }
         else if (StartsWith(line, "- "))
         {
             sections.back().Behind.push_back(start);
@@ -3713,102 +3804,74 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
         }
     }
 
-    auto const first = std::find_if(sections.begin(), sections.end(),
-        [](Section const& section) { return !section.Picks.empty(); });
-    if (first == sections.end())
-        return read;
-
-    // What the server counted of a section: the lists it noted, and the entries those hide.
-    auto const countOf = [&rows](Section const& section, std::size_t& lists)
+    sections.back().End = stop;
+    std::erase_if(sections, [](Section const& section) { return section.Picks.empty(); });
+    bool counted = false;
+    for (Section& section : sections)
     {
-        std::size_t hidden = 0;
         for (RowBook::Cut const& cut : rows.Cuts())
             if (std::find_first_of(cut.Kept.begin(), cut.Kept.end(), section.Picks.begin(), section.Picks.end())
                 != cut.Kept.end())
             {
-                ++lists;
-                hidden += cut.Hidden;
+                ++section.Lists;
+                section.Hidden += cut.Hidden;
             }
 
-        return hidden;
-    };
-    std::size_t lists = 0;
-    countOf(*first, lists);
-    std::size_t const number = rows.LookupOf(first->Picks.front());
-    RowBook::Lookup const* const lookup = number && number <= rows.Lookups().size() ? &rows.Lookups()[number - 1]
-                                                                                   : nullptr;
-    read.Single = lists <= 1 && ranked;
-    read.Nearest = read.Single && lookup && lookup->Nearest;
-    // A list that says it is the whole answer, or was asked for whole, is read whole.
-    if (SaysWhole(result) || (ranked && !read.Single))
-        return read;
-
-    bool const inTurn = lookup && lookup->ReadFirst;
-    // Behind here a list in turn is read by its rows.
-    std::size_t const later = !inTurn ? 0 : *lookup->ReadFirst < entries.size() ? entries[*lookup->ReadFirst] : note;
-    bool cut = false;
-    bool whole = false; // a list that goes on behind its picks is given whole
-    for (Section const& section : sections)
-    {
-        std::size_t noted = 0;
-        std::size_t const size = section.Picks.size() + std::max(countOf(section, noted), section.Behind.size());
-        if (section.Picks.empty() || (!read.Nearest && !inTurn && size <= MaxWholeListRead))
-        {
-            whole = whole || !section.Behind.empty();
-            continue;
-        }
-
-        cut = true;
-        // The entries the question names. When those make a long list again, it names what the list is about (the
-        // worn item every line is compared with), and no entry of it.
-        std::set<std::size_t> asked;
-        for (std::size_t const start : section.Behind)
-            if (!read.Nearest && named && named(lineAt(start)))
-                asked.insert(start);
-
-        if (section.Picks.size() + asked.size() > MaxWholeListRead)
-            asked.clear();
-
-        for (std::size_t const start : section.Behind)
-            if (start < later || asked.contains(start))
-                ++read.Plain;
-            else
-            {
-                read.Unread.insert(start);
-                // (The line that says how many the lookup did not write is no entry.)
-                read.UnreadEntries += StartsWith(Trimmed(lineAt(start)), "- (") ? 0 : 1;
-            }
+        counted = counted || section.Lists;
     }
 
-    read.PicksOnly = cut && !whole;
+    // Two counted lists under one ranking: which of them an entry is of is not said.
+    if (sections.empty() || (ranked && sections.front().Lists > 1))
+        return read;
+
+    std::size_t const number = rows.LookupOf(sections.front().Picks.front());
+    RowBook::Lookup const* const lookup = number && number <= rows.Lookups().size() ? &rows.Lookups()[number - 1]
+                                                                                   : nullptr;
+    // Up to here a list in turn is read whole.
+    std::size_t const later = !lookup || !lookup->ReadFirst ? 0
+        : *lookup->ReadFirst < entries.size() ? entries[*lookup->ReadFirst] : stop;
+    for (Section const& section : sections)
+    {
+        // Entries without a row where the server counted none left out are no part of a cut list. (Of a result it kept
+        // no count of at all, one of mixed kinds, KeepTopRows says that it cut it.)
+        if (!section.Hidden && (counted || !cutHere || section.Behind.empty()))
+            continue;
+
+        // The lookup's own line under the entries says how many it did not write.
+        if (!cutHere && std::any_of(section.Behind.begin(), section.Behind.end(),
+                [&lineAt](std::size_t start) { return UnlistedOn(lineAt(start)) != 0; }))
+            continue;
+
+        // The entries the question names. When those are all the picks, or more than there are picks, it names what the
+        // list is about (the worn item every line is compared with), and no entry of it.
+        std::set<std::size_t> asked;
+        for (std::size_t const start : section.Behind)
+            if (named && section.Named < section.Picks.size() && named(lineAt(start)))
+                asked.insert(start);
+
+        if (asked.size() > section.Picks.size())
+            asked.clear();
+
+        std::size_t above = section.Picks.size();
+        for (std::size_t const start : section.Behind)
+            if (start < later || asked.contains(start))
+                ++above;
+            else
+                read.Unread.insert(start);
+
+        read.Counts.emplace(section.End, CutCount(above, section.Hidden ? section.Picks.size() + section.Hidden : 0,
+            lookup && lookup->Nearest));
+    }
+
     return read;
 }
 
-// The note KeepTopRows writes under a list it cut, for a reader that sees no codes: the server's count of the
-// entries. `picked` is how many entries of the result have a row, and so open with the row's words. `counted` is
-// how many more the server counts behind those, the number a row answer shows as "(N more not shown)": a lookup
-// that wrote only the first of its entries counts more of them than its text has lines. 0 when the server kept
-// no count: the lines are counted then. Of one list only the count that is true of all of it is given, never what
-// a part of it comes to: the model passed the parts on ("34 more", with 58 left). How many an answer leaves out the
-// server writes itself (CountLists).
-std::string CountNote(std::string const& note, std::size_t picked, std::size_t counted, ListRead const& read)
+// The note KeepTopRows writes under a list it cut, for that model where it reads the list whole all the same: the
+// server's count of the entries. `picked` is how many entries of the result have a row, and so open with the row's
+// words. `counted` is how many more the server counts behind those; 0 when it kept no count: the lines are counted
+// then. How many of them are plain lines is not said: the model passed the parts on ("34 more", with 58 left).
+std::string CountNote(std::string const& note, std::size_t picked, std::size_t counted)
 {
-    if (read.Nearest)
-        return "(The " + std::to_string(picked) + " above are the nearest and the answer: say nothing of how many more "
-               "there are.)";
-
-    std::string const total = "(Counted by the server: " + std::to_string(picked + counted) + " entries in all; ";
-    std::string const rest = " How many more there are than you give, the server writes under your answer: do not "
-                             "write that number.)";
-    if (read.PicksOnly)
-        return (counted ? total + "the " : std::string("(The ")) + std::to_string(picked + read.Plain)
-            + " above are the server's picks for the player and all that the answer lists."
-            + (counted ? rest : std::string(" The others rank lower: write no number of them.)"));
-
-    if (read.Single && counted)
-        return total + std::to_string(picked) + " of them open with the server's line for the player, the others are "
-            "plain lines, which rank lower." + rest;
-
     auto const numberBefore = [&note](std::size_t end)
     {
         std::size_t number = 0;
@@ -3823,17 +3886,13 @@ std::string CountNote(std::string const& note, std::size_t picked, std::size_t c
     };
 
     std::size_t const plainLines = numberBefore(note.find(CutNote));
-    std::size_t const given = plainLines - std::min(plainLines, read.UnreadEntries);
     std::size_t const unlisted = note.find(UnlistedNote) == std::string::npos ? 0
                                                                               : numberBefore(note.find(UnlistedNote));
     std::size_t const more = counted ? counted : plainLines + unlisted;
-    // A plain line past the count is an entry of another kind, which a lookup lists behind the ones it counts.
-    std::size_t const above = std::min(given, more);
-    return "(Counted by the server: " + std::to_string(picked + more) + " entries in all; "
-        + std::to_string(picked) + " of them open with the server's line for the player, " + std::to_string(above)
-        + " more are plain lines" + (note.find("they rank lower") != std::string::npos ? ", which rank lower" : "")
-        + (more > above ? ", and " + std::to_string(more - above) + " are not listed here" : std::string()) + "."
-        + (read.Unread.empty() ? std::string(")") : rest);
+    return "(Counted by the server: " + std::to_string(picked + more) + " entries in all; " + std::to_string(picked)
+        + " of them open with the server's line for the player, the others are plain lines"
+        + (note.find("they rank lower") != std::string::npos ? ", which rank lower." : ".")
+        + NotListed(more - std::min(plainLines, more)) + ")";
 }
 
 // The row of an entry in front of the entry's own line: "<the row in plain words>. Also: <the line>". The
@@ -3869,14 +3928,19 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
     std::function<std::string(std::string const& row)> const& plain, std::string_view question,
     LinkNameOf const& nameOf)
 {
-    // Whether the question holds the name of a thing that a line links: the game's names, no other word is read.
+    // Whether the question holds the name of a thing that a line links, or the name an entry without a link opens with
+    // (a faction): the game's names, no other word is read.
     std::string const asked = Lowered(question);
     auto const named = [&asked, &nameOf](std::string_view line)
     {
         std::string const linked = WrapBareIds(std::string(line));
+        if (std::size_t const colon = line.find(": "); linked.find("[[") == std::string::npos && StartsWith(line, "- ")
+            && colon != std::string_view::npos)
+            return HoldsName(asked, Lowered(line.substr(2, colon - 2)));
+
         for (std::size_t at = linked.find("[["); nameOf && at != std::string::npos; at = linked.find("[[", at + 2))
             if (std::size_t const length = ThingIdLength(linked, at + 2);
-                length && HoldsName(asked, {}, Lowered(nameOf(std::string_view(linked).substr(at + 2, length)))))
+                length && HoldsName(asked, Lowered(nameOf(std::string_view(linked).substr(at + 2, length)))))
                 return true;
 
         return false;
@@ -3898,10 +3962,14 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
         std::size_t const end = std::min(result.find('\n', start), result.size());
         std::string line(result.substr(start, end - start));
         bool const lineBreak = end < result.size();
-        // An entry behind the picks of a long list, or the line that says how many the lookup did not write.
+        if (auto const count = read.Counts.find(start); count != read.Counts.end())
+            out += count->second + "\n";
+
+        // An entry behind the picks of a cut list, or the line that says how many the lookup did not write.
         bool const unread = read.Unread.contains(start);
         start = end + 1;
-        if (unread)
+        // The note of KeepTopRows has been said list by list.
+        if (unread || (!read.Counts.empty() && line.find(CutNote) != std::string::npos))
             continue;
 
         // Beside the rows' words the note stays, as the server's count: the model then need not count entries.
@@ -3914,7 +3982,7 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
                     != cut.Kept.end())
                     counted += cut.Hidden;
 
-            out += CountNote(line, picked.size(), counted, read);
+            out += CountNote(line, picked.size(), counted);
             picked.clear();
             if (lineBreak)
                 out += '\n';
@@ -3970,6 +4038,10 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
                 tag += RowTag.size();
         }
 
+        // Nor does the server mark such an answer.
+        if (std::size_t const mark = line.find(MarkedByServer); mark != std::string::npos)
+            line.replace(mark, MarkedByServer.size(), MarkedByAnswer);
+
         // No row is shown in front of such an answer: the model has to say the no itself.
         if (std::size_t const no = line.find(SaysNoMark); no != std::string::npos)
             line.erase(no, SaysNoMark.size() + (line.compare(no + SaysNoMark.size(), 1, " ") == 0 ? 1 : 0));
@@ -3982,433 +4054,10 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
             out += '\n';
     }
 
-    return out;
-}
-
-namespace
-{
-// How long the unit of a distance is that starts at `at`, right behind the number: " yards" as a lookup's text has
-// it, " yd" as a row has it, and " away" behind either where the distance is said that way. 0 when none starts there.
-std::size_t YardsLength(std::string_view text, std::size_t at)
-{
-    constexpr std::string_view away = " away";
-    for (std::string_view const unit : { std::string_view(" yards"), std::string_view(" yd") })
-    {
-        std::size_t end = at + unit.size();
-        if (text.compare(at, unit.size(), unit) != 0 || (end < text.size() && IsWord(text[end])))
-            continue;
-
-        if (text.compare(end, away.size(), away) == 0
-            && (end + away.size() >= text.size() || !IsWord(text[end + away.size()])))
-            end += away.size();
-
-        return end - at;
-    }
-
-    return 0;
-}
-}
-
-std::string WithoutDistances(std::string_view text)
-{
-    constexpr std::string_view about = "about ";
-    std::string out;
-    for (std::size_t i = 0; i < text.size();)
-    {
-        // A marker stays as it is: what a place link carries is for the player's click, not for the model's words.
-        if (std::size_t const close = text.compare(i, 2, "[[") == 0 ? MarkerEnd(text, i) : std::string_view::npos;
-            close != std::string_view::npos)
-        {
-            out.append(text, i, close + 2 - i);
-            i = close + 2;
-            continue;
-        }
-
-        // A number is taken whole, so that its later digits are never read as a number of their own.
-        std::size_t digits = i;
-        while (digits < text.size() && IsDigit(text[digits]))
-            ++digits;
-
-        bool const ownWord = i == 0 || (!IsWord(text[i - 1]) && text[i - 1] != '.');
-        std::size_t const unit = digits > i && ownWord ? YardsLength(text, digits) : 0;
-        if (!unit)
-        {
-            std::size_t const end = std::max(digits, i + 1);
-            out.append(text, i, end - i);
-            i = end;
-            continue;
-        }
-
-        if (out.size() >= about.size() && out.compare(out.size() - about.size(), about.size(), about) == 0
-            && (out.size() == about.size() || !IsWord(out[out.size() - about.size() - 1])))
-            out.resize(out.size() - about.size());
-
-        i = digits + unit;
-        // Words follow in the same clause ("957 yards north-west of X"): they stay, the direction among them.
-        if (i + 1 < text.size() && text[i] == ' ' && IsWord(text[i + 1]))
-        {
-            ++i;
-            continue;
-        }
-
-        // The distance ended its clause (", 2706 yards away; the rest is on foot"): what joined it on goes too.
-        while (!out.empty() && out.back() == ' ')
-            out.pop_back();
-
-        if (!out.empty() && out.back() == ',')
-            out.pop_back();
-    }
+    if (auto const count = read.Counts.find(result.size()); count != read.Counts.end())
+        out += (out.empty() || out.back() == '\n' ? "" : "\n") + count->second + "\n";
 
     return out;
-}
-
-std::string DistancesInWords(std::string_view text, std::function<std::string(float yards)> const& words)
-{
-    constexpr std::string_view about = "about ";
-    constexpr std::array<std::string_view, 4> directions = { "north", "south", "east", "west" };
-    std::string out;
-    for (std::size_t i = 0; i < text.size();)
-    {
-        std::size_t const close = text.compare(i, 2, "[[") == 0 ? MarkerEnd(text, i) : std::string_view::npos;
-        std::size_t digits = i;
-        while (digits < text.size() && IsDigit(text[digits]))
-            ++digits;
-
-        // Taken whole where it is no distance, so that no part of it is read as one.
-        std::size_t end = close != std::string_view::npos ? close + 2 : std::max(digits, i + 1);
-        std::string said;
-        bool const approximate = std::string_view(out).ends_with(about);
-        if (std::size_t const unit = digits > i && digits - i < 7
-                && (approximate || std::string_view(out).ends_with(", ")) ? YardsLength(text, digits) : 0)
-        {
-            std::size_t const after = digits + unit;
-            bool const direction = std::any_of(directions.begin(), directions.end(), [&](std::string_view name)
-                { return after < text.size() && text[after] == ' ' && StartsWith(text.substr(after + 1), name); });
-            if (direction || text.substr(digits, unit).ends_with(" away"))
-            {
-                said = words(std::stof(std::string(text.substr(i, digits - i)))) + (direction ? " to the" : "");
-                end = after;
-            }
-        }
-
-        if (!said.empty() && approximate)
-            out.resize(out.size() - about.size());
-
-        out += said.empty() ? std::string(text.substr(i, end - i)) : said;
-        i = end;
-    }
-
-    return out;
-}
-
-namespace
-{
-// The words that go with a figure of how far off a thing is or of where it is on the map. They never say that there
-// is one (its shape does), only how much of the sentence goes with it and whether what is left is one.
-constexpr std::array<std::string_view, 16> DegreeWords = { "about", "around", "roughly", "approximately", "nearly",
-    "almost", "just", "only", "some", "over", "under", "another", "barely", "a mere", "less than", "more than" };
-constexpr std::array<std::string_view, 9> WayEnds = { " in a straight line", " as the crow flies", " on foot",
-    " from where you stand", " from where you are", " from you", " from here", " from there", " from it" };
-constexpr std::array<std::string_view, 10> StandWords = { "is", "are", "was", "stands", "lies", "sits", "located",
-    "found", "'s", "'re" };
-constexpr std::array<std::string_view, 8> PlaceWords = { " in ", " at ", " on ", " near ", " inside ", " outside ",
-    " behind ", " by " };
-constexpr std::array<std::string_view, 24> Directions = { "north-east", "north-west", "south-east", "south-west",
-    "northeast", "northwest", "southeast", "southwest", "north east", "north west", "south east", "south west",
-    "north", "south", "east", "west", "NE", "NW", "SE", "SW", "N", "S", "E", "W" };
-
-// The word of `words` that stands in front of `end` (behind a space, or an apostrophe of its own); 0: none, else its
-// length.
-template <std::size_t Count>
-std::size_t WordBefore(std::string_view text, std::size_t end, std::array<std::string_view, Count> const& words)
-{
-    std::string const before = Lowered(text.substr(0, end));
-    for (std::string_view const word : words)
-        if (std::string_view(before).ends_with(word)
-            && (before.size() == word.size() || word[0] == '\'' || !IsWord(before[before.size() - word.size() - 1])))
-            return word.size();
-
-    return 0;
-}
-
-// The direction that starts at `at`, as its length; 0: none.
-std::size_t DirectionLength(std::string_view text, std::size_t at)
-{
-    for (std::string_view const name : Directions)
-        if (at < text.size() && StartsWith(text.substr(at), name)
-            && (at + name.size() == text.size() || !IsWord(text[at + name.size()])))
-            return name.size();
-
-    return 0;
-}
-
-// Where a direction starts behind the unit that ends at `at` (" north", " to the north"); npos: none does.
-std::size_t DirectionBehind(std::string_view text, std::size_t at)
-{
-    for (std::string_view const joint : { std::string_view(" to the "), std::string_view(" ") })
-        if (text.compare(at, joint.size(), joint) == 0 && DirectionLength(text, at + joint.size()))
-            return at + joint.size();
-
-    return std::string_view::npos;
-}
-
-// A figure in a sentence: a number of yards with its unit and "away" behind it, or a point on the map ("40.9, 62.7").
-struct WayFigure
-{
-    std::size_t From = 0;
-    std::size_t To = 0;
-    bool        Point = false;
-};
-
-// Whether a text states `number` yards as how far off a thing is (`far`), or as another length: a spell's range.
-bool StatesYards(std::string_view text, std::string const& number, bool far)
-{
-    for (std::size_t at = text.find(number); at != std::string_view::npos; at = text.find(number, at + 1))
-    {
-        std::size_t const end = at + number.size();
-        std::size_t const unit = (at && (IsWord(text[at - 1]) || text[at - 1] == '.')) ? 0 : YardsLength(text, end);
-        if (unit && far == (text.substr(end, unit).ends_with(" away")
-            || DirectionBehind(text, end + unit) != std::string_view::npos))
-            return true;
-    }
-
-    return false;
-}
-
-// The next such figure from `at` on. With "away" or a direction behind it, it is none only where the lookups give the
-// number as another length alone; without, it is one only where they give it as a distance alone.
-bool NextWay(std::string_view text, std::size_t at, std::string_view given, WayFigure& way)
-{
-    auto const digits = [&text](std::size_t from)
-    {
-        while (from < text.size() && IsDigit(text[from]))
-            ++from;
-
-        return from;
-    };
-    // The end of a number with a decimal ("40.9"), as the points of a map are written; 0: none starts there.
-    auto const decimal = [&](std::size_t from) -> std::size_t
-    {
-        std::size_t const dot = digits(from);
-        std::size_t const end = dot < text.size() && text[dot] == '.' ? digits(dot + 1) : dot;
-        return dot > from && dot - from <= 3 && end > dot + 1 && (end == text.size() || !IsWord(text[end])) ? end : 0;
-    };
-    while (at < text.size())
-    {
-        std::size_t const close = text.compare(at, 2, "[[") == 0 ? MarkerEnd(text, at) : std::string_view::npos;
-        if (close != std::string_view::npos || !IsDigit(text[at]) || (at && (IsWord(text[at - 1])
-            || text[at - 1] == '.')))
-        {
-            at = close != std::string_view::npos ? close + 2 : std::max(digits(at), at + 1);
-            continue;
-        }
-
-        way.From = at;
-        std::size_t end = digits(at);
-        std::string number(text.substr(at, end - at));
-        // "6,000": the comma parts the thousands.
-        while (end < text.size() && text[end] == ',' && digits(end + 1) == end + 4)
-        {
-            number += text.substr(end + 1, 3);
-            end += 4;
-        }
-
-        std::size_t const unit = YardsLength(text, end);
-        way.Point = false;
-        way.To = end + unit;
-        if (unit)
-        {
-            bool const said = text.substr(end, unit).ends_with(" away")
-                || DirectionBehind(text, way.To) != std::string_view::npos
-                || text.compare(way.To, 6, " from ") == 0;
-            bool const far = StatesYards(given, number, true);
-            bool const length = StatesYards(given, number, false);
-            if (said ? far || !length : far && !length)
-                return true;
-        }
-        else if (std::size_t const first = decimal(at); first && text.compare(first, 1, ",") == 0)
-        {
-            // "1.5, 2.5 or 3 sec" has the shape as well: a point is one a place link of the lookups holds, or stands
-            // behind "at" or alone in brackets.
-            std::size_t const next = first + (text.compare(first, 2, ", ") == 0 ? 2 : 1);
-            way.To = decimal(next);
-            if (way.To)
-            {
-                std::string const point = ":" + std::string(text.substr(at, first - at)) + ":"
-                    + std::string(text.substr(next, way.To - next));
-                bool const alone = at && text[at - 1] == '(' && text.compare(way.To, 1, ")") == 0;
-                way.Point = alone || given.find(point) != std::string_view::npos
-                    || (at && WordBefore(text, at - 1, std::array<std::string_view, 1>{ "at" }));
-                if (way.Point)
-                    return true;
-            }
-        }
-
-        at = std::max(end, at + 1);
-    }
-
-    return false;
-}
-
-// Takes a figure out of a sentence, with the words that belong to it. False, and the sentence stays as it is, where the
-// rest would not read as one ("its middle is about 4011 yards away").
-bool CutWay(std::string& text, WayFigure const& way)
-{
-    std::size_t from = way.From;
-    while (from && text[from - 1] == ' ')
-    {
-        std::size_t const degree = WordBefore(text, from - 1, DegreeWords);
-        if (!degree)
-            break;
-
-        from -= degree + 1;
-    }
-
-    // "at 40.9, 62.7", "at (40.9, 62.7)", "at 366 yards": the word goes with the figure.
-    std::size_t to = way.To;
-    bool const boxed = way.Point && from && text[from - 1] == '(' && text.compare(to, 1, ")") == 0;
-    std::size_t const front = boxed ? from - 1 : from;
-    bool const pinned = front >= 3 && Lowered(text.substr(front - 3, 3)) == "at "
-        && (front == 3 || !IsWord(text[front - 4]));
-    if (pinned)
-    {
-        from = front - 3;
-        to += boxed ? 1 : 0;
-    }
-
-    // "957 yards north-west of [place]" stays the direction it is; any other goes with the figure.
-    std::size_t const direction = way.Point ? std::string::npos : DirectionBehind(text, to);
-    std::size_t const directed = direction == std::string::npos ? 0 : DirectionLength(text, direction);
-    bool const related = directed && text.compare(direction + directed, 4, " of ") == 0;
-    if (directed && !related)
-        to = direction + directed;
-
-    for (std::string_view const end : WayEnds)
-        if (!way.Point && !related && text.compare(to, end.size(), end) == 0
-            && (to + end.size() == text.size() || !IsWord(text[to + end.size()])))
-            to += end.size();
-
-    // What stands in front of it, and what behind.
-    std::string const before = text.substr(0, from);
-    std::string const behind = text.substr(to);
-    auto const opens = [&before](std::string_view with) { return std::string_view(before).ends_with(with); };
-    bool const start = before.empty();
-    bool const bracket = opens("(");
-    std::size_t const joint = opens(" - ") ? 3 : opens(" \xE2\x80\x94 ") || opens(" \xE2\x80\x93 ") ? 5
-        : opens(", ") || opens("; ") ? 2 : 0;
-    bool const stands = !start && before.back() == ' ' && WordBefore(before, before.size() - 1, StandWords);
-    // A name in front ("in [place] at 40.9, 62.7"); a word in lower case may need what follows it ("is located at").
-    char const last = before.size() > 1 && before.back() == ' ' ? before[before.size() - 2] : ' ';
-    std::size_t const word = last == ' ' ? 0 : before.find_last_of(' ', before.size() - 2) + 1;
-    bool const name = last == ']' || last == ')'
-        || (word && IsWord(last) && std::isupper(static_cast<unsigned char>(before[word])));
-    bool const ends = behind.empty() || std::string_view(".!?;,:)").find(behind.front()) != std::string_view::npos
-        || StartsWith(behind, " - ") || StartsWith(behind, " \xE2\x80") || StartsWith(behind, " [[loc:");
-    bool const place = std::any_of(PlaceWords.begin(), PlaceWords.end(), [&behind](std::string_view preposition)
-    {
-        if (!StartsWith(behind, preposition) || behind.size() <= preposition.size())
-            return false;
-
-        std::string_view const what = std::string_view(behind).substr(preposition.size());
-        return std::isupper(static_cast<unsigned char>(what[0])) || StartsWith(what, "[[") || StartsWith(what, "the ");
-    });
-    bool const joined = StartsWith(behind, " and ") || StartsWith(behind, " but ");
-
-    std::string out;
-    if (related)
-    {
-        if (!start && !bracket && !joint && !stands && !name)
-            return false;
-
-        out = before + text.substr(way.To + 1);
-    }
-    else if (place && (start || bracket || joint || stands || name))
-        out = before + behind.substr(1);
-    else if (stands && directed > 2 && (ends || joined))
-        out = before + "to the " + text.substr(direction, directed) + behind;
-    else if (stands)
-        return false;
-    else if (name || (pinned && !way.Point && !start && !bracket && !joint && (ends || joined)))
-        out = before.substr(0, before.size() - 1) + behind; // "[npc] is nearest at 366 yards."
-    else if (bracket && StartsWith(behind, ")") && before.size() > 1
-        && !WordBefore(before, before.size() - 2, StandWords))
-    {
-        out = before.substr(0, before.size() - 1);
-        while (!out.empty() && out.back() == ' ')
-            out.pop_back();
-
-        out += behind.substr(1);
-    }
-    else if ((bracket || start) && StartsWith(behind, ", "))
-        out = before + behind.substr(2);
-    else if (joint && (ends || joined))
-    {
-        out = before.substr(0, before.size() - joint);
-        // Between two commas behind the thing a sentence is about ("[npc], 45 yards east, offers"), both go.
-        std::size_t const clause = out.rfind("; ") == std::string::npos ? 0 : out.rfind("; ") + 2;
-        bool verb = false;
-        for (std::size_t at = clause; at <= out.size() && !verb; ++at)
-            verb = (at == out.size() || out[at] == ' ') && WordBefore(out, at, StandWords);
-
-        bool const both = !verb && StartsWith(behind, ", ") && behind.size() > 2
-            && std::islower(static_cast<unsigned char>(behind[2]));
-        out += behind.substr(both ? 1 : 0);
-    }
-    else
-        return false;
-
-    if (start && !out.empty())
-        out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
-
-    text = std::move(out);
-    return true;
-}
-}
-
-std::string WithoutWays(std::string_view line, std::string_view given,
-    std::function<bool(std::string const& sentence)> const& told)
-{
-    // Beside lookups that gave neither a place nor a way to one (a spell's) no figure is taken for one: "it needs a
-    // target at least 8 yards away".
-    if (!given.empty() && given.find("[[loc:") == std::string_view::npos
-        && given.find(" yards away") == std::string_view::npos)
-        return std::string(line);
-
-    std::string out;
-    bool changed = false;
-    for (std::size_t start = 0; start < line.size();)
-    {
-        // One sentence at a time; a full stop inside a link's marker ends none.
-        std::size_t end = start;
-        for (; end < line.size(); ++end)
-            if (std::size_t const close = line.compare(end, 2, "[[") == 0 ? MarkerEnd(line, end)
-                    : std::string_view::npos; close != std::string_view::npos)
-                end = close + 1;
-            else if ((line[end] == '.' || line[end] == '!' || line[end] == '?') && line.compare(end + 1, 1, " ") == 0)
-            {
-                ++end;
-                break;
-            }
-
-        std::string sentence(line.substr(start, end - start));
-        start = std::min(line.find_first_not_of(' ', end), line.size());
-        bool left = false; // it still states one
-        WayFigure way;
-        for (std::size_t at = 0; NextWay(sentence, at, given, way);)
-        {
-            bool const cut = CutWay(sentence, way);
-            changed = changed || cut;
-            left = left || !cut;
-            at = cut ? 0 : way.To;
-        }
-
-        if (left && told(sentence))
-            changed = true;
-        else
-            out += (out.empty() ? "" : " ") + sentence;
-    }
-
-    return changed ? out : std::string(line);
 }
 
 std::string CutAtLine(std::string text, std::size_t maxBytes)
@@ -4871,6 +4520,65 @@ std::string LinkListed(std::string_view text, std::map<std::string, std::string>
     return out;
 }
 
+void CollectTargets(std::string_view text, TargetSet& targets)
+{
+    for (std::string_view const kind : ThingKinds)
+        for (std::size_t at = text.find(kind); at != std::string_view::npos; at = text.find(kind, at + 1))
+            if (std::size_t const length = at && IsWord(text[at - 1]) ? 0 : ThingIdLength(text, at))
+                targets.emplace(text.substr(at, length));
+
+    for (std::size_t at = text.find("[[loc:"); at != std::string_view::npos; at = text.find("[[loc:", at + 2))
+    {
+        std::size_t const close = MarkerEnd(text, at);
+        PlaceMarker place;
+        if (close != std::string_view::npos && ReadPlace(text.substr(at + 2, close - at - 2), place))
+            targets.emplace(place.Spot);
+    }
+}
+
+std::string GivenLinks(std::string_view text, TargetSet const& given)
+{
+    // An id written without brackets is turned into a link later, so it counts here too.
+    std::string const marked = WrapBareIds(std::string(text));
+    std::string out;
+    for (std::size_t i = 0; i < marked.size();)
+    {
+        std::size_t const close = marked.compare(i, 2, "[[") == 0 ? MarkerEnd(marked, i) : std::string::npos;
+        if (close == std::string::npos)
+        {
+            out += marked[i++];
+            continue;
+        }
+
+        // As the link resolver reads it: any letter case, spaces around the parts.
+        std::string_view const body = std::string_view(marked).substr(i + 2, close - i - 2);
+        std::size_t const colon = std::min(body.find(':'), body.size());
+        std::string const kind = Lowered(Trimmed(body.substr(0, colon)));
+        std::string const written = kind + ":" + std::string(Trimmed(body.substr(std::min(colon + 1, body.size()))));
+        PlaceMarker place;
+        bool const isPlace = ReadPlace(written, place);
+        std::string_view const target = isPlace ? place.Spot
+                                                : std::string_view(written).substr(0, ThingIdLength(written, 0));
+        if (target.empty() || given.count(target))
+            out.append(marked, i, close + 2 - i);
+        else if (!isPlace)
+            out += kind + " " + std::string(target.substr(kind.size() + 1));
+        else if (!place.Label.empty())
+            out += place.Label;
+        else
+        {
+            // "loc:440:51.0:29.3" is "51.0, 29.3": the zone in it may be the part that is wrong.
+            std::size_t const y = target.rfind(':');
+            std::size_t const x = target.rfind(':', y - 1);
+            out += std::string(target.substr(x + 1, y - x - 1)) + ", " + std::string(target.substr(y + 1));
+        }
+
+        i = close + 2;
+    }
+
+    return out;
+}
+
 std::size_t OpenMarkerStart(std::string_view text)
 {
     for (std::size_t at = text.find("[["); at != std::string_view::npos;)
@@ -5028,54 +4736,6 @@ std::string LineTidier::Finish(std::size_t more)
     return dropped ? "(" + std::to_string(dropped) + " more not shown)\n" : std::string();
 }
 
-LineTidier::Start LineTidier::Starts(std::string_view begun) const
-{
-    std::string_view trimmed = Trimmed(begun);
-    if (trimmed.empty() || trimmed == "-" || trimmed == "*" || trimmed == "[")
-        return Start::Open;
-
-    // A bullet goes when a link follows it.
-    if (trimmed.size() > 2 && (trimmed[0] == '-' || trimmed[0] == '*') && trimmed[1] == ' ')
-    {
-        std::string_view const rest = Trimmed(trimmed.substr(2));
-        if (rest == "[")
-            return Start::Open;
-
-        if (StartsWith(rest, "[["))
-            trimmed = rest;
-    }
-
-    if (StartsWith(trimmed, "[["))
-    {
-        std::size_t const close = MarkerEnd(trimmed, 0);
-        if (close == std::string_view::npos && trimmed.size() <= MaxMarkerBytes)
-            return Start::Open;
-
-        // What stands behind the first link says whether the line is an entry (see Apply).
-        std::string_view const after = close == std::string_view::npos ? trimmed : Trimmed(trimmed.substr(close + 2));
-        if (after.empty() || after == "[")
-            return Start::Open;
-
-        if (close != std::string_view::npos && (after.front() == '-' || StartsWith(after, "[[")))
-        {
-            // An entry that opens with a place is known by its whole line.
-            if (StartsWith(trimmed, "[[loc:"))
-                return Start::Open;
-
-            if (std::find(_seen.begin(), _seen.end(), std::string(trimmed.substr(0, close + 2))) != _seen.end()
-                || _entries >= _max)
-                return Start::Dropped;
-        }
-    }
-
-    // The same line as the one before it is said once: open while this one may still become that line. And
-    // after an entry a sentence is set apart by a blank line, a row is not: which it is, the whole line says.
-    if ((!_lastLine.empty() && StartsWith(_lastLine, trimmed)) || (_lastRow && _blank == 0))
-        return Start::Open;
-
-    return Start::Shown;
-}
-
 namespace
 {
 // The numbers a text states, a thousands comma left out ("21,660" is 21660). A patch number ("3.3.5a") is none.
@@ -5202,162 +4862,7 @@ bool FromMemory(std::string_view answer, std::string_view given, std::string_vie
 
 namespace
 {
-// A list of the lookups an answer was written from, as far as it matters for how many of its entries are left out.
-struct CountedList
-{
-    std::vector<std::vector<std::string>> Entries;   // the links by which an answer names each
-    std::size_t                           Picks = 0; // how many of them, the first ones, have a row
-    std::size_t                           Total = 0; // 0: how many there are is not said (the nearest few)
-};
-
-// The links by which an answer names an entry: the entry's own, or for a line that does not open with one (a flight
-// point) the first in it and its place. None for a line without a link (a faction, a profession): that its name
-// stands in an answer does not tell that it is listed there.
-std::vector<std::string> EntryLinks(std::string_view line)
-{
-    line = Trimmed(line);
-    if (StartsWith(line, "- "))
-        line = Trimmed(line.substr(2));
-
-    std::vector<std::string> links;
-    if (std::size_t const own = ThingIdLength(line, 0))
-        return { "[[" + std::string(line.substr(0, own)) };
-
-    for (std::size_t at = 0; at < line.size() && links.empty(); ++at)
-        if (std::size_t const length = at && !IsWord(line[at - 1]) ? ThingIdLength(line, at) : 0)
-            links.push_back("[[" + std::string(line.substr(at, length)));
-
-    if (std::size_t const at = line.find("[[loc:"); at != std::string_view::npos)
-        if (std::size_t const close = MarkerEnd(line, at); close != std::string_view::npos)
-            links.push_back("[[" + std::string(LinkTarget(line.substr(at + 2, close - at - 2))));
-
-    return links;
-}
-
-// The lists of the lookups that hold more than the model was given rows for: the ones a lookup counted, each of its
-// sections by itself (herbs, ore), and the ones that are the nearest few of many.
-std::vector<CountedList> CountedLists(std::string_view results, RowBook const& rows)
-{
-    // By lookup and the first row of the list's cut, 0 for the nearest few: in the order the model read them.
-    std::map<std::pair<std::size_t, std::size_t>, CountedList> byCut;
-    std::string verdicts;
-    CountedList* open = nullptr;
-    for (std::size_t start = 0; start < results.size();)
-    {
-        std::size_t const end = std::min(results.find('\n', start), results.size());
-        std::string_view const line = Trimmed(results.substr(start, end - start));
-        start = end + 1;
-        std::size_t const tag = line.rfind(RowTag);
-        std::size_t number = 0;
-        std::size_t length = 0;
-        if (IsVerdictLine(line))
-        {
-            verdicts += WrapBareIds(std::string(line)) + "\n";
-            continue;
-        }
-
-        if (tag == std::string_view::npos || !ReadHandle(line.substr(tag + RowTag.size()), number, length))
-        {
-            // An entry without a row, as far as the count goes: behind it stand entries of another kind (the known
-            // flight points). The one a verdict names opens the list and is not counted in it.
-            if (open && StartsWith(line, "- ") && !StartsWith(line, "- (")
-                && (!open->Total || open->Entries.size() < open->Total))
-            {
-                std::vector<std::string> links = EntryLinks(line);
-                if (links.empty() || verdicts.find(links.front() + "]]") == std::string::npos)
-                    open->Entries.push_back(std::move(links));
-            }
-            else if (line.empty() || line.back() == ':')
-                open = nullptr;
-
-            continue;
-        }
-
-        std::size_t const lookup = rows.LookupOf(number);
-        bool const nearest = lookup && lookup <= rows.Lookups().size() && rows.Lookups()[lookup - 1].Nearest;
-        auto const cut = std::find_if(rows.Cuts().begin(), rows.Cuts().end(), [number](RowBook::Cut const& one)
-            { return one.Hidden && std::find(one.Kept.begin(), one.Kept.end(), number) != one.Kept.end(); });
-        // A list the lookup gave whole.
-        if (!nearest && cut == rows.Cuts().end())
-        {
-            open = nullptr;
-            continue;
-        }
-
-        open = &byCut[{ lookup, nearest ? 0 : cut->Kept.front() }];
-        open->Total = nearest ? 0 : cut->Kept.size() + cut->Hidden;
-        open->Entries.push_back(EntryLinks(line));
-        ++open->Picks;
-    }
-
-    // What two sections of a lookup both hold (an item that several bosses drop) does not tell which of them an
-    // answer shows: the sections of that lookup are counted as one list.
-    std::map<std::pair<std::size_t, std::string>, std::size_t> sectionOf; // by lookup and link
-    std::set<std::size_t> shared;
-    for (auto const& [cut, list] : byCut)
-        for (std::vector<std::string> const& links : list.Entries)
-            if (!links.empty() && sectionOf.try_emplace({ cut.first, links.front() }, cut.second).first->second
-                    != cut.second)
-                shared.insert(cut.first);
-
-    std::vector<CountedList> lists;
-    std::map<std::size_t, std::size_t> together; // by lookup: where its one list stands in `lists`
-    for (auto& [cut, list] : byCut)
-    {
-        auto const known = shared.count(cut.first) ? together.try_emplace(cut.first, lists.size())
-                                                   : std::pair(together.end(), true);
-        if (known.second)
-        {
-            lists.push_back(std::move(list));
-            continue;
-        }
-
-        CountedList& all = lists[known.first->second];
-        auto const plain = list.Entries.begin() + static_cast<std::ptrdiff_t>(list.Picks);
-        all.Entries.insert(all.Entries.begin() + static_cast<std::ptrdiff_t>(all.Picks), list.Entries.begin(), plain);
-        all.Entries.insert(all.Entries.end(), plain, list.Entries.end());
-        all.Picks += list.Picks;
-        all.Total += list.Total;
-    }
-
-    return lists;
-}
-
-// Whether a text holds one of these links ("[[npc:12", "[[loc:440:51.0:29.3"), whatever name it is given.
-bool HoldsLink(std::string_view text, std::vector<std::string> const& links)
-{
-    return std::any_of(links.begin(), links.end(), [text](std::string const& link)
-    {
-        for (std::size_t at = text.find(link); at != std::string_view::npos; at = text.find(link, at + 1))
-            if (std::size_t const end = at + link.size(); end < text.size() && (text[end] == ']' || text[end] == ':'))
-                return true;
-
-        return false;
-    });
-}
-
-// What the links of a text show: the names of its things, and those its place links carry.
-std::vector<std::string> LinkedNames(std::string_view text, LinkNameOf const& nameOf)
-{
-    std::vector<std::string> names;
-    for (std::size_t at = text.find("[["); at != std::string_view::npos; at = text.find("[[", at + 2))
-    {
-        std::size_t const close = MarkerEnd(text, at);
-        if (close == std::string_view::npos)
-            continue;
-
-        std::string_view const body = text.substr(at + 2, close - at - 2);
-        PlaceMarker place;
-        if (ReadPlace(body, place))
-            names.emplace_back(place.Label);
-        else if (nameOf && ThingIdLength(body, 0))
-            names.push_back(nameOf(LinkTarget(body)));
-    }
-
-    return names;
-}
-
-// A name as an answer writes it: as it is, in the plural that is no "s" more ("Dire Wolves", "Harpies", "Sea
+// A name as a question writes it: as it is, in the plural that is no "s" more ("Dire Wolves", "Harpies", "Sea
 // Witches", "Watchmen"), and without the comma it holds ("Waste Not Want Not").
 std::vector<std::string> NameForms(std::string const& name)
 {
@@ -5382,44 +4887,15 @@ std::vector<std::string> NameForms(std::string const& name)
     return forms;
 }
 
-// Whether the word in front of `at` ends the name of a place: a lookup's text has that in round brackets behind its
-// zone ("Zangarmarsh (Telredor)"). The name behind it is then one of its own ("at Telredor The Dead Mire").
-bool FollowsPlace(std::string_view text, std::size_t at, std::string_view results)
-{
-    if (at < 2 || text[at - 1] != ' ')
-        return false;
-
-    std::size_t start = at - 1;
-    while (start && (IsWord(text[start - 1]) || text[start - 1] == '\'' || text[start - 1] == '-'))
-        --start;
-
-    return start + 1 < at
-        && results.find(std::string(text.substr(start, at - 1 - start)) + ")") != std::string_view::npos;
-}
-
-// Whether a text names a thing without its link: in plain words (a short name, or a quest called as a place is,
-// gets none), or by the link of another thing of that name (the item a quest asks for, or the place). `linked`:
-// what the links of the text show. `results`: the texts of the lookups, for the places in them.
-bool HoldsName(std::string_view text, std::vector<std::string> const& linked, std::string const& name,
-    std::string_view results)
+// Whether a text names a thing, in words of its own.
+bool HoldsName(std::string_view text, std::string const& name)
 {
     if (name.empty())
         return false;
 
-    if (std::any_of(linked.begin(), linked.end(),
-            [&name](std::string const& other) { return other == name || other + "s" == name; }))
-        return true;
-
     std::vector<std::string> const forms = NameForms(name);
     for (std::size_t at = 0; at < text.size(); ++at)
     {
-        if (std::size_t const close = text.compare(at, 2, "[[") == 0 ? MarkerEnd(text, at) : std::string_view::npos;
-            close != std::string_view::npos)
-        {
-            at = close + 1;
-            continue;
-        }
-
         if (at && IsWord(text[at - 1]))
             continue;
 
@@ -5428,8 +4904,7 @@ bool HoldsName(std::string_view text, std::vector<std::string> const& linked, st
         {
             std::size_t const length = NameLengthAt(text, at, form, true);
             std::size_t const next = at + length + 1;
-            if (length && (!IsTailOfLongerName(text, at) || FollowsPlace(text, at, results))
-                && !(next < text.size() && text[next - 1] == ' '
+            if (length && !IsTailOfLongerName(text, at) && !(next < text.size() && text[next - 1] == ' '
                     && std::isupper(static_cast<unsigned char>(text[next]))))
                 return true;
         }
@@ -5437,210 +4912,6 @@ bool HoldsName(std::string_view text, std::vector<std::string> const& linked, st
 
     return false;
 }
-
-// Whether a text links a thing: no place, no styled word.
-bool LinksThing(std::string_view text)
-{
-    return std::any_of(ThingKinds.begin(), ThingKinds.end(), [text](std::string_view kind)
-        { return text.find("[[" + std::string(kind) + ":") != std::string_view::npos; });
-}
-
-// The numbers a text states in its words: none of an id, of a place or of money.
-std::vector<std::string> NumbersInWords(std::string const& text)
-{
-    std::string const linked = WrapBareIds(text);
-    std::string words;
-    for (std::size_t i = 0; i < linked.size();)
-    {
-        std::size_t const close = linked.compare(i, 2, "[[") == 0 ? MarkerEnd(linked, i) : std::string::npos;
-        if (close == std::string::npos)
-        {
-            words += linked[i++];
-            continue;
-        }
-
-        words += ' ';
-        i = close + 2;
-    }
-
-    return StatedNumbers(words);
-}
-
-// Where the parts of a line end that can go without the others: behind "; " and ". ", outside brackets and links.
-std::vector<std::size_t> PartEnds(std::string_view line)
-{
-    std::vector<std::size_t> ends;
-    int depth = 0;
-    for (std::size_t i = 0; i < line.size(); ++i)
-    {
-        if (std::size_t const close = line.compare(i, 2, "[[") == 0 ? MarkerEnd(line, i) : std::string_view::npos;
-            close != std::string_view::npos)
-            i = close + 1;
-        else if (line[i] == '(')
-            ++depth;
-        else if (line[i] == ')' && depth)
-            --depth;
-        else if (!depth && (line[i] == ';' || line[i] == '.') && i + 1 < line.size() && line[i + 1] == ' ')
-            ends.push_back(i + 2);
-    }
-
-    ends.push_back(line.size());
-    return ends;
-}
-}
-
-ListCounts CountLists(std::string_view shown, std::string_view results, RowBook const& rows, std::string_view read,
-    LinkNameOf const& nameOf)
-{
-    struct Part
-    {
-        std::size_t              Line = 0;
-        std::string              Text;
-        bool                     Blank = false; // an empty line of the answer
-        std::vector<std::string> Linked = {};   // what its links show
-    };
-    std::vector<Part> parts;
-    std::size_t lineCount = 0;
-    for (std::size_t start = 0; start < shown.size(); ++lineCount)
-    {
-        std::size_t const end = std::min(shown.find('\n', start), shown.size());
-        std::string_view const line = shown.substr(start, end - start);
-        std::size_t from = 0;
-        for (std::size_t const to : PartEnds(line))
-        {
-            std::string_view const part = line.substr(from, to - from);
-            parts.push_back({ lineCount, std::string(part), line.empty(), LinkedNames(part, nameOf) });
-            from = to;
-        }
-
-        start = end + 1;
-    }
-
-    ListCounts out;
-    out.Text = std::string(shown);
-    std::map<std::size_t, std::size_t> more; // by line: how many entries of the lists that end there are left out
-    std::vector<std::string> counts;         // what may be said of those lists: all there are, and those left out
-    std::size_t closing = 0;                 // the first part behind every entry that is named
-    std::set<std::string> counted;           // the links of the entries named so far
-    for (CountedList const& list : CountedLists(results, rows))
-    {
-        std::size_t picks = 0;
-        std::size_t named = 0;
-        std::size_t last = 0;
-        bool own = false; // it holds a named entry that no list before it holds
-        // The part that names each entry last, by its link or its name. A part names one entry of a name: of two
-        // quests that are called alike an answer names both where it writes the name twice.
-        std::vector<std::size_t> namedIn(list.Entries.size(), parts.size());
-        std::set<std::pair<std::string, std::size_t>> taken; // by name and part
-        for (bool const linked : { true, false })
-            for (std::size_t i = 0; i < list.Entries.size(); ++i)
-            {
-                std::vector<std::string> const& links = list.Entries[i];
-                auto const holdsLink = [&links](Part const& part) { return HoldsLink(part.Text, links); };
-                if (std::any_of(parts.begin(), parts.end(), holdsLink) != linked)
-                    continue;
-
-                std::string const name = nameOf && !links.empty() && ThingIdLength(links.front(), 2)
-                    ? nameOf(std::string_view(links.front()).substr(2)) : std::string();
-                for (std::size_t part = parts.size(); part-- > 0 && namedIn[i] == parts.size();)
-                    if (holdsLink(parts[part]) || (!taken.contains({ name, part })
-                            && HoldsName(parts[part].Text, parts[part].Linked, name, results)))
-                    {
-                        namedIn[i] = part;
-                        taken.emplace(name, part);
-                    }
-            }
-
-        for (std::size_t i = 0; i < list.Entries.size(); ++i)
-        {
-            std::vector<std::string> const& links = list.Entries[i];
-            if (namedIn[i] == parts.size())
-                continue;
-
-            ++named;
-            own = (!links.empty() && counted.insert(links.front()).second) || own;
-            picks += i < list.Picks ? 1 : 0;
-            last = std::max(last, namedIn[i]);
-        }
-
-        // One or two entries are a pick, not a list, as in a row answer (RowBook::CountsBehind). A list asked for
-        // twice, or inside a longer one, is counted once.
-        if (!own || !picks || (picks < 3 && picks < list.Picks))
-            continue;
-
-        closing = std::max(closing, last + 1);
-        if (!list.Total)
-            continue;
-
-        counts.push_back(std::to_string(list.Total));
-        if (list.Total > named)
-        {
-            counts.push_back(std::to_string(list.Total - named));
-            more[parts[last].Line] += list.Total - named;
-        }
-    }
-
-    if (!closing)
-        return out;
-
-    // Behind the entries a number that is neither such a count nor anything the model read is a count it made up
-    // ("There are 14 flight masters in all", of 19): that part goes, unless it links a thing it may be about. No
-    // words are read for it.
-    std::vector<std::string> const held = NumbersInWords(std::string(read));
-    std::vector<std::string> said;
-    for (std::size_t at = closing; at < parts.size(); ++at)
-    {
-        std::vector<std::string> const numbers = NumbersInWords(parts[at].Text);
-        if (LinksThing(parts[at].Text) || std::all_of(numbers.begin(), numbers.end(), [&](std::string const& number)
-            { return std::find(counts.begin(), counts.end(), number) != counts.end()
-                  || std::find(held.begin(), held.end(), number) != held.end(); }))
-        {
-            said.insert(said.end(), numbers.begin(), numbers.end());
-            continue;
-        }
-
-        out.Dropped.emplace_back(Trimmed(parts[at].Text));
-        parts[at].Text.clear();
-        // What is left of the line is a sentence again: "X; Y." without Y ends in a full stop, without X in "Y."
-        if (at && parts[at - 1].Line == parts[at].Line && parts[at - 1].Text.ends_with("; "))
-            parts[at - 1].Text.replace(parts[at - 1].Text.size() - 2, 2, ". ");
-
-        if (at + 1 < parts.size() && parts[at + 1].Line == parts[at].Line && !parts[at + 1].Text.empty())
-            parts[at + 1].Text[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(parts[at + 1].Text[0])));
-    }
-
-    std::string text;
-    std::size_t at = 0;
-    for (std::size_t line = 0; line < lineCount; ++line)
-    {
-        std::string whole;
-        std::size_t const first = at;
-        for (; at < parts.size() && parts[at].Line == line; ++at)
-            whole += parts[at].Text;
-
-        while (!whole.empty() && whole.back() == ' ')
-            whole.pop_back();
-
-        // A line that went whole leaves no empty one, and the empty lines around it become one.
-        if (whole.empty() && (!parts[first].Blank || text.empty() || text.ends_with("\n\n")))
-            continue;
-
-        text += whole + "\n";
-        // The model may have said the number itself.
-        if (auto const left = more.find(line); left != more.end()
-            && std::find(said.begin(), said.end(), std::to_string(left->second)) == said.end())
-        {
-            out.Left += left->second;
-            out.Lines.push_back("(" + std::to_string(left->second) + " more not shown)");
-            text += out.Lines.back() + "\n";
-        }
-    }
-
-    while (!text.empty() && text.back() == '\n')
-        text.pop_back();
-
-    out.Text = std::move(text);
-    return out;
 }
 
 std::vector<std::string> RunSelfTests(std::size_t& passed)
@@ -5778,6 +5049,71 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         failed.Sent(false);
         failed.Begin(at);
         expect(failed.Claim(true, true), "a primer that failed primed nothing");
+    }
+
+    // The filler that keeps the model server's cache within reach (AICompanion.CacheBlockTokens).
+    {
+        std::string const lines = "Experience: 240 of 28900 (28660 to go to level 26); rested bonus 21675 experience\n"
+            "Hearthstone: none carried; no item or spell of the character takes it to its inn\n"
+            "Map: Kalimdor (open world)\nLocation: Orgrimmar at 49.3, 70.2 (this is where the player is right now)\n"
+            "Server time: 12:58, Thursday\n";
+        std::string const inn = "\nQuestion: where is the nearest inn";
+        std::string const herbs = "\nQuestion: which herbs can i pick around here with my skill of 125, and where";
+        // One quarter of a token a byte: 24,900 tokens in front of the filler.
+        PromptShape const next{ 1, 99600, lines + herbs, 0, 0 };
+        auto const counted = [&](std::string const& rest, std::size_t filler, uint32_t tokens)
+        {
+            return PromptShape{ 1, 99600, rest, filler, tokens };
+        };
+        // As many tokens as `rest` has, by the same rate.
+        auto const behind = [](std::string const& rest) { return static_cast<uint32_t>(rest.size() / 4); };
+
+        expect(!FillerTokens(PromptShape{}, next, 256), "no filler before the model server has counted anything");
+        expect(!FillerTokens(counted(lines + inn, 0, 25000), next, 0), "no filler when it is switched off");
+
+        // Whatever the length of the unchanging part, after one filler at most the next questions find the block, also
+        // when experience, place and time have changed, and it is not touched again.
+        std::string moved = lines;
+        moved.replace(moved.find("240"), 3, "975");
+        bool reached = true;
+        bool kept = true;
+        std::size_t placed = 0;
+        for (uint32_t front = 24900; front < 24900 + 256; ++front)
+        {
+            // The rate is that of the whole request, so the text grows with the count.
+            PromptShape first{ 1, front * 4u, lines + inn, 0, front + behind(lines + inn) };
+            PromptShape const second{ 1, front * 4u, lines + herbs, 0, 0 };
+            std::size_t const filler = FillerTokens(first, second, 256);
+            uint32_t const settled = front + static_cast<uint32_t>(filler);
+            placed += filler > 0;
+            kept = kept && filler < 256;
+            // Without a filler the question behind it shares the block up to its own words; with one, up to the lines.
+            uint32_t const block = (settled + behind(lines + inn) - 5) / 256 * 256;
+            reached = reached && block <= (filler ? settled : settled + behind(lines) + 3);
+
+            PromptShape const again{ 1, front * 4u, lines + herbs, filler, settled + behind(lines + herbs) };
+            for (std::string const& rest : { lines + inn, moved + inn, moved + herbs })
+                kept = kept && (!filler || FillerTokens(again, { 1, front * 4u, rest, 0, 0 }, 256) == filler);
+        }
+        expect(placed > 0 && placed < 128, "only a request whose last block ends in the question gets a filler");
+        expect(reached, "with the filler the last whole block ends in front of what changes");
+        expect(kept, "a filler is shorter than a block and stays while the state in front of it stays");
+
+        // A block ends at 25,088, nine tokens before the end of this request.
+        PromptShape const crossing = counted(lines + inn, 0, 25088 + 9);
+        std::size_t const filler = FillerTokens(crossing, next, 256);
+        expect(filler > 0, "a block that ends in the question's words calls for a filler");
+        PromptShape longer = next;
+        longer.Start = 2;
+        longer.StartBytes += 40;
+        PromptShape const settled = counted(lines + inn, filler, crossing.Tokens + static_cast<uint32_t>(filler));
+        expect(FillerTokens(settled, longer, 256) == filler, "a small change of the state leaves the filler alone");
+        longer.StartBytes += 4 * 150;
+        std::size_t const other = FillerTokens(settled, longer, 256);
+        expect(other != filler && other < 256, "a state that grew by more than the room there is gets another one");
+
+        std::string const line = FillerLine(3);
+        expect(FillerLine(0).empty() && line == "= = =\n", "the filler is a line of marks, one for each token");
     }
 
     nlohmann::json const schema = nlohmann::json::parse(R"({"type":"object","properties":{)"
@@ -6251,6 +5587,9 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(UnlabelPlaces("[[npc:1]]  [[loc:440:58.9:53.0:The Noxious Lair]]  x [[loc:1:2.0:3.0]]")
         == "[[npc:1]]  [[dim:The Noxious Lair]]  [[loc:440:58.9:53.0]]  x [[loc:1:2.0:3.0]]",
         "a labelled place becomes a name and a plain place link for an older addon");
+    expect(UnlabelPlaces("[[npc:1]] [[loc:440:58.9:53.0:>193 yd SW;Gadgetzan]]sells it; [[loc:717:0:0:>9 yd N;Gate]]")
+        == "[[npc:1]] [[loc:440:58.9:53.0]]sells it; [[dim:Gate]]",
+        "a waypoint becomes a plain place link or a name, without its distance");
 
     // The link list of a question, and an answer the model wrote alone run through it.
     {
@@ -6377,6 +5716,26 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             == "2 flights, about [[money:1260]], or [[money:1000]] each; 5s, a 30s wait, 0g 0s 0c and 1,200g 5s stay.",
             "money written coin by coin is shown as a row shows money; one coin alone is left as written");
 
+        // A link leads only to what the model was given, told by the id.
+        TargetSet given;
+        CollectTargets("Gear: item:1234 Staff. - quest:9 Done, [[npc:77]] at [[loc:405:29.2:61.2:>8 yd S;Maraudon]]; "
+                       "subitem:55 [[loc:12:40.5:60.1]]", given);
+        expect(given == TargetSet({ "item:1234", "quest:9", "npc:77", "loc:405:29.2:61.2", "loc:12:40.5:60.1" }),
+            "what a text gives is read by kind and id, a place by its zone and coordinates");
+        expect(GivenLinks("Take [[item:1234]] or item:1234 to [[ NPC: 77 ]] at [[loc:12:40.5:60.1:The Inn]].", given)
+            == "Take [[item:1234]] or [[item:1234]] to [[ NPC: 77 ]] at [[loc:12:40.5:60.1:The Inn]].",
+            "a link to a thing or a place the model was given stays");
+        expect(GivenLinks("Take [[item:123]], item:12345 and [[Quest: 90]] to [[npc:7]].", given)
+            == "Take item 123, item 12345 and quest 90 to npc 7.",
+            "an id nobody gave is no link, and neither is one that only begins like a given one");
+        expect(GivenLinks("The portal is at [[loc:47:29.2:61.2]] in Desolace, behind [[loc:12:41.0:60.1:The Inn]].",
+                       given)
+            == "The portal is at 29.2, 61.2 in Desolace, behind The Inn.",
+            "a place with a zone or a coordinate nobody gave is no link");
+        expect(GivenLinks("[[member:Anna]] has [[money:1260]] in [[dungeon:Zul'Farrak]], [[item:??]] [[a]] [[ b", given)
+            == "[[member:Anna]] has [[money:1260]] in [[dungeon:Zul'Farrak]], [[item:??]] [[a]] [[ b",
+            "a marker without an id is left as it stands");
+
         // A name listed without a link is matched like any other and stays plain words.
         std::map<std::string, std::string> const factions = { { "Gnomeregan", "dungeon:14" },
             { "Gnomeregan Exiles", "" } };
@@ -6397,159 +5756,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             && !FromMemory("[[npc:5688]], in Gallows' End Tavern.", state, "who is the innkeeper")
             && !FromMemory("No enchant is known for a rogue at 80.", state, "what enchants for a rogue at 80"),
             "an answer without a lookup is from memory when it states what the character state does not hold");
-
-        expect(DistancesInWords("- quest:6541: hand it in to npc:8582 Kadrak, 3654 yards away || handle R2\nThe "
-                "nearest one, 1030 yards north-east; its middle is about 4454 yards away, within 30 yards, 40 yards "
-                "away [[loc:1:2.0:3.0:>99 yd N;X, 5 yards away]]",
-                [](float yards) { return std::string(yards < 2000.0f ? "near" : "far"); })
-            == "- quest:6541: hand it in to npc:8582 Kadrak, far || handle R2\nThe nearest one, near to the "
-               "north-east; its middle is far, within 30 yards, near [[loc:1:2.0:3.0:>99 yd N;X, 5 yards away]]",
-            "how far off a thing is reads in words; a range and a marker stay as they are");
-
-        // The model's own words without distances and map points.
-        auto const without = [](std::string_view line, std::string_view given = {}, bool rowsTell = false)
-            { return WithoutWays(line, given, [rowsTell](std::string const&) { return rowsTell; }); };
-        expect(without("The nearest is [[npc:4221]] in Darnassus, just 1457 yards away.")
-                == "The nearest is [[npc:4221]] in Darnassus."
-            && without("Your nearest quest is [[quest:9648]], about 6,000 yards away; pick up [[quest:9581]].")
-                == "Your nearest quest is [[quest:9648]]; pick up [[quest:9581]]."
-            && without("It needs Herbalism 270; the nearest is at Draco'dar, about 6247 yards north.")
-                == "It needs Herbalism 270; the nearest is at Draco'dar."
-            && without("The nearest is Eral in Shattrath (410 yards away).") == "The nearest is Eral in Shattrath."
-            && without("[[npc:7]], 45 yards east, offers [[quest:1]]; [[npc:8]] is 9 yards north of it.")
-                == "[[npc:7]] offers [[quest:1]]; [[npc:8]] is north of it.",
-            "a distance goes out of a sentence with the words and commas that belong to it");
-        expect(without("Tukk is only 111 yards away in Shadowprey Village, where you stand.")
-                == "Tukk is in Shadowprey Village, where you stand."
-            && without("The nearest is [[quest:6142]], just 119 yards away on the [[npc:11562]].")
-                == "The nearest is [[quest:6142]], on the [[npc:11562]]."
-            && without("The anvil is 96 yards south.") == "The anvil is to the south."
-            && without("About 40 yards north, [[npc:7]] sells it.") == "[[npc:7]] sells it."
-            && without("One stands in Ratchet, 9 yards east [[loc:17:60.7:39.7]].")
-                == "One stands in Ratchet [[loc:17:60.7:39.7]].",
-            "where the distance stood in the middle the rest closes up around it");
-        expect(without("[[npc:29506]] is in Dalaran at 44.5, 28.2.") == "[[npc:29506]] is in Dalaran."
-            && without("You're in Booty Bay, at 27.1, 77.4 in Stranglethorn Vale.")
-                == "You're in Booty Bay, in Stranglethorn Vale."
-            && without("It is in Tanaris (51.0, 29.3) [[loc:440:51.0:29.3]].")
-                == "It is in Tanaris [[loc:440:51.0:29.3]]."
-            && without("[[npc:7]] stands in Ratchet at (40.9, 62.7).") == "[[npc:7]] stands in Ratchet."
-            && without("Its coordinates are (40.9, 62.7).") == "Its coordinates are (40.9, 62.7).",
-            "the bare numbers of a map point go too, a place link stays");
-        std::string_view const both = "npc:7 X, 40 yards north [[loc:17:60.7:39.7]]; npc:8 Y, 60 yards south; it hits "
-            "all within 40 yards";
-        expect(without("[[npc:8]] is nearest at 60 yards.", both) == "[[npc:8]] is nearest."
-            && without("[[npc:8]] is at 60 yards.", both) == "[[npc:8]] is at 60 yards."
-            && without("[[npc:7]] hits all within 40 yards.", both, true) == "[[npc:7]] hits all within 40 yards."
-            && without("[[npc:7]] is 40 yards away in Ratchet.", both) == "[[npc:7]] is in Ratchet.",
-            "a number given as a distance and as another length is a distance only where the words say so");
-        expect(without("Its middle is about 4011 yards away. Go there.")
-                == "Its middle is about 4011 yards away. Go there."
-            && without("Its middle is about 4011 yards away. Go there.", {}, true) == "Go there."
-            && without("The inn is located at 40.9, 62.7.") == "The inn is located at 40.9, 62.7."
-            && without("The inn is located at 40.9, 62.7.", {}, true).empty(),
-            "a sentence that is none without its figure is left out when the rows tell the rest, and else stays");
-        for (std::string_view const other : { "It has a 30 yard range.", "It hits all within 8 yards.",
-                 "Stay up to 35 yards away.", "Ranks come at levels 20, 40 and 60.", "It lasts 1.5, 2.5 or 3 sec.",
-                 "[[npc:7]] [[loc:1:2.0:3.0:>99 yd N;X]] waits." })
-            expect(without(other, "in Ratchet [[loc:17:60.7:39.7]]; range 35 yd. Hits within 8 yards.", true) == other,
-                "a spell's range, levels and what a marker holds are no way to a place");
-        expect(without("It needs a target at least 8 yards away.", "range 35 yd", true)
-                == "It needs a target at least 8 yards away.",
-            "beside lookups that gave no place no figure is a way to one");
-
-        // How long a list is that an answer of the model's own shows a part of.
-        {
-            RowBook book;
-            book.BeginLookup("find creatures", "{}");
-            std::string text = "Verdict (worked out by the server): of the 19 kinds, npc:99 Wolf fits best."
-                + book.Add("[[npc:99]] fits best", RowKind::Verdict) + "\n";
-            for (int i = 1; i <= 12; ++i)
-                text += "- npc:" + std::to_string(i) + " Beast - level 1" + std::to_string(i % 10)
-                    + book.Add("[[npc:" + std::to_string(i) + "]]") + "\n";
-
-            text = book.EndLookup(KeepTopRows(text, 6, book, true, 18), true) + "\n";
-            std::string const four = "[[npc:99]] fits best.\n\n[[npc:1]] is near.\n\n[[npc:2]] is near.\n\n"
-                "[[npc:3]] is near; [[npc:4]] too.";
-            auto const counted = [&](std::string const& closing)
-                { return CountLists(four + closing, text, book, "You are level 20.\n" + text); };
-            expect(counted("").Text == four + "\n(14 more not shown)" && counted("").Lines.size() == 1,
-                "the server says under the entries how many of the list the answer leaves out");
-            expect(counted("\n\n14 more kinds are not listed.").Text == four + "\n\n14 more kinds are not listed.",
-                "not where the answer ends by saying that number itself");
-            expect(counted("\n\nThere are 18 kinds in all; 34 more are not listed.").Text
-                    == four + "\n(14 more not shown)\n\nThere are 18 kinds in all."
-                && counted("\n\nIn all, 34 kinds are here; the rest are far off. You are level 20.").Text
-                    == four + "\n(14 more not shown)\n\nThe rest are far off. You are level 20."
-                && counted("\n\n34 more are not listed.\n\nYou are level 20.").Text
-                    == four + "\n(14 more not shown)\n\nYou are level 20."
-                && counted(" 34 more are not listed.").Text == four + "\n(14 more not shown)",
-                "a closing part with a number that nothing holds is left out, the rest of its line stays");
-            LinkNameOf const nameOf = [](std::string_view target)
-                { return target == "npc:5" || target == "item:7" ? std::string("Roc") : std::string(target); };
-            expect(CountLists(four + "\n\nRoc is far off.", text, book, text, nameOf).Lines
-                        == std::vector<std::string>{ "(13 more not shown)" }
-                    && CountLists(four + "\n\n[[item:7]] is far off.", text, book, text, nameOf).Lines
-                        == std::vector<std::string>{ "(13 more not shown)" }
-                    && CountLists(four + "\n\nThe Great Roc and Rocs Egg are far off.", text, book, text, nameOf).Lines
-                        == std::vector<std::string>{ "(14 more not shown)" },
-                "an entry named without its link counts as named, a longer name that holds its name does not");
-            LinkNameOf const alike = [](std::string_view target)
-            {
-                return std::string(target == "npc:4" || target == "npc:5" ? "Sentry" : target == "npc:6" ? "Dire Wolf"
-                    : target == "npc:7" ? "Slay, Not Spare" : target);
-            };
-            auto const leftOf = [&](std::string const& closing, std::string const& places = {})
-                { return CountLists(four + closing, places + text, book, text, alike).Left; };
-            expect(leftOf("") == 14 && leftOf("\n\nAnother [[npc:4]] is here.") == 13,
-                "of two entries of one name an answer names both only where it writes the name twice");
-            expect(leftOf("\n\nDire Wolves are far off, and so is Slay Not Spare.") == 12
-                    && leftOf("\n\nAt Honor Hold Dire Wolves are seen.") == 14
-                    && leftOf("\n\nAt Honor Hold Dire Wolves are seen.", "- Hellfire Peninsula (Honor Hold)\n") == 13,
-                "a name counts in its plural, without its comma, and behind the name of a place");
-            std::string const pick = "[[npc:1]] is near.\n\nThere are 34 more.";
-            expect(CountLists(pick, text, book, text).Text == pick,
-                "one entry of a list is a pick: nothing is counted and nothing held against it");
-        }
-        {
-            RowBook book;
-            book.BeginLookup("nearby", "{}");
-            std::string text;
-            for (int i = 1; i <= 14; ++i)
-                text += "- npc:" + std::to_string(i) + " Guard" + book.Add("[[npc:" + std::to_string(i) + "]]") + "\n";
-
-            book.NoteNearest();
-            text = book.EndLookup(KeepTopRows(text, 6, book, true, 0, false), true) + "\n";
-            std::string const three = "[[npc:1]] is nearest.\n[[npc:2]] is next.\n[[npc:3]] is next.";
-            expect(CountLists(three + "\nThere are 21 in all.", text, book, text).Text == three
-                && CountLists(three, text, book, text).Text == three,
-                "of the nearest few no count is given, and one the model made up is left out");
-        }
-
-        // A lookup in sections, a list each.
-        {
-            auto const linesOf = [](int firstOre)
-            {
-                RowBook book;
-                book.BeginLookup("find gathering", "{}");
-                std::string text = "Herbs:\n";
-                for (int i = 1; i <= 8; ++i)
-                    text += "- object:" + std::to_string(i) + book.Add("[[object:" + std::to_string(i) + "]]") + "\n";
-
-                text += "Ore:\n";
-                for (int i = firstOre; i < firstOre + 9; ++i)
-                    text += "- object:" + std::to_string(i) + book.Add("[[object:" + std::to_string(i) + "]]") + "\n";
-
-                text = book.EndLookup(KeepTopRows(text, 6, book), true) + "\n";
-                std::string const ore = "[[object:" + std::to_string(firstOre) + "]], [[object:"
-                    + std::to_string(firstOre + 1) + "]], [[object:" + std::to_string(firstOre + 2) + "]]";
-                return CountLists("[[object:1]], [[object:2]], [[object:3]], [[object:4]].\n" + ore + ".", text, book,
-                    text).Lines;
-            };
-            expect(linesOf(21) == std::vector<std::string>{ "(4 more not shown)", "(6 more not shown)" }
-                && linesOf(8) == std::vector<std::string>{ "(9 more not shown)" },
-                "each section has its count, unless two of them hold the same entry: then all have one");
-        }
 
         // What is held back while a line is still being written.
         expect(SettledLength("You catch Raw Longjaw Mud", 4) == 0
@@ -6576,60 +5782,6 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             && SettledLength("* The Culling of", 1, { "The Culling of Stratholme" }) == 0
             && SettledLength("the Mailbox[The Culling of Strat", 1, { "The Culling of Stratholme" }) == 0,
             "a line that ends in the beginning of a long name stays back from the word that name begins in");
-        {
-            LineTidier lines;
-            lines.Apply("[[item:1]] - 35%\nIt is north.\n");
-            expect(lines.Starts("[[item:1]] - 35") == LineTidier::Start::Dropped
-                && lines.Starts("[[item:2]] - 20") == LineTidier::Start::Shown
-                && lines.Starts("- [[item:1]] is the best of") == LineTidier::Start::Shown
-                && lines.Starts("[[item:2]]") == LineTidier::Start::Open
-                && lines.Starts("- ") == LineTidier::Start::Open
-                && lines.Starts("[[loc:1:2.0:3.0:Booty Bay]] - 5 items") == LineTidier::Start::Open,
-                "a line that is still being written: an entry listed before is left out, one not settled yet waits");
-            expect(lines.Starts("It is nor") == LineTidier::Start::Open
-                && lines.Starts("It is south") == LineTidier::Start::Shown,
-                "a line that may become the line before it waits for its end");
-
-            std::string eight;
-            for (int i = 2; i <= 8; ++i)
-                eight += "[[item:" + std::to_string(i) + "]] - x\n";
-
-            lines.Apply(eight);
-            bool const cut = lines.Starts("[[item:9]] - x") == LineTidier::Start::Dropped;
-            lines.Allow(12);
-            expect(cut && lines.Starts("[[item:9]] - x") == LineTidier::Start::Shown,
-                "an entry past the backstop is left out; a list the lookup calls whole is let through");
-            // What Starts lets through of a line that is being written is what Apply shows of the whole line.
-            bool agree = true;
-            std::size_t let = 0;
-            for (char const* whole : { "[[item:1]] - again", "[[item:20]] - 20%", "- [[item:3]] is the best of these",
-                     "It is north.", "It is north of here.", "  indented text", "* [[item:4]]", "- plain bullet text",
-                     "[[loc:1:2.0:3.0:Booty Bay]] - 5 items", "[[item:50]]  [[dim:35%]]" })
-            {
-                std::string const text = whole;
-                std::string const shown = LineTidier().Apply(text + "\n");
-                for (std::size_t length = 1; length <= text.size(); ++length)
-                {
-                    std::string begun = LineTidier().Apply(text.substr(0, length) + "\n");
-                    while (!begun.empty() && begun.back() == '\n')
-                        begun.pop_back();
-
-                    if (lines.Starts(begun) != LineTidier::Start::Shown)
-                        continue;
-
-                    ++let;
-                    LineTidier later = lines;
-                    agree = agree && later.Apply(text + "\n") == shown && StartsWith(shown, begun);
-                }
-            }
-
-            expect(agree && let > 40,
-                "a line that went on while it was being written is shown as it stands when it is whole");
-            lines.Apply("[[npc:1]]\n");
-            expect(lines.Starts("He is the closest") == LineTidier::Start::Open,
-                "after a row the next line waits: a sentence gets a blank line in front of it");
-        }
-
         // A lookup result as the model reads it that writes the whole answer: the rows' words without codes.
         auto const plain = [](std::string const& row)
         {
@@ -6671,6 +5823,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                "it.\n"
                "- a line without a row\n",
             "the model that writes alone reads each entry as the row in plain words, then the entry's own line");
+        // The server's word under a cut list.
+        auto const under = [](int total, int above, std::string const& left)
+        {
+            return "\n(Counted by the server: " + std::to_string(total) + " entries in this list; the "
+                + std::to_string(above) + " above are the server's picks for the player and all that the answer lists."
+                + left + ")\n";
+        };
         {
             // A list of `lines` entries, of which the lookup says there are `total`, cut to six with a row.
             auto const readOf = [&plain](int lines, std::size_t total, bool countable = true, bool nearest = false)
@@ -6688,19 +5847,20 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 return CodelessView(cut.EndLookup(many, true), &cut, plain);
             };
             std::string const read = readOf(40, 0);
-            expect(read.find("- [item:6]. Also: item:6\n(Counted by the server: 40 entries in all; the 6 above are the "
-                             "server's picks for the player and all that the answer lists.") != std::string::npos
+            expect(read.ends_with("- [item:6]. Also: item:6" + under(40, 6, " 34 more are not listed here."))
                 && read.find("item:7") == std::string::npos && read.find("handle") == std::string::npos,
-                "of a long list the model reads the picks and how many entries there are, not every entry");
+                "of a cut list the model reads the picks and how many more there are, not every entry");
 
             // Twelve lines of a list the lookup says has `total` entries: the first twelve of 93 recipes, or
             // eleven flight points to find and one of another kind behind them.
-            expect(readOf(12, 93).find("(Counted by the server: 93 entries in all; the 6 above") != std::string::npos
-                && readOf(12, 93).find("item:7") == std::string::npos
-                && readOf(12, 11).find("- [item:6]. Also: item:6\n- item:7\n") != std::string::npos
-                && readOf(12, 11).find("- item:12\n(Counted by the server: 11 entries in all; 6 of them open with the "
-                                       "server's line for the player, the others are plain lines") != std::string::npos,
-                "the count is the one the server kept for the list; a short list is read whole");
+            expect(readOf(12, 93).ends_with("Also: item:6" + under(93, 6, " 87 more are not listed here."))
+                && readOf(12, 11).ends_with("Also: item:6" + under(11, 6, " 5 more are not listed here."))
+                && readOf(7, 0).ends_with("Also: item:6" + under(7, 6, " 1 more is not listed here.")),
+                "the count is the one the server kept for the list, however short that is");
+            expect(readOf(12, 0, false).ends_with("- [item:6]. Also: item:6\n(The 6 above are the server's picks for "
+                                                  "the player and all that the answer lists. The others rank lower: "
+                                                  "write no number of them.)\n"),
+                "a list of mixed kinds is read by its picks, without a number");
             expect(readOf(14, 0, false, true).find("- [item:6]. Also: item:6\n(The 6 above are the nearest and the "
                                                    "answer:") != std::string::npos
                 && readOf(14, 0, false, true).find("item:7") == std::string::npos
@@ -6733,19 +5893,16 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 return CodelessView(text, &again, plain, question, nameOf) == read ? read : std::string();
             };
             std::string const parts = readOf(9, 30, -1);
-            expect(parts.find("- quest:9\nStill in progress:\n- [quest:10].") != std::string::npos
-                && parts.find("- [quest:15]. Also: quest:15\n(Counted by the server: 39 entries in all; 12 of them "
-                              "open with the server's line for the player, 3 more are plain lines, and 24 are not "
-                              "listed here. How many more") != std::string::npos,
-                "of a result in sections only the long ones are read by their picks");
+            expect(parts.find("Also: quest:6" + under(9, 6, " 3 more are not listed here.")
+                        + "Still in progress:\n- [quest:10].") != std::string::npos
+                && parts.ends_with("Also: quest:15" + under(30, 6, " 24 more are not listed here.")),
+                "of a result in sections each is read by its picks, with its own count under it");
             std::string const log = readOf(8, 10, 8);
-            expect(log.find("- quest:7\n- quest:8\nStill in progress:\n") != std::string::npos
-                && log.find("- [quest:14]. Also: quest:14\n(Counted by the server: 18 entries in all; the 14 above are")
-                    != std::string::npos,
+            expect(log.find("- quest:7\n- quest:8" + under(8, 8, "") + "Still in progress:\n") != std::string::npos
+                && log.ends_with("Also: quest:14" + under(10, 6, " 4 more are not listed here.")),
                 "of a quest log every quest to hand in is read, and of the others those with a row");
-            expect(readOf(8, 10, 8, {}, "where do i go for triage?").find("- [quest:14]. Also: quest:14\n- quest:15\n("
-                                                                          "Counted by the server: 18 entries in all; "
-                                                                          "the 15 above are") != std::string::npos,
+            expect(readOf(8, 10, 8, {}, "where do i go for triage?").ends_with("Also: quest:14\n- quest:15"
+                    + under(10, 7, " 3 more are not listed here.")),
                 "an entry the question names is read wherever it stands");
             expect(readOf(8, 10, 8, std::string("These entries are the whole list: ") + WholeInOrder + ".\n")
                         .find("- quest:18\n") != std::string::npos,
@@ -6762,34 +5919,53 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             text = cut.EndLookup(KeepTopRows(text, 6, cut), true);
             std::string const read = CodelessView(text, &cut, plain, "what beats my umbral wand?",
                 [](std::string_view target) { return std::string(target == "item:99" ? "Umbral Wand" : target); });
-            expect(read.find("- [item:6]. Also: item:6 against item:99\n(Counted by the server: 30 entries in all; the "
-                             "6 above are") != std::string::npos,
-                "a name on every line of a long list is no entry of it");
+            expect(read.ends_with("Also: item:6 against item:99" + under(30, 6, " 24 more are not listed here.")),
+                "a name on every line of a list is no entry of it");
         }
-    }
+        {
+            // A list its lookup cut and counted itself, with no note under it, of entries that link nothing.
+            RowBook cut;
+            cut.BeginLookup("me", "{}");
+            std::string text = "The reputations, the closest to its next rank first:\n";
+            std::vector<std::size_t> kept;
+            std::array<char const*, 5> const names = { "Everlook", "Booty Bay", "Ratchet", "Alliance", "Gnomeregan" };
+            for (std::size_t i = 0; i < names.size(); ++i)
+            {
+                text += "- " + std::string(names[i]) + ": Neutral" + (i < 2 ? cut.Add(names[i]) : "") + "\n";
+                if (i < 2)
+                    kept.push_back(cut.Size());
+            }
 
-    // A route as the model reads it that writes alone: without its distances.
-    expect(WithoutDistances("The discovered point closest to it is Mudsprocket, Dustwallow Marsh, 2706 yards away; "
-               "the rest is on foot.\nVerdict (worked out by the server): No flight shortens the way: it is 18267 "
-               "yards south on foot.\n- then on foot to the door of dungeon:24 Zul'Farrak, entered at Tanaris "
-               "[[loc:440:38.7:19.5]], 957 yards north-west of that flight point.\n")
-        == "The discovered point closest to it is Mudsprocket, Dustwallow Marsh; the rest is on foot.\nVerdict "
-           "(worked out by the server): No flight shortens the way: it is south on foot.\n- then on foot to the door "
-           "of dungeon:24 Zul'Farrak, entered at Tanaris [[loc:440:38.7:19.5]], north-west of that flight point.\n",
-        "a route is read without its yards: the direction stays, a distance that ends its clause goes whole");
-    expect(WithoutDistances("Azshara itself begins about 600 yards north of where the character stands. Walk 300 "
-               "yards to the flight master at Grom'gol. (Without that it is 5000 yards east on foot.) The flight "
-               "master 80 yards away at Booty Bay is not discovered, 40 yards away. On foot, 118 yd west | 400 yd "
-               "to its flight master first")
-        == "Azshara itself begins north of where the character stands. Walk to the flight master at Grom'gol. "
-           "(Without that it is east on foot.) The flight master at Booty Bay is not discovered. On foot, west | to "
-           "its flight master first",
-        "a distance goes however the route says it: with \"about\", with \"away\", as a row's short form");
-    expect(WithoutDistances("[[loc:440:51.0:29.3:>18312 yd S;Gadgetzan]] 2 flights, 12s 60c, level 47-54, R12 yards, "
-               "3.5 yards, 30 yardsticks")
-        == "[[loc:440:51.0:29.3:>18312 yd S;Gadgetzan]] 2 flights, 12s 60c, level 47-54, R12 yards, 3.5 yards, 30 "
-           "yardsticks",
-        "a waypoint's label and a number that is no count of yards stay as they are");
+            cut.NoteCut(kept, 3);
+            text = cut.EndLookup(text, true);
+            std::string const read = CodelessView(text, &cut, plain, "am i close to friendly with anybody?");
+            expect(read.ends_with("Also: Booty Bay: Neutral" + under(5, 2, " 3 more are not listed here.")),
+                "a list its lookup cut itself is read by its picks too");
+            expect(CodelessView(text, &cut, plain, "how far am i with ratchet?")
+                        .ends_with("- Ratchet: Neutral" + under(5, 3, " 2 more are not listed here."))
+                && CodelessView(text + "These entries are the whole list asked for: " + WholeInOrder + ".\n", &cut,
+                        plain).find("- Gnomeregan: Neutral\n") != std::string::npos,
+                "an entry without a link is known by its name; asked for whole, the list is read whole");
+        }
+        {
+            // Every entry the lookup wrote has a row, and it counted more than it wrote.
+            RowBook cut;
+            cut.BeginLookup("nearby", "{}");
+            std::string text = "Vendors, nearest first:\n";
+            for (int i = 1; i <= 4; ++i)
+                text += "- npc:" + std::to_string(i) + cut.Add("[[npc:" + std::to_string(i) + "]]") + "\n";
+
+            NoteWholeLists(text + "- (3 more not listed)\n", cut);
+            std::string const silent = cut.EndLookup(text, true);
+            std::string const said = "- (3 more not listed)\n";
+            expect(CodelessView(silent, &cut, plain).ends_with(under(7, 4, " 3 more are not listed here."))
+                && CodelessView(silent + said, &cut, plain).ends_with("Also: npc:4\n" + said),
+                "what a lookup counted and did not write is said, once");
+        }
+        expect(CodelessView("Noted. " + std::string(MarkedByServer) + " Answer now.")
+            == "Noted. " + std::string(MarkedByAnswer) + " Answer now.",
+            "a model that writes the whole answer says itself that it is general knowledge");
+    }
 
     // What the model says before its answer is dropped, and remembered.
     {

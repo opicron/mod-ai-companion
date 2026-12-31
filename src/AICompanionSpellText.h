@@ -26,6 +26,10 @@ std::string SpellDescription(uint32 spellId);
 
 // The text on the aura the spell leaves, filled the same way; empty when it has none.
 std::string SpellAuraText(uint32 spellId);
+
+// A text of these for a player to read, without the values that read "(not computed)": "dealing Fire damage", and
+// nothing of a list that gives one for each combo point.
+std::string WithoutUnknown(std::string text);
 }
 
 #endif

@@ -447,10 +447,9 @@ StreamResult StreamChat(Config const& config, nlohmann::json body, StreamSink& s
             if (!call.Name.empty())
                 out.ToolCalls.push_back(std::move(call));
 
-        // An error event inside a 200 stream (an overloaded server, a full prompt cache) can pass as well, as
-        // long as nothing of the answer came before it.
-        out.Transient = !out.Error.empty() && ((!result || result->status != 200) ? IsTransientStatus(out.Status)
-            : out.Content.empty() && out.ToolCalls.empty());
+        // An error event inside a 200 stream (an overloaded server, a full prompt cache) can pass as well. Whether
+        // the player has seen a part of the answer already, and it is too late for that, is the caller's to say.
+        out.Transient = !out.Error.empty() && (!result || result->status == 200 || IsTransientStatus(out.Status));
         return out;
     }
 }
