@@ -1950,6 +1950,20 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(other.Standing(1) && brief("R2\n", other) == "R1 R2",
             "a verdict that is all its lookup returned stands while only another kind of lookup finds rows");
 
+        RowBook found;
+        found.BeginLookup("find nearby", "{}");
+        found.Add("There is one innkeeper in [[loc:33:27.0:77.3:Booty Bay]]: [[npc:7]].", RowKind::Verdict);
+        found.EndLookup({}, true);
+        expect(found.Standing(1) && brief("It is there.\n", found) == "R1",
+            "a verdict that names the one thing found opens the answer while nothing more was looked up");
+        found.BeginLookup("explain npc", "{}");
+        std::string sold = Entry(found, "Verdict (worked out by the server): its stock.",
+            "[[npc:7]]  [[dim:sells 1 item]]");
+        sold += Entry(found, "- a", "[[item:1]]");
+        found.EndLookup(sold, true);
+        expect(!found.Standing(1) && brief("R3\n", found) == "R2 R3" && brief("R1\nR3\n", found) == "R1 R2 R3",
+            "once a later lookup is about that very thing, it is shown only when the model picks it");
+
         RowBook halves;
         halves.BeginLookup("find gathering", R"({"zone":"Elwynn Forest","node":"ore"})");
         halves.Add("[[warn:nothing for Mining in this zone]]", RowKind::Verdict);

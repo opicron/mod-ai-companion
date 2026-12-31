@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -254,6 +255,19 @@ struct NameAny
 
 // Searches every kind for a name whose kind is not known.
 NameAny FindAny(std::span<NameIndex const* const> kinds, std::string_view query, std::size_t limit);
+
+// The name a question holds, word for word, for the thing a lookup was `given` another name for; empty when the
+// name given stands. Whoever read the name out of the question left a word out or put one in, and only the names of
+// the index tell which:
+//   `given` is no name, but stands in the question only as a part of a longer one: "redemption" of a question about
+//   "redemption plate", for which the closest name that holds the word is another set;
+//   `given` is a name, but not the question's: it is a shorter name that the question holds with words put to it
+//   that stand nowhere in the question (Great Purple Elekk for "purple elekk"), not even typed wrong, cut short or as
+//   a number ("gret purple elekk", "deadly poison 9").
+// Two names are often as near as that and different things (a recipe and what it makes): of the second kind only a
+// name of whose things one is `alike` one of the name given is taken.
+std::string NameAsked(NameIndex const& names, std::string_view question, std::string_view given,
+    std::function<bool(std::uint32_t given, std::uint32_t asked)> const& alike);
 
 // Runs the built-in checks of the functions above, in the manner of RunSelfTests. Returns one line per failure;
 // `passed` receives the number of checks that held.

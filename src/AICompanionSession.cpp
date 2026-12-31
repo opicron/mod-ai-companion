@@ -147,6 +147,9 @@ struct Job
     // how many lines of a composed answer stand under the model's last line of its own. World thread only.
     bool        GeneralKnowledge = false;
     std::size_t LinesBelowWords = 0;
+    // The same for the second answer of the question, which is words of the model's whatever the row answer is: the
+    // row answer loses its mark when it has none, or gets one for what only it says. World thread only.
+    bool        SaidGeneral = false;
 
     // The count lines of the server in the answer ("(N more not shown)"), as they stand in it: the history text
     // leaves them out. World thread only.
@@ -182,6 +185,9 @@ struct Job
     // The results of the lookups of this question, one under the other: what a line of the model's own is held
     // against (UnbackedNames). World thread only.
     std::string Given;
+    // The same as an answer the model writes alone reads them (ToolCall::Alone): what its numbers are held against
+    // (CountLists). World thread only.
+    std::string GivenAlone;
 
     // What the answer checks did (withheld a reply, retried). Written by the worker, read by the
     // world thread only after the job is done.
@@ -1506,7 +1512,10 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             // Whatever the style: one without rows reads the same result, cut the same way, without the codes, so
             // a question recorded under either kind of style can be asked again under the other.
             job.Rows.BeginLookup(LookupKind(call.Name, call.Arguments), call.Arguments);
-            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable, &job.Rows);
+            // The one lookup a question starts with took its names from the question: it is read against it.
+            bool const first = calls.size() == 1 && job.Given.empty();
+            call.Result = ExecuteTool(player, call.Name, call.Arguments, &call.Usable, &job.Rows,
+                first ? std::string_view(job.UserText) : std::string_view());
             call.MissedName = LastMissedName();
             if (call.Usable && job.LookupNote.size() < 600)
                 job.LookupNote += (job.LookupNote.empty() ? "" : "; ") + call.Name + " " + call.Arguments;
@@ -1546,8 +1555,11 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             // A route says how far each of its steps is, and an answer written from it told the way by those
             // yards, which such an answer is never to state (its place links lead there): it reads the route
             // without them.
-            if (ClassicToolName(call.Name, call.Arguments) == "flight_paths")
-                call.Alone = WithoutDistances(call.Alone);
+            // Everywhere else it reads how far off a thing is in words: of the yards it may not name it made
+            // "all nearby" for three places over 3,600 yards off.
+            call.Alone = ClassicToolName(call.Name, call.Arguments) == "flight_paths"
+                ? WithoutDistances(call.Alone) : DistancesAsWords(call.Alone);
+            job.GivenAlone += call.Alone + "\n";
         }
 
         // The model reads each entry as the row the player would get, plus the entry's other facts.
@@ -1585,6 +1597,8 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
         job.GeneralKnowledge = true;
     else if (std::any_of(calls.begin(), calls.end(), [](ToolCall const& call) { return call.Usable; }))
         job.GeneralKnowledge = false;
+
+    job.SaidGeneral = job.GeneralKnowledge;
 
     // A list the lookups call whole is given whole by a model that writes alone, too: the backstop on entry
     // lines lets that many through, as it does for a row answer.
@@ -1695,21 +1709,66 @@ std::string ShownProse(std::string const& piece, LinkNames const& list, LineTidi
     return shown;
 }
 
-// A complete answer the model wrote alone, as a player is shown it: what Flush does piece by piece with the text
+// What the model was given for the question without any lookup: an answer that states more is one from what it
+// knows (FromMemory).
+std::string GivenBefore(Job const& job, Session const& session)
+{
+    std::string given = job.Snapshot + "\n" + job.PreviousAbout + "\n";
+    for (ChatTurn const& turn : session.History)
+        given += turn.Answer + "\n";
+
+    return given;
+}
+
+// How long the lists behind an answer are that the model wrote alone, held against the server's counts: the line on
+// what it leaves out, and what it says itself of that without ground (CountLists). `shown`: with its links made.
+ListCounts CountsOf(std::string const& shown, Job const& job, Session const& session)
+{
+    return CountLists(shown, job.Given, job.Rows,
+        GivenBefore(job, session) + job.UserText + "\n" + job.GivenAlone, ThingNameOf);
+}
+
+// The second answer of a question, complete, as a player is shown it: what Flush does piece by piece with the text
 // of a style without rows (links for the names of the question's link list, the line rules, the count of entries
-// the backstop left out), done on the whole text at once. `entries`: how many entry lines the lists its lookups
-// call whole may take (see WholeEntries). World thread only: links are checked against the game.
-std::string ModelShown(std::string text, LinkNames const& list, std::size_t entries)
+// that are left out, the mark of an answer from general knowledge), done on the whole text at once. `cut` receives
+// what was left out of the model's own words. World thread only: links are checked against the game.
+std::string ModelShown(std::string text, Job const& job, Session const& session,
+    std::vector<std::string>* cut = nullptr)
 {
     if (std::size_t const stray = text.rfind("</think>"); stray != std::string::npos)
         text.erase(0, stray + 8);
 
+    LinkNames list = session.Links;
+    MergeLinkNames(list, job.RowLinks);
     LineTidier tidy;
-    tidy.Allow(entries);
+    tidy.Allow(WholeEntries(job.Rows));
     std::string shown = ShownProse(text, list, &tidy);
-    AddUnderEntries(shown, tidy.Finish());
     while (!shown.empty() && shown.back() == '\n')
         shown.pop_back();
+
+    if (shown.empty())
+        return shown;
+
+    ListCounts counts = CountsOf(shown, job, session);
+    shown = std::move(counts.Text);
+    if (cut)
+        *cut = std::move(counts.Dropped);
+
+    // The entries the backstop left out are among those a list's own count says.
+    if (counts.Lines.empty())
+    {
+        shown += '\n';
+        AddUnderEntries(shown, tidy.Finish());
+    }
+
+    while (!shown.empty() && shown.back() == '\n')
+        shown.pop_back();
+
+    // By the rule of the row answer (see Flush): the model said so itself, or it asked for no lookup and states
+    // what it was not given.
+    if (job.SaidGeneral
+        || (!job.LookupCount && FromMemory(PlainStyles(shown), GivenBefore(job, session), job.UserText)))
+        shown += Acore::StringFormat("\n{}", GeneralKnowledgeLine);
 
     return shown;
 }
@@ -1760,12 +1819,11 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
     if (job.AlsoModel)
     {
         ModelAnswer const& model = given ? *given : job.Model;
-        // That answer is run through the link list of the question, as a player's model-written answer is.
-        LinkNames list = session.Links;
-        MergeLinkNames(list, job.RowLinks);
+        std::vector<std::string> cut;
         record["model_style"] = job.ModelStyleName;
         record["reply_model_raw"] = model.Raw;
-        record["reply_model"] = ModelShown(model.Raw, list, WholeEntries(job.Rows));
+        record["reply_model"] = ModelShown(model.Raw, job, session, &cut);
+        record["model_cut"] = cut; // the parts of it that stated a number nothing holds (CountLists)
         record["model_seconds"] = model.Seconds;
         record["model_usage"] = { { "prompt_tokens", model.PromptTokens },
                                   { "completion_tokens", model.CompletionTokens },
@@ -1997,10 +2055,7 @@ constexpr char const* ModelAnswerLine = "Written by the model:";
 // World thread only, once the worker has set ModelDone.
 std::string ModelPart(Job const& job, Session const& session, Config const& config, Player const* player)
 {
-    LinkNames list = session.Links;
-    MergeLinkNames(list, job.RowLinks);
-    std::string const shown = job.Model.Error.empty() ? ModelShown(job.Model.Raw, list, WholeEntries(job.Rows))
-                                                      : std::string();
+    std::string const shown = job.Model.Error.empty() ? ModelShown(job.Model.Raw, job, session) : std::string();
     if (!shown.empty())
         return shown;
 
@@ -2424,6 +2479,16 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
         if (std::size_t const lists = job.Style.Rows && !placed ? job.Rows.ListsBehind(job.Listed) : 0;
             lists > 1 && tail.size() > 1 && tail.front() == '(')
             tail = Acore::StringFormat("(over the {} lists above: {}", lists, tail.substr(1));
+
+        // An answer the model writes alone has been sent as it came: what the lists of its lookups hold beyond it is
+        // said at its end. (A count of its own that nothing holds is only left out of the second answer.)
+        if (!job.Style.Rows)
+            if (ListCounts const counts = CountsOf(session.Shown, job, session); !counts.Lines.empty())
+                tail = counts.Lines.size() > 1
+                    ? Acore::StringFormat("(over the {} lists above: {} more not shown)\n", counts.Lines.size(),
+                        counts.Left)
+                    : counts.Lines.front() + "\n";
+
         if (!tail.empty())
             job.CountLines.push_back(tail.substr(0, tail.find('\n')));
 
@@ -2440,11 +2505,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     // (see FromMemory), is one from what it knows all the same.
     if (closing && !job.LookupCount && !job.GeneralKnowledge && !job.SelfAnswered && error.empty())
     {
-        std::string given = job.Snapshot + "\n" + job.PreviousAbout + "\n";
-        for (ChatTurn const& turn : session.History)
-            given += turn.Answer + "\n";
-
-        if (FromMemory(PlainStyles(session.Shown), given, job.UserText))
+        if (FromMemory(PlainStyles(session.Shown), GivenBefore(job, session), job.UserText))
         {
             Note(job, config, "no lookup, and the answer states what the character state does not hold");
             job.GeneralKnowledge = true;

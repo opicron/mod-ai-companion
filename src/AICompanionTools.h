@@ -91,8 +91,10 @@ inline constexpr std::string_view GeneralKnowledgeTool = "general_knowledge";
 // tools and bad arguments produce an explanatory message, never an exception.
 // With `rows`, list lookups register a finished line for each entry there and tag the entry with its
 // handle; of a ranked list only the first few entries are shown, and only those can be used.
+// `question`: the question, given with the only lookup of its first round and with no other. The name of an item or
+// an item set that it holds then stands before a longer or shorter one in the arguments (NameAsked).
 std::string ExecuteTool(Player* player, std::string const& name, std::string const& argumentsJson,
-    bool* usable = nullptr, RowBook* rows = nullptr);
+    bool* usable = nullptr, RowBook* rows = nullptr, std::string_view question = {});
 
 // The name the last ExecuteTool call found nothing under, when it missed because nothing on this server is called
 // that; empty for any other result (a filter or a search that matched nothing, a bad argument). Read right after it.
@@ -196,6 +198,13 @@ bool IsTellingName(std::string_view words, std::string_view question, std::strin
 // A finished answer as plain text, each link shown as "[Name]": what the player reads. For the
 // evaluation record and for tests.
 std::string PlainAnswer(std::string_view linked);
+
+// A lookup's text with the distances it states in words (DistancesInWords), the words the lookups use themselves:
+// "a few steps away", "close by", "some way off", "far off".
+std::string DistancesAsWords(std::string_view text);
+
+// The name of a thing by its link ("quest:9793" gives "The Dead Mire"); empty when there is none.
+std::string ThingNameOf(std::string_view target);
 
 // A lookup result as the model reads it. Every entry that has a row ("... || handle R3") becomes
 // "R3 shows: <the row in plain words>. Also: <the entry's other facts>", so the model sees exactly

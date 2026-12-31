@@ -1096,6 +1096,114 @@ NameAny FindAny(std::span<NameIndex const* const> kinds, std::string_view text, 
     return any;
 }
 
+namespace
+{
+// Whether a word of a question can be what a word of a name was read from: the word itself, the start of it ("glad"
+// for "gladiators"), the word typed wrong ("hevy" for "heavy"), a number for a numeral ("deadly poison 9").
+bool ReadAs(std::string_view typed, std::string_view word)
+{
+    if (typed == word || (typed.size() > 3 && word.substr(0, typed.size()) == typed)
+        || (word.find_first_not_of("ivx") == std::string_view::npos
+            && typed.find_first_not_of("0123456789") == std::string_view::npos))
+        return true;
+
+    // Letters added, left out, changed or swapped with the next one: one in a short word, two in a longer one.
+    std::size_t const shorter = std::min(typed.size(), word.size());
+    std::size_t const allowed = shorter < 3 ? 0 : shorter < 5 ? 1 : 2;
+    if (!allowed || std::max(typed.size(), word.size()) - shorter > allowed)
+        return false;
+
+    std::vector<std::size_t> before;
+    std::vector<std::size_t> last(word.size() + 1);
+    std::vector<std::size_t> row(word.size() + 1);
+    for (std::size_t j = 0; j <= word.size(); ++j)
+        last[j] = j;
+
+    for (std::size_t i = 1; i <= typed.size(); ++i)
+    {
+        row[0] = i;
+        for (std::size_t j = 1; j <= word.size(); ++j)
+        {
+            row[j] = std::min({ last[j] + 1, row[j - 1] + 1, last[j - 1] + (typed[i - 1] == word[j - 1] ? 0 : 1) });
+            if (i > 1 && j > 1 && typed[i - 1] == word[j - 2] && typed[i - 2] == word[j - 1])
+                row[j] = std::min(row[j], before[j - 2] + 1);
+        }
+
+        before = last;
+        last = row;
+    }
+
+    return last.back() <= allowed;
+}
+}
+
+std::string NameAsked(NameIndex const& names, std::string_view question, std::string_view given,
+    std::function<bool(std::uint32_t given, std::uint32_t asked)> const& alike)
+{
+    std::string const asked = NormalName(question);
+    std::string const name = NormalName(given);
+    if (asked.empty() || name.empty())
+        return {};
+
+    auto const holds = [](std::string_view text, std::string_view part)
+    {
+        return text == part || HoldsWhole(text, part);
+    };
+    bool const said = holds(asked, name);
+    NameFound const own = names.FindExact(NameQuery(name), 1);
+    // The question's own words for a thing there is; or words that are neither the question's nor a name, which is
+    // for the search for close names.
+    if (said != own.Hits.empty())
+        return {};
+
+    std::vector<std::string_view> words;
+    EachWord(asked, [&words](std::string_view word) { words.push_back(word); });
+    // Every run of the question's words, the longest first.
+    for (std::size_t count = words.size(); count; --count)
+        for (std::size_t first = 0; first + count <= words.size(); ++first)
+        {
+            std::size_t const start = static_cast<std::size_t>(words[first].data() - asked.data());
+            std::size_t const end = static_cast<std::size_t>(words[first + count - 1].data() - asked.data())
+                + words[first + count - 1].size();
+            std::string_view const run = std::string_view(asked).substr(start, end - start);
+            if (run.size() > MaxNameQueryBytes || !(said ? HoldsWhole(run, name) : HoldsWhole(name, run)))
+                continue;
+
+            NameFound const found = names.FindExact(NameQuery(run), 1);
+            if (found.Hits.empty())
+                continue;
+
+            // The name given itself, said without its "the".
+            if (!said && found.Hits.front().Name == own.Hits.front().Name)
+                return {};
+
+            // Said by itself as well, beside the longer name: it can be meant as it stands.
+            if (said)
+                return holds(std::string_view(asked).substr(0, start ? start - 1 : 0), name)
+                    || holds(std::string_view(asked).substr(std::min(end + 1, asked.size())), name)
+                    ? std::string() : std::string(run);
+
+            // A word of the name given that the question has in another place, if typed wrong or cut short, was read
+            // there, not put in: "gret purple elekk" asks for the great one.
+            bool read = false;
+            EachWord(name, [&](std::string_view word)
+            {
+                for (std::size_t at = 0; !read && !holds(run, word) && at < words.size(); ++at)
+                    read = (at < first || at >= first + count) && ReadAs(words[at], word);
+            });
+            std::span<std::uint32_t const> const others = names.Ids(found.Hits.front().Name);
+            std::span<std::uint32_t const> const things = names.Ids(own.Hits.front().Name);
+            if (!read && std::any_of(things.begin(), things.end(), [&others, &alike](std::uint32_t thing)
+                {
+                    return std::any_of(others.begin(), others.end(),
+                        [&alike, thing](std::uint32_t other) { return alike(thing, other); });
+                }))
+                return std::string(run);
+        }
+
+    return {};
+}
+
 std::vector<std::string> RunNameSelfTests(std::size_t& passed)
 {
     std::vector<std::string> failures;
@@ -1569,6 +1677,48 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
             && gloves.InTier[3] == 1 && gloves.Hits[0].Kind == 0 && gloves.Hits[0].Hit.Tier == NameTier::Exact
             && gloves.Hits[1].Kind == 0 && gloves.Hits[1].Hit.Tier == NameTier::Close,
             "over all kinds the close names stand behind the names that match as written, as within a kind");
+    }
+
+    {
+        // The name a question holds against the one a lookup was given. Ids: a recipe is of the hundreds.
+        NameIndex names;
+        fill(names, 1, { "Purple Elekk", "Great Purple Elekk", "Redemption Armor", "Redemption Plate", "Linen Cloth",
+            "Bolt of Linen Cloth", "Savory Deviate Delight", "The Black Book" });
+        names.Add(107, "Recipe: Savory Deviate Delight");
+        names.Seal();
+        auto const alike = [](std::uint32_t given, std::uint32_t asked) { return given / 100 == asked / 100; };
+        auto const meant = [&names, &alike](char const* question, char const* given)
+        {
+            return NameAsked(names, question, given, alike);
+        };
+        expect(meant("where do i get the set redemption plate", "Redemption") == "redemption plate"
+            && meant("Where is the Black Book?", "Black").find("black book") != std::string::npos
+            && meant("redemption gear or redemption plate", "Redemption").empty()
+            && meant("where do i get redemption gear", "Redemption").empty(),
+            "a part of a name the question holds whole stands for that name, unless it is said by itself too");
+        expect(meant("can i afford purple elekk", "Great Purple Elekk") == "purple elekk"
+            && meant("is purple elekk a great mount", "Great Purple Elekk").empty()
+            && meant("can i afford great purple elekk", "Great Purple Elekk").empty()
+            && meant("where do i get great purple elekk", "Purple Elekk").empty()
+            && meant("how do i make savory deviate delight", "Recipe: Savory Deviate Delight").empty(),
+            "a name with a word the question does not have gives way to the shorter one of a like thing it holds");
+        names = NameIndex();
+        fill(names, 1, { "Purple Elekk", "Great Purple Elekk", "Deadly Poison", "Deadly Poison IX", "Satin Gloves",
+            "Gladiator's Satin Gloves", "Runecloth", "Bolt of Runecloth", "The Black Book" });
+        names.Seal();
+        expect(meant("can i afford gret purple elekk", "Great Purple Elekk").empty()
+            && meant("can i afford graet purple elekk", "Great Purple Elekk").empty()
+            && meant("where can i buy deadly poison 9", "Deadly Poison IX").empty()
+            && meant("where do i get glad satin gloves", "Gladiator's Satin Gloves").empty()
+            && meant("how do i make runecloth bolts", "Bolt of Runecloth").empty()
+            && meant("where is black book", "The Black Book").empty()
+            && meant("what does purple elekk cost", "Great Purple Elekk") == "purple elekk"
+            && meant("where do i get deadly poison", "Deadly Poison IX") == "deadly poison",
+            "a word the question has typed wrong, cut short or as a number is no word put to the name");
+        expect(meant("can i afford it", "Great Purple Elekk").empty() && meant("", "Redemption").empty()
+            && meant("purple elekk", "").empty() && meant("purple elekk", "Purple Elek").empty()
+            && NameAsked(NameIndex(), "purple elekk", "Great Purple Elekk", alike).empty(),
+            "a question without another name leaves the name a lookup was given");
     }
 
     // The search of 66,000 names above made this thread's working memory that large. It is given back: the

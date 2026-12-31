@@ -282,8 +282,9 @@ public:
 
     // Whether a "no" still stands. One beside rows of its own stands until a later lookup registers a plain
     // row; one that is all its lookup returned (a verdict alone counts as a "no") until a later lookup of the
-    // same kind does. A "no" that no longer stands was answered by that later lookup (a retry elsewhere,
-    // another way to the same thing) and is shown only with the rows it stands over.
+    // same kind does, or, for a verdict that links a thing, until a later lookup has a row that opens with that
+    // thing. A "no" that no longer stands was answered by that later lookup (a retry elsewhere, another way to the
+    // same thing) and is shown only with the rows it stands over.
     bool Standing(std::size_t noRow) const;
 
     // The rows that open the answer whatever the model writes: the "no" rows that stand, then the verdicts
@@ -373,7 +374,8 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // With `rows` the model also reads what the rows hold: an entry that has a row reads "<the row in plain words>.
 // Also: <the entry's own line>" (`plain` gives a row as the player reads it; a place the row labels stands in
 // it by its name), a verdict line keeps its opening words in front, and the note under a cut list becomes the
-// server's count of the entries, so that the model need not count them.
+// server's count of the entries, so that the model need not count them. Of a long list, and of the nearest few of
+// many, the entries without a row are left out: given them all, the model retold up to 36, one a line.
 std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
     std::function<std::string(std::string const& row)> const& plain = {});
 
@@ -384,6 +386,12 @@ std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
 // yards away"). Nothing inside a [[...]] marker is touched. Only for a text in which every count of yards is
 // such a distance: a spell's range is a fact of its own.
 std::string WithoutDistances(std::string_view text);
+
+// A lookup's text for that same reader with how far off a thing is in words (`words`, from the yards): ", 3654 yards
+// away" reads ", far off" and "about 957 yards north-west" reads "some way off to the north-west". Read as numbers,
+// which it may not name, three quests over 3,600 yards off became "all nearby". Only a distance behind ", " or
+// "about " that goes on with "away" or a direction is one: a spell's range stays, and so does every marker.
+std::string DistancesInWords(std::string_view text, std::function<std::string(float yards)> const& words);
 
 // "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
 // written after the name it stands for turns into. The bracket goes.
@@ -650,6 +658,24 @@ std::size_t UnfinishedNameStart(std::string_view line, std::vector<std::string> 
 // that neither `given` nor the question holds. An answer that states neither ("Your quest log is empty.", "Which
 // quest do you mean?") is not one. `answer`: with its styled parts as plain words (PlainStyles).
 bool FromMemory(std::string_view answer, std::string_view given, std::string_view question);
+
+// What an answer the model wrote alone says of how long the lists behind it are, held against the server's counts.
+struct ListCounts
+{
+    std::string              Text;    // the answer, with the lines in and the parts out
+    std::vector<std::string> Lines;   // the count lines put in ("(20 more not shown)")
+    std::size_t              Left = 0; // the sum of their counts
+    std::vector<std::string> Dropped; // the parts left out
+};
+
+// `shown`: the answer with its links; `results`: the texts of the lookups, with their row codes; `read`: all the
+// model read for it. Under the last line that names an entry of a list the lookup cut stands how many of its
+// entries the answer leaves out, as under a row answer, unless the answer ends by saying that number itself; each
+// section of a lookup is a list. `nameOf`: an entry the answer names without a link is known by it.
+// Behind the entries, a part of the model's own (up to a "; " or a full stop) with a number that is neither such a
+// count nor in anything it read is left out.
+ListCounts CountLists(std::string_view shown, std::string_view results, RowBook const& rows, std::string_view read,
+    LinkNameOf const& nameOf = {});
 
 // Runs the built-in checks of the functions above. Returns one line per failure; `passed` receives
 // the number of checks that held.

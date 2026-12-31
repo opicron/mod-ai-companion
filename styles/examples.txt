@@ -244,3 +244,7 @@ what glyphs can i use at level 25, which glyphs do i get at 50 (glyphs at a leve
 im 11 should i go to darkshore or arathi highlands, is westfall ok im 14 (the level the player says; one call for each zone) => zone_info {"zone":"Darkshore","level":11}
 where does a monk train, where is the demon hunter trainer (a class this game may not have: the class as the player wrote it) => find_nearby {"role":"class trainer","name":"monk"}
 can a horde player go into the exodar, can an alliance character enter orgrimmar (a side and a city of the other side) => flight_paths {"to":"The Exodar","for_faction":"horde"}
+can i afford the tome of cold weather flight, do i have enough money for this item, how much gold am i short of for it (no auction house named: the vendor's price against my own money) => lookup_item {"query":"Tome of Cold Weather Flight"}
+is there an auction house in felwood, is there a bank in ratchet, does moonglade have an inn (a service and a place are named, yes or no: never from memory) => find_nearby {"role":"auctioneer","zone":"Felwood"}
+is there a flight master in burning steppes, wheres the fp in caverns of time (the place as the player named it, not the zone it lies in) => find_nearby {"role":"flight master","zone":"Caverns of Time"}
+what level can a blood elf mage get a mount, when does a tauren hunter learn to ride (a race and a class are named: both) => class_spells {"riding":true,"race":"blood elf","class":"mage"}
