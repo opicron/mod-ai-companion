@@ -191,8 +191,10 @@ struct StreamHooks
 //    entries, the head of a list aside. The answer rests on the only lookup of the round with rows: those of an earlier
 //    round led to it, and one that only offers something stands beside it. Two lookups that are the parts of one whole
 //    (RowBook::NotePart: the herbs of a zone and its ore) open with one verdict each, in the order asked. Two on one
-//    thing (RowBook::NoteAbout) open with the one that tells more closely how to come by it. No row of a lookup that
-//    missed, nor of one beside it of the same kind: the model is told to look again. Nor of one that offers names
+//    thing (RowBook::NoteAbout) open with the one that tells more closely how to come by it. That a thing is not on now
+//    (RowBook::NoteNotNow) goes before whatever was looked up beside it, and a row registered as a "no" before a
+//    verdict that counts as one for standing alone. No row of a lookup that missed, nor of one beside it of the same
+//    kind: the model is told to look again. Nor of one that offers names
 //    alone (RowBook::NoteOffer): what it finds next is the answer. Nor of one that answers for several things
 //    (RowBook::NoteSeveral). Nor a row whose facts (RowBook::AddFacts) all stand in rows shown in an earlier round:
 //    the next one of its lookup opens instead.

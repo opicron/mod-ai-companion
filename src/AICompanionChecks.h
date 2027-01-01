@@ -426,6 +426,8 @@ public:
         std::size_t              Subject = 0;   // the row of the one thing it explains (NoteSubject); 0: none
         bool                     Scored = false; // its list is ranked by a score for the character (NoteScored)
         bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
+        std::size_t              CountOf = 0;     // its list is counted by this part of what it lists (NoteCountOf)
+        std::string              CountSays;       // the whole number and that part, each with what it counts
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
@@ -433,6 +435,7 @@ public:
         std::string              About;           // the one thing it is about (NoteAbout); empty: not said
         std::uint8_t             Way = 0;         // how closely it says how to come by that thing (NoteAbout)
         bool                     Several = false; // it answers for several things one by one (NoteSeveral)
+        bool                     NotNow = false;  // what it is about is not on now (NoteNotNow)
         bool                     SaysWhole = false; // it, or a list of it, is the whole answer (WholeInOrder ...)
         Adoption                 Adopted;
     };
@@ -475,6 +478,11 @@ public:
     // itself reads those as the answer (CodelessView). How many more there are is for the lookup to say, as of any
     // list it cuts: under an answer of rows that number is counted.
     void NoteNearest();
+    // The number of entries the lookup that is running gives its list is that of a part of what it lists (the kinds
+    // near the character's level, of all it can fight). `says` has the whole number first, with what it counts, then
+    // the part: a model that writes the whole answer itself reads that in the place of `part` (CodelessView), which it
+    // took for the whole.
+    void NoteCountOf(std::size_t part, std::string says);
     // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
     // later only the entries with a row (CodelessView). In an answer of rows they come with the lookup's opening
@@ -502,6 +510,10 @@ public:
     // conclusions. None of those answers the question ("which of those can I use" opened with the one that cannot be
     // used), so no row of it opens the answer before the model has written (see RowStream).
     void NoteSeveral();
+    // The lookup that is running is about something that is not on now (a holiday that does not run), and the first
+    // conclusion it writes says so. That opens the answer whatever is looked up beside it (see RowStream): the zone a
+    // festival is held in opened it with its levels.
+    void NoteNotNow();
 
     RowKind KindOf(std::size_t row) const;
     // Whether a conclusion was registered for the whole of its lookup (LeadPlace::Opens). Never one read from a

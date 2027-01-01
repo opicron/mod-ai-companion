@@ -2645,6 +2645,15 @@ void RowBook::NoteNearest()
         _lookups[_openLookup - 1].Nearest = true;
 }
 
+void RowBook::NoteCountOf(std::size_t part, std::string says)
+{
+    if (!_openLookup)
+        return;
+
+    _lookups[_openLookup - 1].CountOf = part;
+    _lookups[_openLookup - 1].CountSays = std::move(says);
+}
+
 void RowBook::NoteReadFirst(std::size_t entries)
 {
     if (_openLookup)
@@ -2693,6 +2702,12 @@ void RowBook::NoteSeveral()
 {
     if (_openLookup)
         _lookups[_openLookup - 1].Several = true;
+}
+
+void RowBook::NoteNotNow()
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].NotNow = true;
 }
 
 std::string RowBook::EndLookup(std::string result, bool usable)
@@ -3240,6 +3255,12 @@ nlohmann::json RowBook::Meta() const
             { "scored", lookup.Scored }, { "nearest", lookup.Nearest }, { "says_whole", lookup.SaysWhole },
             { "adopted", { { "verdicts", lookup.Adopted.Verdicts }, { "nos", lookup.Adopted.Nos },
                            { "wholes", lookup.Adopted.Wholes }, { "sections", lookup.Adopted.Sections } } } });
+        if (lookup.CountOf)
+        {
+            lookups.back()["count_of"] = lookup.CountOf;
+            lookups.back()["count_says"] = lookup.CountSays;
+        }
+
         if (lookup.ReadFirst)
             lookups.back()["read_first"] = *lookup.ReadFirst;
 
@@ -3254,6 +3275,9 @@ nlohmann::json RowBook::Meta() const
 
         if (lookup.Several)
             lookups.back()["several"] = true;
+
+        if (lookup.NotNow)
+            lookups.back()["not_now"] = true;
 
         if (!lookup.About.empty())
         {
@@ -3422,6 +3446,8 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             lookup.Scored = flag(entry, "scored", false);
             lookup.Nearest = flag(entry, "nearest", false);
             lookup.SaysWhole = flag(entry, "says_whole", false);
+            lookup.CountOf = number(entry, "count_of");
+            lookup.CountSays = text(entry, "count_says");
             if (field(entry, "read_first"))
                 lookup.ReadFirst = number(entry, "read_first");
 
@@ -3431,6 +3457,7 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
                 lookup.Whole = whole->get<std::string>();
 
             lookup.Several = flag(entry, "several", false);
+            lookup.NotNow = flag(entry, "not_now", false);
 
             if (nlohmann::json const* const about = field(entry, "about"); about && about->is_string())
             {
@@ -4325,15 +4352,19 @@ std::string InAll(std::size_t total)
 }
 
 // The server's word under a list or section of which that model reads the first `above` entries only. `total` is how
-// many entries there are, 0 when the server kept no count. Of the nearest few of many no number is given.
-std::string CutCount(std::size_t above, std::size_t total, bool nearest)
+// many entries there are, 0 when the server kept no count. Of the nearest few of many no number is given. Where the
+// lookup said that `total` is a part of what it lists, its own words have both numbers (RowBook::NoteCountOf).
+std::string CutCount(std::size_t above, std::size_t total, RowBook::Lookup const* lookup)
 {
     std::string const read = std::to_string(above) + " above are the ";
-    if (nearest)
+    if (lookup && lookup->Nearest)
         return "(The " + read + "nearest and the answer: say nothing of how many more there are.)";
 
     std::string const picks = read + "server's picks for the player and all that the answer lists.";
     // (Of this list: under the quests in progress "15 in all" was no number of the 19 in the log.)
+    if (total && lookup && total == lookup->CountOf)
+        return "(Counted by the server: there are " + lookup->CountSays + "; the " + picks + ")";
+
     return total ? InAll(total) + " in this list; the " + picks + ")"
                  : "(The " + picks + " The others rank lower: write no number of them.)";
 }
@@ -4483,7 +4514,7 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
                 std::size_t const above = section.Picks.size() + i;
                 std::size_t const total = above + rows.Lists()[list - 1].Taken
                     + std::strtoul(line.c_str() + digits, nullptr, 10);
-                read.Counts.emplace(rowless[i], lookup && lookup->Nearest ? CutCount(above, total, true)
+                read.Counts.emplace(rowless[i], lookup && lookup->Nearest ? CutCount(above, total, lookup)
                     : InAll(total) + " in this list" + line.substr(behind));
             }
 
@@ -4517,7 +4548,7 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
                 read.Unread.insert(start);
 
         read.Counts.emplace(section.End, CutCount(above, section.Hidden ? section.Picks.size() + section.Hidden
-            + opening(section) : 0, lookup && lookup->Nearest));
+            + opening(section) : 0, lookup));
     }
 
     return read;
@@ -4669,10 +4700,37 @@ struct EntryPlace
     std::string Key;          // PlaceKey; empty when it names no place, two, or one it is not in ("go to M")
     std::string Marker;
     std::string Rest;         // the entry without it: "[A] in M sells it" is "[A] sells it"
+    std::size_t Words = 0;    // how long the words of its row are in Rest
     std::string Holder;       // who has or gives the entry's thing there, as the entry names it: "[B]" of "[A] is sold
                               // by [B] in M"
     std::size_t HolderAt = 0; // where that stands in Rest
+    std::string Name;         // what its row opens with, "[A]"
+    std::string Said;         // what the row says of that, " sells it": entries of one place that say the same are one.
+                              // Empty when the row opens with no name or says nothing of it
+    std::string Who;          // Holder, or where it has none what it says: entries of one place go together by this
 };
+
+// A sentence under its place's name that has lost " in M" behind a verb: "[A] repairs" says what it did. A part that
+// only said where the thing is goes with the place ("[A] is level 44-45, found"), unless the sentence goes on behind it
+// ("stands there and brings out [B]"); how much of it is in that place is nothing without a word for it ("most
+// there"). All of these are words the server's own rows have. `rest`: what stands behind the place.
+void LeavePlace(std::string& out, std::string_view rest)
+{
+    static constexpr std::array<std::string_view, 4> bound = { "most", "most often", "best found", "it stands" };
+    static constexpr std::array<std::string_view, 7> whereabouts = { "is", "stands", "found", "entered", "entrance",
+        "its entrance is", "these wings are entered" };
+    std::size_t const from = out.find_last_of(",;]") + 1; // 0 where the sentence has none of them
+    std::string_view const part = Trimmed(std::string_view(out).substr(from));
+    if (std::any_of(bound.begin(), bound.end(), [part](std::string_view words) { return part.ends_with(words); }))
+        out += " there";
+    else if (from && std::find(whereabouts.begin(), whereabouts.end(), part) != whereabouts.end())
+    {
+        if (rest.empty() || std::string_view(".,;").find(rest.front()) != std::string_view::npos)
+            out.resize(out[from - 1] == ']' ? from : from - 1);
+        else if (!StartsWith(rest, " on ")) // "its entrance is on Kalimdor"
+            out += " there";
+    }
+}
 
 // `words`: how long the words of its row are, which say where it is for a player. The places that only its own line
 // behind them has stay there ("also sold at").
@@ -4680,9 +4738,16 @@ EntryPlace PlaceOfEntry(std::string_view entry, std::size_t words)
 {
     EntryPlace of;
     bool named = false; // the row's words name the place
+    bool passed = false; // those words are read
     std::string& out = of.Rest;
     for (std::size_t i = 0; i < entry.size();)
     {
+        if (!passed && i >= words)
+        {
+            of.Words = out.size();
+            passed = true;
+        }
+
         std::size_t const close = entry.compare(i, 6, "[[loc:") == 0 ? MarkerEnd(entry, i) : std::string_view::npos;
         if (close == std::string_view::npos)
         {
@@ -4726,11 +4791,10 @@ EntryPlace PlaceOfEntry(std::string_view entry, std::size_t words)
                 of.HolderAt = open;
             }
 
-            // Behind a thing the sentence can do without its place, a verb cannot.
             if (out.ends_with(','))
                 out.pop_back();
             else if (!out.ends_with(']') && !out.ends_with(')'))
-                out += " there";
+                LeavePlace(out, rest);
         }
         // (Not one of several with a number each: of "N (14), M (8)" the 8 would be left with N.)
         else if (out.ends_with(", ") && (rest.empty()
@@ -4742,6 +4806,9 @@ EntryPlace PlaceOfEntry(std::string_view entry, std::size_t words)
         else
             return {};
     }
+
+    if (!passed)
+        of.Words = out.size();
 
     return of.Key.empty() ? EntryPlace() : of;
 }
@@ -4823,6 +4890,59 @@ std::vector<std::string> MarkedParts(std::string_view row)
     return parts;
 }
 
+// Entries that differ in nothing but the name their rows open with, as one: "- Each of [A], [B] and [C] repairs. Also:
+// npc:1 A; npc:2 B; npc:3 C". Each of `lines` is its bullet, the name `names` has for it, `said` bytes that are the
+// same in all of them, and its own line. With "each" the sentence holds as the rows have it, whatever its verbs. What
+// the own lines have alike behind the names ("(vendor, repairs)") is said once as well.
+std::string AsOneEntry(std::vector<std::string> const& lines, std::vector<std::string> const& names, std::size_t said)
+{
+    std::string_view const also = " Also: ";
+    std::string sentence = lines.front().substr(2 + names.front().size(), said);
+    // A remark in brackets on the thing ("(level 39)") is read of the name in front of it: every name has it.
+    std::size_t const close = StartsWith(sentence, " (") ? sentence.find(')') : std::string::npos;
+    std::string const remark = close == std::string::npos ? std::string() : sentence.substr(0, close + 1);
+    sentence.erase(0, remark.size());
+    std::string out = StartsWith(sentence, " ") ? "- Each of " : "- ";
+    std::vector<std::string_view> own;   // what stands behind "Also:"
+    std::vector<std::string_view> facts; // that behind the id, the name and the title
+    for (std::size_t i = 0; i < lines.size(); ++i)
+    {
+        out += (!i ? "" : i + 1 == lines.size() ? " and " : ", ") + names[i] + remark;
+        std::string_view line = std::string_view(lines[i]).substr(2 + names[i].size() + said);
+        std::size_t const at = line.find(also);
+        if (at == std::string_view::npos)
+            continue;
+
+        line = line.substr(at + also.size());
+        std::string_view const name = std::string_view(names[i]).substr(1, names[i].size() - 2);
+        std::size_t const named = line.find(name);
+        std::size_t end = named == std::string_view::npos ? line.size() : named + name.size();
+        if (line.compare(end, 2, " <") == 0)
+            end = std::min(line.find('>', end), line.size() - 1) + 1;
+
+        own.push_back(line);
+        facts.push_back(line.substr(end));
+    }
+
+    bool const alike = own.size() == lines.size() && !facts.front().empty()
+        && std::count(facts.begin(), facts.end(), facts.front()) == static_cast<std::ptrdiff_t>(facts.size());
+    std::string more;
+    for (std::string_view const line : own)
+        more += (more.empty() ? "" : "; ")
+            + std::string(alike ? line.substr(0, line.size() - facts.front().size()) : line);
+
+    if (alike)
+        more += "; each of them: "
+            + std::string(facts.front().substr(std::min(facts.front().find_first_not_of(" ,-"), facts.front().size())));
+
+    // "[A] and [B], each of them Mage Trainer."
+    out += StartsWith(sentence, ", ") ? ", each of them" + sentence.substr(1) : sentence;
+    if (std::string_view(".!?").find(out.back()) == std::string_view::npos)
+        out += '.';
+
+    return more.empty() ? out : out + std::string(also) + more;
+}
+
 // Row codes for a reader: "R1, R3 to R6".
 std::string CodeList(std::vector<std::size_t> const& rows)
 {
@@ -4843,11 +4963,14 @@ std::string CodeList(std::vector<std::size_t> const& rows)
     return out;
 }
 
+constexpr std::string_view TheSame = "the same"; // in an entry, for who has its thing where a line above names them
+
 // A view with what the entries of a list share said once: the place they are in, who has their things there, and the
 // marked parts of their rows (a price, a level, a side). What holds for every entry of a list stands in one line above
 // them, a place that only some of them share above those, and in none of these entries. A model that read it in every
 // line wrote it in every line, and said of all what it saw in most. Amounts of money that differ are given as a span.
-// Entries of one place are put together, unless the order of their list says something of its own. `shared`: the same
+// Entries of one place are put together, unless the order of their list says something of its own, and those whose rows
+// differ in nothing but the name are one entry: given five lines "[A] repairs" it wrote five. `shared`: what they share
 // by row codes, for a model that has read the entries as they stood.
 std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries, RowBook const& rows,
     std::function<std::string(std::string const& row)> const& plain, std::string* shared)
@@ -4960,8 +5083,8 @@ std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries
             span = plain("[[money:" + std::to_string(least) + "]]") + " to "
                 + plain("[[money:" + std::to_string(most) + "]]") + std::string(behind);
 
-        // The entries by their place, and those of one place by who has their things there: each where the first of
-        // them stands, or only where they stand together anyway.
+        // The entries by their place, and those of one place by who has their things there, or else by what they say:
+        // each where the first of them stands, or only where they stand together anyway.
         std::size_t rowed = 0;
         for (std::size_t i = first; i < last && !rowed; ++i)
             rowed = entries[i].Row;
@@ -4973,7 +5096,24 @@ std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries
         bool moved = false;
         std::vector<EntryPlace> places;
         for (std::size_t i = 0; i < count; ++i)
-            places.push_back(PlaceOfEntry(lines[i], words[i]));
+        {
+            EntryPlace place = PlaceOfEntry(lines[i], words[i]);
+            // A conclusion on the entry's own line is of that one entry, and two things of one name are told apart.
+            std::string const* const row = plain ? rows.Find(entries[first + i].Row) : nullptr;
+            std::size_t const name = indent + 2;
+            if (row && StartsWith(*row, "[[") && ThingIdLength(*row, 2)
+                && lines[i].find(VerdictPrefix) == std::string::npos)
+                place.Name = plain(row->substr(0, row->find("]]") + 2));
+
+            if (!place.Name.empty() && name + place.Name.size() < place.Words
+                && place.Rest.compare(name, place.Name.size(), place.Name) == 0
+                && std::none_of(places.begin(), places.end(),
+                    [&place](EntryPlace const& other) { return other.Name == place.Name; }))
+                place.Said = place.Rest.substr(name + place.Name.size(), place.Words - name - place.Name.size());
+
+            place.Who = place.Holder.empty() ? place.Said : place.Holder;
+            places.push_back(std::move(place));
+        }
 
         using Group = std::vector<std::size_t>;
         auto const apart = [&](Group const& from, std::string EntryPlace::* by)
@@ -5001,7 +5141,7 @@ std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries
         std::vector<Group> const byPlace = apart(every, &EntryPlace::Key);
         std::vector<std::vector<Group>> byHolder;
         for (Group const& group : byPlace)
-            byHolder.push_back(apart(group, &EntryPlace::Holder));
+            byHolder.push_back(apart(group, &EntryPlace::Who));
 
         bool const all = byPlace.size() == 1;
         if (same.empty() && span.empty() && byPlace.size() == count)
@@ -5048,9 +5188,6 @@ std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries
             note(every, ", not the same for all: " + span);
         }
 
-        if (moved)
-            out += margin + "(The entries below are put together by place, no longer in the order named above.)\n";
-
         std::string listed;
         for (std::size_t g = 0; g < byPlace.size(); ++g)
         {
@@ -5078,19 +5215,36 @@ std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries
                     note(group, ": " + holder);
                 }
 
-                for (std::size_t const i : group)
+                for (Group const& alike : apart(group, &EntryPlace::Said))
                 {
-                    std::string line = placed ? places[i].Rest : lines[i];
-                    if (held)
+                    std::vector<std::string> told;
+                    std::vector<std::string> names;
+                    std::size_t said = places[alike.front()].Said.size();
+                    for (std::size_t const i : alike)
                     {
-                        DropHolder(line, places[i].HolderAt + holder.size(), holder);
-                        line.replace(places[i].HolderAt, holder.size(), "the same");
+                        std::string line = placed ? places[i].Rest : lines[i];
+                        if (held)
+                        {
+                            DropHolder(line, std::max(places[i].Words, places[i].HolderAt + holder.size()), holder);
+                            line.replace(places[i].HolderAt, holder.size(), TheSame);
+                        }
+
+                        told.push_back(line.substr(indent));
+                        names.push_back(places[i].Name);
                     }
 
-                    listed += under + (headed ? "  " : "") + line.substr(indent) + "\n";
+                    if (held && places[alike.front()].HolderAt < places[alike.front()].Words)
+                        said += TheSame.size() - holder.size();
+
+                    listed += under + (headed ? "  " : "")
+                        + (told.size() > 1 ? AsOneEntry(told, names, said) : told.front()) + "\n";
                 }
             }
         }
+
+        if (moved)
+            out += margin + "(The entries below are put together by what they share, no longer in the order named "
+                            "above.)\n";
 
         listed.pop_back(); // the last line's break stands in the view behind it
         out += listed;
@@ -5127,6 +5281,7 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
     std::string out;
     std::vector<ViewEntry> entries;
     std::vector<std::size_t> picked; // the entries with a row above the present line, since the last count
+    std::vector<std::string> concluded; // the rows of the conclusions above it, in plain words
     for (std::size_t start = 0; start < result.size();)
     {
         std::size_t const end = std::min(result.find('\n', start), result.size());
@@ -5176,6 +5331,19 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
             shows = plain ? std::string(Trimmed(plain(NamedPlaces(*row, nameOf, told)))) : std::string();
             for (std::size_t at = shows.find("  "); at != std::string::npos; at = shows.find("  ", at + 3))
                 shows.replace(at, 2, " | ");
+
+            // A conclusion that begins with all a conclusion above it says ("[X] stands in Y." and "[X] stands in Y. He
+            // teaches ...", of which a player is shown the longer one) has here what it adds.
+            if (kind != RowKind::Plain && !shows.empty())
+            {
+                std::size_t said = 0;
+                for (std::string const& above : concluded)
+                    if (above.back() == '.' && StartsWith(shows, above + " "))
+                        said = std::max(said, above.size() + 1);
+
+                concluded.push_back(shows);
+                shows.erase(0, said);
+            }
         }
 
         // The server's conclusion about this one entry: beside rows it becomes a verdict line with the entry's
@@ -7427,6 +7595,17 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 "a line that opens with the sentence of its row is read once by the model that writes alone");
         }
         {
+            RowBook book;
+            std::string const verdict = "Verdict (worked out by the server): ";
+            std::string const text = verdict + "npc:5 Ann, a trainer"
+                + book.Add("[[npc:5]], Trainer, stands in Y.", RowKind::Verdict) + "\n" + verdict + "not for you"
+                + book.Add("[[npc:5]], Trainer, stands in Y. She teaches 6 spells.", RowKind::Verdict) + "\n";
+            expect(CodelessView(text, &book, plain)
+                    == verdict + "[npc:5], Trainer, stands in Y. Also: npc:5 Ann, a trainer\n" + verdict
+                       + "She teaches 6 spells. Also: not for you\n",
+                "a conclusion that goes on from one above it is read as what it adds");
+        }
+        {
             // A place carries its name in its marker: the longest name in front, else the zone's.
             auto const nameEnds = [](std::string_view text) -> std::size_t
             {
@@ -7532,8 +7711,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                        "[[npc:2]], Smith, stands in [[loc:33:27.5:77.5:Stranglethorn Vale (Booty Bay)]]." }, false,
                        shared)
                     == "Found:\n(Counted by the server, the same for each of the 2 below: in "
-                       "[[loc:33:28.3:75.5:Booty Bay]].)\n- [npc:1] repairs there. Also: entry 1\n"
-                       "- [npc:2], Smith, stands there. Also: entry 2\n"
+                       "[[loc:33:28.3:75.5:Booty Bay]].)\n- [npc:1] repairs. Also: entry 1\n"
+                       "- [npc:2], Smith. Also: entry 2\n"
                 && shared == "- R1, R2, the same for each: in [[loc:33:28.3:75.5:Booty Bay]]\n",
                 "a place all the entries are in is said once above them, whichever of its names they have");
 
@@ -7542,7 +7721,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 "[[quest:3]] comes from [[npc:3]] in [[loc:40:56.4:47.6:Westfall (Hill)]]." };
             shared.clear();
             expect(readOf(mixed, false, shared)
-                    == "Found:\n(The entries below are put together by place, no longer in the order named above.)\n"
+                    == "Found:\n(The entries below are put together by what they share, no longer in the order named "
+                       "above.)\n"
                        "In [[loc:40:54.0:53.0:Hill]]:\n"
                        "  - [quest:1] comes from [npc:1]. Also: entry 1\n"
                        "  - [quest:3] comes from [npc:3]. Also: entry 3\n"
@@ -7554,6 +7734,42 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                        "Also: entry 2\n- [quest:3] comes from [npc:3] in [[loc:") != std::string::npos
                 && shared.empty(),
                 "a list ranked by score keeps its order");
+
+            std::vector<std::string> const alike = { "[[npc:1]] repairs in [[loc:33:28.3:75.5:Bay]].",
+                "[[npc:2]] repairs in [[loc:33:35.8:10.7:Camp]].",
+                "[[npc:3]], Smith, stands in [[loc:33:28.3:75.5:Bay]].",
+                "[[npc:4]] repairs in [[loc:33:28.3:75.5:Bay]].",
+                "[[npc:5]], Smith, stands in [[loc:33:28.3:75.5:Bay]].",
+                "[[npc:6]] repairs in [[loc:33:28.3:75.5:Bay]]." };
+            expect(readOf(alike, false, shared)
+                    == "Found:\n(The entries below are put together by what they share, no longer in the order named "
+                       "above.)\nIn [[loc:33:28.3:75.5:Bay]]:\n"
+                       "  - Each of [npc:1], [npc:4] and [npc:6] repairs. Also: entry 1; entry 4; entry 6\n"
+                       "  - [npc:3] and [npc:5], each of them Smith. Also: entry 3; entry 5\n"
+                       "- [npc:2] repairs in [[loc:33:35.8:10.7:Camp]]. Also: entry 2\n"
+                && readOf(alike, true, shared).find("Each of") == std::string::npos,
+                "entries of one place that differ in nothing but the name are one entry, in a ranked list only next to "
+                "each other");
+            expect(readOf({ "[[quest:1]] ([[dim:level 5]]) comes from [[npc:1]] in [[loc:1:1.0:1.0:Town]].",
+                       "[[quest:2]] ([[dim:level 5]]) comes from [[npc:1]] in [[loc:1:1.0:1.0:Town]].",
+                       "[[quest:3]] ([[dim:level 6]]) comes from [[npc:1]] in [[loc:1:1.0:1.0:Town]]." }, false, shared)
+                        .ends_with("- Each of [quest:1] ([dim:level 5]) and [quest:2] ([dim:level 5]) comes from the "
+                                   "same. Also: entry 1; entry 2\n- [quest:3] ([dim:level 6]) comes from the same. "
+                                   "Also: entry 3\n"),
+                "a level stays with each name of several entries that became one");
+            expect(readOf({ "[[npc:1]] is a boss in [[dungeon:9]], entered in [[loc:1:1.0:1.0:Town]].",
+                       "[[object:2]] stands in [[loc:1:1.0:1.0:Town]] and brings out [[npc:3]]." }, false, shared)
+                        .ends_with(".)\n- [npc:1] is a boss in [dungeon:9]. Also: entry 1\n- [object:2] stands there "
+                                   "and brings out [npc:3]. Also: entry 2\n"),
+                "a door under its place's name is not told again, and a sentence that goes on behind it is whole");
+            expect(readOf({ "[[npc:1]] is [[dim:level 4]], found in [[loc:1:1.0:1.0:Town]].",
+                       "[[object:2]] is rare; about 7 up at once, most in [[loc:1:1.0:1.0:Town]].",
+                       "[[dungeon:3]] is old; its entrance is in [[loc:1:1.0:1.0:Town]] on Kalimdor.",
+                       "[[dungeon:4]] is new; its entrance is in [[loc:1:1.0:1.0:Town]]." }, false, shared)
+                        .ends_with(".)\n- [npc:1] is [dim:level 4]. Also: entry 1\n- [object:2] is rare; about 7 up "
+                                   "at once, most there. Also: entry 2\n- [dungeon:3] is old; its entrance is on "
+                                   "Kalimdor. Also: entry 3\n- [dungeon:4] is new. Also: entry 4\n"),
+                "under its place's name an entry says nothing of where it is, and keeps how much of it is there");
 
             shared.clear();
             expect(readOf({ "[[item:1]] is sold by [[npc:1]] in [[loc:1:1.0:1.0:Town]], [[money:5]], [[bad:other "
@@ -7579,10 +7795,24 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 text = list.EndLookup(text, true);
                 expect(CodelessView(text, &list, plain)
                         == "Found:\n(Counted by the server, the same for each of the 2 below: [npc:1] in "
-                           "[[loc:1:1.0:1.0:Town]].)\n- [quest:1] comes from the same. Also: quest:1 (level 5), close "
-                           "by\n- [quest:2] comes from the same. Also: quest:2 - needs [[loc:1:3.0:3.0:Hill]] (14), "
+                           "[[loc:1:1.0:1.0:Town]].)\n- Each of [quest:1] and [quest:2] comes from the same. Also: "
+                           "quest:1 (level 5), close by; quest:2 - needs [[loc:1:3.0:3.0:Hill]] (14), "
                            "[[loc:1:2.0:2.0:Town]] (8), 5c\n",
                     "who has the things of all is in no entry's own line, and a place with a number keeps it");
+            }
+            {
+                RowBook list;
+                list.BeginLookup("find", "{}");
+                std::string text = "Found:\n";
+                for (std::string const id : { "item:1", "item:2" })
+                    text += "- " + id + " from npc:1 npc:1" + list.Add("[[" + id + "]] is sold by [[npc:1]] in "
+                        "[[loc:1:1.0:1.0:Town]] every day, while open.") + "\n";
+
+                text = list.EndLookup(text, true);
+                expect(CodelessView(text, &list, plain).ends_with(".)\n- Each of [item:1] and [item:2] is sold by the "
+                        "same every day, while open. Also: item:1; item:2; each of them: from npc:1 npc:1\n"),
+                    "what the own lines of entries that became one have alike is said once, and the row's words behind "
+                    "who has the thing stay");
             }
 
             shared.clear();
@@ -7700,7 +7930,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         }
         {
             // The entry a conclusion picks stands in none of the lines of the list under it, or in the first of them.
-            auto const readOf = [&plain](int picked)
+            auto const readOf = [&plain](int picked, std::size_t part = 0)
             {
                 RowBook cut;
                 cut.BeginLookup("find creatures", "{}");
@@ -7711,12 +7941,25 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                     text += "- npc:" + std::to_string(i)
                         + (i == picked ? std::string() : cut.Add("[[npc:" + std::to_string(i) + "]]")) + "\n";
 
-                return CodelessView(cut.EndLookup(KeepTopRows(text, 6, cut, true, 12), true), &cut, plain);
+                if (part)
+                    cut.NoteCountOf(part, "40 kinds in all here, 13 of them near its level");
+
+                text = cut.EndLookup(KeepTopRows(text, 6, cut, true, 12), true);
+                RowBook recorded;
+                recorded.Load(cut.All());
+                recorded.LoadMeta(cut.Meta());
+                std::string const read = CodelessView(text, &cut, plain);
+                return CodelessView(text, &recorded, plain) == read ? read : std::string();
             };
             expect(readOf(3).ends_with("Also: npc:7" + under(13, 6))
                 && readOf(13).ends_with("Also: npc:6" + under(13, 6))
                 && readOf(20).ends_with("Also: npc:6" + under(12, 6)),
                 "an entry that opens the answer and has no row of its own in the list is counted with it");
+            expect(readOf(3, 13).ends_with("Also: npc:7\n(Counted by the server: there are 40 kinds in all here, 13 of "
+                                           "them near its level; the 6 above are the server's picks for the player and "
+                                           "all that the answer lists.)\n")
+                && readOf(3, 9).ends_with("Also: npc:7" + under(13, 6)),
+                "a list counted by a part of what it holds gives the whole number, and the part as one");
         }
         {
             // A list its lookup cut and counted itself, with no note under it, of entries that link nothing.

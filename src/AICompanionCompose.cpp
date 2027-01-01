@@ -2659,6 +2659,22 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, st
     if (!out.empty())
         return out;
 
+    // What is asked about is not on now (NoteNotNow): said before anything looked up beside it. Of two lookups about it
+    // the one that tells more closely how to come by it says so; two different things leave it to the model.
+    RowBook::Lookup const* off = nullptr;
+    bool apart = false;
+    for (std::size_t i = before; i < lookups.size(); ++i)
+        if (lookups[i].Usable && lookups[i].NotNow)
+        {
+            apart = apart || (off && off->About != lookups[i].About);
+            if (!off || off->Way < lookups[i].Way)
+                off = &lookups[i];
+        }
+
+    if (std::size_t const verdict = off && !apart ? FirstVerdict(rows, *off, {}) : 0;
+        verdict && !rows.ToldBy(verdict, told))
+        return { verdict };
+
     // Beside a call of the same kind that missed, one that found something may be a guess at the same name: two made-up
     // names for the vendor of an emblem, and the one that exists sells flasks. The model looks again or takes it.
     auto const guessed = [&lookups, before](RowBook::Lookup const& lookup)
@@ -2675,6 +2691,10 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, st
                 && !(lookups[i].Offer && rows.KindOf(row) == RowKind::Verdict))
                 out.push_back(row);
 
+    // A "no" goes before a conclusion that only counts as one for standing alone: "can I wear it" opened with the
+    // classes that can, and "you cannot" came under them.
+    std::stable_partition(out.begin(), out.end(),
+        [&rows](std::size_t row) { return rows.KindOf(row) == RowKind::No; });
     if (!out.empty())
         return out;
 
@@ -4763,6 +4783,50 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         };
         expect(early(twoItems(true)).empty() && !early(twoItems(false)).empty(),
             "no row of a lookup that answers for several things opens the answer");
+
+        // "Where do I go for the Lunar Festival", which does not run now, with the zone it is held in looked up too,
+        // and with its items beside its quests: that it is off opens the answer, and is said once.
+        auto const festival = [&](bool zone, bool off)
+        {
+            RowBook book;
+            for (int i = 0; i < 2; ++i)
+            {
+                bool const place = zone && i;
+                book.BeginLookup(place ? "explain zone" : i ? "find quests" : "find items", "{}");
+                book.NoteAbout(place ? "area 493" : "holiday 7", place ? 0 : std::uint8_t(i));
+                std::string text = Entry(book, verdict + "so it is.", place ? "Moonglade is for levels 37-48."
+                    : i ? "It is not running now; it lasts 21 days." : "It is not running now.");
+                if (!place)
+                {
+                    book.AddFacts(book.Size(), { "holiday 7 is not running" });
+                    if (off)
+                        book.NoteNotNow();
+
+                    text += Entry(book, verdict + "a vendor.", "Its vendor " + std::to_string(i) + " stands there.")
+                        + Entry(book, "- a", "[[quest:" + std::to_string(i + 1) + "]] is one.");
+                }
+
+                book.EndLookup(book.AdoptMarkers(text), true);
+            }
+
+            RowBook loaded;
+            loaded.Load(book.All());
+            loaded.LoadMeta(book.Meta());
+            return loaded;
+        };
+        expect(early(festival(true, true)) == Handles{ 1 } && early(festival(true, false)) == Handles{ 4 }
+            && early(festival(false, true)) == Handles{ 4 }
+            && streamed("R1\nR2\nR6\n", festival(false, true)).find("R1") == std::string::npos,
+            "what is not on now opens the answer whatever stands beside it, and is said once");
+
+        // "Can I wear it": the classes that can, and that the asker cannot, both alone in their lookup.
+        RowBook wear;
+        wear.BeginLookup("explain item", "{}");
+        std::string worn = Entry(wear, verdict + "by class.", "[[item:1]] can be used by Warrior.");
+        worn += "Verdict (worked out by the server): (this says no; the server shows it first) not for it."
+            + wear.Add("You cannot use [[item:1]].", RowKind::No) + "\n";
+        wear.EndLookup(wear.AdoptMarkers(worn), true);
+        expect(early(wear) == Handles{ 2, 1 }, "a no goes before a verdict that stands alone beside it");
 
         // Where a thing is sold and what it is, asked side by side: the first opens, in whichever order they came.
         auto const sides = [&](std::string const& other, std::uint8_t first, std::uint8_t second)

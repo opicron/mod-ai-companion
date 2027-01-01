@@ -303,3 +303,4 @@ what can i make with first aid, what can i cook now, what can my tailoring make 
 what can my blacksmithing make that i can use, which things from leatherworking can i wear (of ONE profession, what the character can use) => profession_info {"profession":"Blacksmithing","list":"can_use"}
 show me the npcs around me, who is around here, which npcs are near me => find_nearby {}
 what friendly npcs in gadgetzan, which npcs are in ratchet, who can i find in a named town (everyone there, no service named) => find_nearby {"zone":"Gadgetzan"}
+where is the weapon master anskehwa, where is innkeeper skindel (a service and the name of the NPC that has it: the name as typed, also misspelled) => find_nearby {"role":"weapon master","name":"anskehwa"}

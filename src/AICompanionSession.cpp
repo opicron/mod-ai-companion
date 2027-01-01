@@ -1809,6 +1809,10 @@ std::string RecordedResult(Job& job, ToolCall& call)
         nearest != recorded.end() && nearest->is_boolean() && nearest->get<bool>())
         job.Rows.NoteNearest();
 
+    if (auto const of = recorded.find("count_of"), says = recorded.find("count_says");
+        of != recorded.end() && of->is_number_unsigned() && says != recorded.end() && says->is_string())
+        job.Rows.NoteCountOf(of->get<std::size_t>(), says->get<std::string>());
+
     if (auto const first = recorded.find("read_first"); first != recorded.end() && first->is_number_unsigned())
         job.Rows.NoteReadFirst(first->get<std::size_t>());
 
@@ -1824,6 +1828,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
     if (auto const several = recorded.find("several");
         several != recorded.end() && several->is_boolean() && several->get<bool>())
         job.Rows.NoteSeveral();
+
+    if (auto const off = recorded.find("not_now"); off != recorded.end() && off->is_boolean() && off->get<bool>())
+        job.Rows.NoteNotNow();
 
     if (auto const about = recorded.find("about"); about != recorded.end() && about->is_string())
     {
@@ -1988,6 +1995,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                                                     && job.Rows.Lookups().back().Scored },
                                     { "nearest", job.Rows.Lookups().size() > lookupsBefore
                                                      && job.Rows.Lookups().back().Nearest } });
+            if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().CountOf)
+            {
+                job.Lookups.back()["count_of"] = job.Rows.Lookups().back().CountOf;
+                job.Lookups.back()["count_says"] = job.Rows.Lookups().back().CountSays;
+            }
+
             if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().ReadFirst)
                 job.Lookups.back()["read_first"] = *job.Rows.Lookups().back().ReadFirst;
 
@@ -2002,6 +2015,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 
             if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().Several)
                 job.Lookups.back()["several"] = true;
+
+            if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().NotNow)
+                job.Lookups.back()["not_now"] = true;
 
             if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().About.empty())
             {
