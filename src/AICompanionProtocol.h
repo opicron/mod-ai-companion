@@ -10,7 +10,7 @@
 // A message is at most 255 bytes including the envelope.
 //
 //   client -> server                      server -> client
-//   HELLO~<protocol>                      READY~<protocol>[~travel]~way[~history] | OFF~<reason>
+//   HELLO~<protocol>[~<answer>]           READY~<protocol>[~travel]~way[~history]~answer:<answer> | OFF~<reason>
 //   REQ~<id>~<i>/<n>~<text chunk>         D~<id>~<escaped text>
 //   CANCEL~<id>                           END~<id>
 //   RESET                                 ERR~<id>~<reason>
@@ -27,6 +27,10 @@
 // answer is a NOTE, which the addon prints as a line of its own. READY carries
 // "travel" when the player may use GO, "way" when the server answers WAY, and "history" when
 // it still remembers this login's conversation.
+//
+// HELLO carries the form of answer the player chose in the addon ("rows", "model" or "both", as AICompanion.Answer;
+// empty: what that setting says) from protocol 7 on, and is sent again when the choice changes. READY says what the
+// setting is.
 //
 // WAY asks where a link's target is, seen from where the player stands now (kinds as for GO): the
 // addon sends it on a click on a link that no waypoint came with (see \Lp below). WP is the place,
@@ -93,8 +97,8 @@ constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
 // 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links;
 // 5: what NPC and quest links say of the player who asked, as it is when the link is sent; 6: how far a walk leads to a
-// place, behind the label of its link
-constexpr unsigned         ProtocolVersion = 6;
+// place, behind the label of its link; 7: the addon says which form of answer the player wants
+constexpr unsigned         ProtocolVersion = 7;
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

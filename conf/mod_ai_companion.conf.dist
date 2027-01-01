@@ -246,30 +246,32 @@ AICompanion.Style = ""
 
 # AICompanion.Answer
 #     Description: Who writes the answer a player gets. "rows": the server
-#                  writes the lines from the rows its lookups prepare and
-#                  the model adds one sentence; AICompanion.Style names the
-#                  row style. "model": the model writes the whole answer
-#                  from the lookup results, in the style "prose" (prose.txt
-#                  in AICompanion.StylesDir; without that file the built-in
-#                  style). It is sent while it is written. The server turns
-#                  the names and ids the lookups gave into links, checks
-#                  every link and labels places; it adds no line of its own
-#                  and takes none out. "both", for testing in the game: the
-#                  row answer as with "rows", sent as soon as it is
-#                  complete; under it the server's line "Written by the
-#                  model:" and then, while it is written, the answer the
-#                  model writes alone from the same lookups, made by one more
-#                  model call as
+#                  writes the lines from the rows its lookups prepare and the
+#                  model adds one sentence; AICompanion.Style names the row
+#                  style. "model": the model writes the whole answer from the
+#                  lookup results, in the style "prose" (prose.txt in
+#                  AICompanion.StylesDir; without that file the built-in
+#                  style). It is sent while it is written. The server turns the
+#                  names and ids the lookups gave into links, checks every link
+#                  and labels places; it adds no line of its own and takes none
+#                  out. "both", for testing in the game: the row answer as with
+#                  "rows", sent as soon as it is complete; under it the
+#                  server's line "Written by the model:" and then, while it is
+#                  written, the answer the model writes alone from the same
+#                  lookups, made by one more model call as
 #                  AICompanion.EvalAlsoModel describes, in the same answer
 #                  before it is closed. Where that call brings no answer, a
 #                  line says so (with the reason for game masters and with
 #                  AICompanion.Debug). The conversation history keeps the row
 #                  answer only. When AICompanion.Style names a style without
 #                  rows, "both" answers as that style alone. Any other value
-#                  counts as "rows" and is logged when the settings are
-#                  loaded. The console command follows this setting when its
-#                  style is "default" ("both" answers it with rows only; its
-#                  second answer comes from AICompanion.EvalAlsoModel); a
+#                  counts as "rows" and is logged when the settings are loaded.
+#                  A player can choose another of the three in the addon's
+#                  options (version 0.9.21); that choice stands in for this
+#                  setting for that player, calls included: only "both" makes a
+#                  second one. The console command follows this setting when
+#                  its style is "default" ("both" answers it with rows only;
+#                  its second answer comes from AICompanion.EvalAlsoModel); a
 #                  style named there ("prose", "handles") is used whatever is
 #                  set here.
 #     Default:     "rows"

@@ -11,8 +11,8 @@ local PREFIX = "AICMP"
 -- 2: styled parts and money (see BuildLink); 3: place links may carry a label; 4: object links may carry the
 -- gathering skill a node needs, dungeon links the Dungeon Finder's levels; 5: NPC links may carry how the NPC
 -- stands to the player, quest links the level the quest is taken from and how far the player is with it; 6: the link
--- of a place a walk leads to may carry how far that walk is
-local PROTOCOL = 6
+-- of a place a walk leads to may carry how far that walk is; 7: HELLO says which form of answer the player chose
+local PROTOCOL = 7
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -30,6 +30,8 @@ local DEFAULTS = {
     alpha = 85,        -- background opacity
     scale = 100,
     scrollStep = 40,   -- pixels per scrollbar arrow click or wheel notch
+    paragraphGap = 7,  -- pixels a run of empty lines in an answer takes: enough to set two parts of it apart
+    rowGap = 2,        -- pixels between one row and the next
     keepTranscript = true,
 }
 
@@ -47,8 +49,6 @@ local function ApplyFont(target)
     target:SetFont((FONTS[db.font] or FONTS[1]).path, db.fontSize)
 end
 local ENTRY_GAP = 8            -- pixels between transcript entries
-local BLANK_LINE_HEIGHT = 7    -- pixels a run of empty lines in an answer takes: enough to set the
-                               -- closing sentence apart from the rows above it
 local INPUT_HISTORY = 30       -- questions the input box remembers for the up and down keys
 local HISTORY_RING = 200       -- size of the box's own history ring (see where it is set up)
 local HISTORY_END = "\226\128\139"  -- a zero-width space: the marker between newest and oldest
@@ -898,7 +898,7 @@ local function MeasureLine(line, width)
     -- with the same font, width and text does.
     measure:SetWidth(width)
     measure:SetText(line)
-    return math.max(measure:GetHeight(), 12) + 2
+    return math.max(measure:GetHeight(), 12) + db.rowGap
 end
 
 -- One SimpleHTML block per line of text. A block holding several paragraphs
@@ -957,13 +957,13 @@ local function Relayout()
             local afterBlank = false
             for line in (text .. "\n"):gmatch("(.-)\n") do
                 if line:match("^%s*$") then
-                    -- Several empty lines in a row take no more room than one.
-                    if not afterBlank then
-                        afterBlank = true
-                        total = total + BLANK_LINE_HEIGHT
-                    end
+                    -- Several empty lines in a row take no more room than one, and none where no text follows.
+                    afterBlank = true
                 else
-                    afterBlank = false
+                    if afterBlank then
+                        afterBlank = false
+                        total = total + db.paragraphGap
+                    end
                     used = used + 1
                     local block = blocks[used]
                     if not block then
@@ -1233,6 +1233,12 @@ local function SendRaw(payload)
     SendAddonMessage(PREFIX, payload, "WHISPER", UnitName("player"))
 end
 
+-- The greeting: the protocol, and the form of answer the player chose ("rows", "model" or "both"; nothing said: the
+-- server's setting). Sent again when the choice changes. A server from before protocol 7 reads the number only.
+local function SendHello()
+    SendRaw("HELLO~" .. PROTOCOL .. "~" .. (db.answer or ""))
+end
+
 -- Splits text into pieces of at most `size` bytes without cutting a UTF-8 sequence.
 local function SplitUtf8(text, size)
     local pieces = {}
@@ -1306,7 +1312,7 @@ local function Ask(text)
     end
     if not state.ready then
         -- Maybe the handshake was lost; try again alongside the request.
-        SendRaw("HELLO~" .. PROTOCOL)
+        SendHello()
     end
 
     state.nextId = state.nextId + 1
@@ -1356,6 +1362,8 @@ local function OnServerMessage(message)
         state.off = nil
         state.travel = rest:find("~travel", 1, true) ~= nil
         state.way = rest:find("~way", 1, true) ~= nil
+        -- What the server's own setting is; nil: a server that does not let the player choose.
+        state.serverAnswer = rest:match("~answer:(%a+)")
         -- The panel shows a saved transcript, but the server only remembers a
         -- conversation for as long as the character stays logged in. Mark where
         -- its memory starts, unless it says it still has the conversation (a
@@ -1503,6 +1511,13 @@ local function OpenOptions()
     InterfaceOptionsFrame_OpenToCategory(optionsPanel)
 end
 
+-- The forms an answer can take, and the one a click on the button leads to.
+local ANSWERS = {
+    rows = { label = "rows from the server", next = "model" },
+    model = { label = "written by the model", next = "both" },
+    both = { label = "both, the rows first", next = "rows" },
+}
+
 local function CreateOptions()
     local panel = CreateFrame("Frame", "AICompanionOptions", UIParent)
     panel.name = "AI Companion"
@@ -1516,14 +1531,15 @@ local function CreateOptions()
     hint:SetText("The panel can also be resized by dragging its bottom-right corner.")
 
     local refreshers = {}
-    -- The options window gives a panel about 410 pixels of height; the rows below are spaced to fit.
+    -- The options window gives a panel about 410 pixels of height and of width: the sliders stand in two columns.
     local y = -84
+    local column = 0
 
     local function AddSlider(key, label, low, high, step, suffix)
         local name = "AICompanionOption_" .. key
         local slider = CreateFrame("Slider", name, panel, "OptionsSliderTemplate")
-        slider:SetPoint("TOPLEFT", panel, "TOPLEFT", 24, y)
-        slider:SetWidth(260)
+        slider:SetPoint("TOPLEFT", panel, "TOPLEFT", 24 + column * 200, y)
+        slider:SetWidth(165)
         slider:SetMinMaxValues(low, high)
         slider:SetValueStep(step)
         _G[name .. "Low"]:SetText(low .. suffix)
@@ -1544,7 +1560,10 @@ local function CreateOptions()
             slider:SetValue(db[key])
             ShowValue(db[key])
         end)
-        y = y - 38
+        column = 1 - column
+        if column == 0 then
+            y = y - 38
+        end
     end
 
     AddSlider("fontSize", "Font size", 8, 24, 1, "")
@@ -1553,6 +1572,8 @@ local function CreateOptions()
     AddSlider("alpha", "Background opacity", 0, 100, 5, "%")
     AddSlider("scale", "Panel scale", 50, 200, 5, "%")
     AddSlider("scrollStep", "Scroll speed", 10, 200, 10, " px")
+    AddSlider("paragraphGap", "Empty lines", 0, 30, 1, " px")
+    AddSlider("rowGap", "Between rows", 0, 20, 1, " px")
 
     local fontButton = CreateFrame("Button", "AICompanionOption_font", panel, "UIPanelButtonTemplate")
     fontButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y + 8)
@@ -1568,6 +1589,30 @@ local function CreateOptions()
     end)
     local buttonRow = y + 8
     y = y - 22
+
+    -- Who writes the answer. The server makes only the calls the choice needs: one answer, or both.
+    local answerButton = CreateFrame("Button", "AICompanionOption_answer", panel, "UIPanelButtonTemplate")
+    answerButton:SetPoint("TOPLEFT", panel, "TOPLEFT", 20, y + 4)
+    answerButton:SetWidth(390)
+    answerButton:SetHeight(22)
+    local function ShowAnswer()
+        local chosen = ANSWERS[db.answer or state.serverAnswer]
+        answerButton:SetText("Answer: " .. (chosen and chosen.label or "as the server is set"))
+        -- Nothing to choose while the server has not said that it can be chosen.
+        if state.serverAnswer then
+            answerButton:Enable()
+        else
+            answerButton:Disable()
+        end
+    end
+    answerButton:SetScript("OnClick", function()
+        local chosen = ANSWERS[db.answer or state.serverAnswer] or ANSWERS.both
+        db.answer = chosen.next
+        ShowAnswer()
+        SendHello()
+    end)
+    table.insert(refreshers, ShowAnswer)
+    y = y - 26
 
     local debugBox = CreateFrame("CheckButton", "AICompanionOption_debug", panel,
         "InterfaceOptionsCheckButtonTemplate")
@@ -2035,7 +2080,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         end
         CreateUI()
         CreateOptions()
-        SendRaw("HELLO~" .. PROTOCOL)
+        SendHello()
     elseif event == "PLAYER_LOGOUT" then
         db.transcript, db.npcInfo, db.dungeonInfo, db.memberInfo, db.placeNames = nil, nil, nil, nil, nil
         db.objectInfo, db.wayInfo, db.questInfo = nil, nil, nil

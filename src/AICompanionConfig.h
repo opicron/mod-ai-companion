@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace AICompanion
 {
@@ -48,6 +49,13 @@ struct Config
     uint32_t    travelMinSecurity = 2;
     bool        debug = false;
 };
+
+// Puts one of the values of AICompanion.Answer ("rows", "model", "both") into `config`. False, and nothing changed, for
+// any other. It decides which calls a question makes: only "both" makes one for a second answer.
+bool SetAnswer(Config& config, std::string_view answer);
+
+// The value `config` holds.
+char const* AnswerName(Config const& config);
 
 // "https://host:port" of a URL: what may be written to a log.
 std::string UrlOrigin(std::string const& url);

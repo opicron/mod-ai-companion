@@ -344,6 +344,7 @@ struct Session
     // older one shows the fields behind a quest's title as part of it.
     bool                 LinkStanding = false;
     bool                 LinkWalks = false; // it reads how far a walk leads to a place (protocol 6); off likewise
+    std::string          Answer; // the form of answer the player chose in the addon; empty: AICompanion.Answer
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
@@ -691,7 +692,10 @@ void HandleRequest(Player* player, Session& session, Config const& config, std::
         return;
     }
 
-    Submit(player, session, config, std::string(id), DefaultStyle(config), false);
+    // The form of answer the player chose stands in for AICompanion.Answer, and with it which calls are made.
+    Config own = config;
+    SetAnswer(own, session.Answer);
+    Submit(player, session, own, std::string(id), DefaultStyle(own), false);
 }
 
 void Finish(Job& job, std::string error)
@@ -3585,12 +3589,16 @@ void HandleMessage(Player* player, std::string_view payload)
             session.LinkLevels = protocol >= 4;
             session.LinkStanding = protocol >= 5;
             session.LinkWalks = protocol >= 6;
+            // From protocol 7 on the form of answer the player chose; empty, or a word that is none, is the setting.
+            std::string_view const answer = NextField(rest);
+            Config scratch;
+            session.Answer = SetAnswer(scratch, answer) ? std::string(answer) : std::string();
             remembers = !session.History.empty();
         }
 
         Send(player, !config.enabled ? std::string("OFF~disabled")
             : "READY~" + std::to_string(ProtocolVersion) + (MayTravel(player, config) ? "~travel" : "")
-                  + "~way" + (remembers ? "~history" : ""));
+                  + "~way" + (remembers ? "~history" : "") + "~answer:" + AnswerName(config));
         return;
     }
 

@@ -114,7 +114,7 @@ public:
         AICompanion::Config const config = AICompanion::GetConfig();
         handler->PSendSysMessage("AI companion settings reloaded: answer \"{}\", style \"{}\", temperature {}, "
             "thinking {}, model {}, EvalAlsoModel {}.",
-            config.answerByModel ? "model" : config.answerBoth ? "both" : "rows", config.style,
+            AnswerName(config), config.style,
             config.temperature, config.thinking ? "on" : "off", config.model, config.evalAlsoModel ? "on" : "off");
         return true;
     }

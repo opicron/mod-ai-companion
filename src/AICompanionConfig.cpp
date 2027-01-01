@@ -40,6 +40,21 @@ std::string UrlOrigin(std::string const& url)
     return url.substr(0, hostStart) + host;
 }
 
+bool SetAnswer(Config& config, std::string_view answer)
+{
+    if (answer != "rows" && answer != "model" && answer != "both")
+        return false;
+
+    config.answerByModel = answer == "model";
+    config.answerBoth = answer == "both";
+    return true;
+}
+
+char const* AnswerName(Config const& config)
+{
+    return config.answerByModel ? "model" : config.answerBoth ? "both" : "rows";
+}
+
 void LoadConfig()
 {
     Config c;
@@ -71,8 +86,6 @@ void LoadConfig()
     c.stylesDir       = sConfigMgr->GetOption<std::string>("AICompanion.StylesDir", "");
     c.style           = sConfigMgr->GetOption<std::string>("AICompanion.Style", "");
     std::string const answer = sConfigMgr->GetOption<std::string>("AICompanion.Answer", "rows");
-    c.answerByModel   = answer == "model";
-    c.answerBoth      = answer == "both";
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
     c.shortDefinitions = sConfigMgr->GetOption<bool>("AICompanion.ShortDefinitions", false);
     c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", true);
@@ -98,7 +111,7 @@ void LoadConfig()
         c.systemPrompt = DefaultSystemPrompt;
 
     // Any other value is a typing mistake: it is said here, once for each load, and counts as "rows".
-    if (answer != "rows" && answer != "model" && answer != "both")
+    if (!SetAnswer(c, answer))
         LOG_ERROR("module.aicompanion", "mod-ai-companion: AICompanion.Answer is \"{}\", which is none of \"rows\", "
             "\"model\" and \"both\"; answers are written as rows", answer);
 
