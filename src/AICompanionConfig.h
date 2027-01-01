@@ -23,6 +23,7 @@ struct Config
     bool        thinking = false;
     bool        thinkingFirstCallOnly = false; // reason only before the first model call of a question
     uint32_t    thinkingTokens = 1500;
+    std::string thinkingEffort = "low";        // reasoning_effort sent where the model is to reason
     bool        primeCache = false; // send the unchanging start of the request on its own before a question
     uint32_t    primeIdleSeconds = 0; // send it once when no question followed an answer for so long; 0: never
     uint32_t    cacheBlockTokens = 0; // the model server's cache block, for the filler (FillerTokens); 0: no filler
@@ -39,6 +40,7 @@ struct Config
     std::string style;
     bool        answerByModel = false; // AICompanion.Answer "model": the model writes the whole answer (style "prose")
     bool        answerBoth = false;    // AICompanion.Answer "both": rows, then the model-written answer under them
+    bool        secondContinues = false; // that second answer goes on behind the row answer, in the same conversation
     std::string compactTools; // experiment: compact tools that stand in for several lookups ("me,route")
     bool        shortDefinitions = false; // the lookups offered with their short descriptions (ToolDefinitionsFor)
     bool        compose = true; // a complete rows answer is put together by the composer (AICompanionCompose.h)

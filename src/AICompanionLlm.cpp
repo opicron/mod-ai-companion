@@ -163,7 +163,7 @@ private:
             for (auto const& call : *calls)
                 HandleToolCallDelta(call);
 
-        for (char const* const field : { "reasoning", "reasoning_content" })
+        for (char const* const field : { "reasoning_content", "reasoning" })
             if (auto const reasoning = delta->find(field); reasoning != delta->end() && reasoning->is_string())
             {
                 NoteOutput(!reasoning->get_ref<std::string const&>().empty());
@@ -271,7 +271,7 @@ struct Corrections
     bool NoTemperature = false;
     bool CompletionTokens = false; // wants max_completion_tokens instead of max_tokens
     bool NoStreamOptions = false;
-    bool NoTemplateArguments = false; // no chat_template_kwargs, so no switch for reasoning
+    bool NoReasoningEffort = false; // no reasoning_effort, so no switch for reasoning
 };
 
 std::mutex CorrectionsMutex;
@@ -291,7 +291,7 @@ bool LearnRejection(std::string const& key, std::string const& field)
     Corrections& known = CorrectionsByModel[key];
     bool& flag = field == "temperature" ? known.NoTemperature
                : field == "max_tokens" ? known.CompletionTokens
-               : field == "chat_template_kwargs" ? known.NoTemplateArguments : known.NoStreamOptions;
+               : field == "reasoning_effort" ? known.NoReasoningEffort : known.NoStreamOptions;
     if (flag)
         return false;
 
@@ -313,8 +313,8 @@ void Apply(Corrections const& corrections, nlohmann::json& body)
     if (corrections.NoStreamOptions)
         body.erase("stream_options");
 
-    if (corrections.NoTemplateArguments)
-        body.erase("chat_template_kwargs");
+    if (corrections.NoReasoningEffort)
+        body.erase("reasoning_effort");
 }
 
 // A connection that stood idle for longer than this is not used again: something on the way may have dropped it

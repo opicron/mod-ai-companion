@@ -11,6 +11,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <type_traits>
 
 namespace AICompanion
@@ -223,7 +224,7 @@ bool IsTransientStatus(int status)
 std::string RejectedParameter(std::string_view errorBody)
 {
     static constexpr std::array<std::string_view, 4> fields =
-        { "chat_template_kwargs", "stream_options", "temperature", "max_tokens" };
+        { "reasoning_effort", "stream_options", "temperature", "max_tokens" };
     static constexpr std::array<std::string_view, 10> rejections =
     {
         "unsupported", "not supported", "does not support", "unrecognized", "unknown parameter", "unknown field",
@@ -482,6 +483,19 @@ nlohmann::json QuestionMessages(QuestionParts const& parts, bool inQuestion, std
 
     messages.push_back({ { "role", "user" }, { "content", std::move(asked) } });
     return messages;
+}
+
+nlohmann::json MessagesAfter(nlohmann::json sent, std::string const& answer, std::string const& note)
+{
+    if (!answer.empty())
+        sent.push_back({ { "role", "assistant" }, { "content", answer } });
+
+    if (!sent.empty() && sent.back().value("role", std::string()) == "user")
+        sent.back()["content"] = sent.back()["content"].get<std::string>() + "\n\n" + note;
+    else
+        sent.push_back({ { "role", "user" }, { "content", note } });
+
+    return sent;
 }
 
 std::string ArgumentProblem(nlohmann::json const& parameters, nlohmann::json const& arguments)
@@ -2675,6 +2689,12 @@ void RowBook::NoteAbout(std::string thing, std::uint8_t way)
     _lookups[_openLookup - 1].Way = way;
 }
 
+void RowBook::NoteSeveral()
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].Several = true;
+}
+
 std::string RowBook::EndLookup(std::string result, bool usable)
 {
     if (!_openLookup)
@@ -3232,6 +3252,9 @@ nlohmann::json RowBook::Meta() const
         if (!lookup.Whole.empty())
             lookups.back()["part_of"] = lookup.Whole;
 
+        if (lookup.Several)
+            lookups.back()["several"] = true;
+
         if (!lookup.About.empty())
         {
             lookups.back()["about"] = lookup.About;
@@ -3406,6 +3429,8 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             lookup.Names = flag(entry, "names", false);
             if (nlohmann::json const* const whole = field(entry, "part_of"); whole && whole->is_string())
                 lookup.Whole = whole->get<std::string>();
+
+            lookup.Several = flag(entry, "several", false);
 
             if (nlohmann::json const* const about = field(entry, "about"); about && about->is_string())
             {
@@ -3764,6 +3789,50 @@ NamedLine NameRows(std::string_view line, RowBook const& rows, std::vector<std::
     }
 
     out.Text = InlineHandles(text, rows, listed, true);
+    return out;
+}
+
+std::string WithoutCodes(std::string_view text, RowBook const& rows, bool whole)
+{
+    std::string out;
+    for (std::size_t start = 0; start < text.size();)
+    {
+        std::size_t const end = std::min(text.find('\n', start), text.size());
+        std::string_view const line = text.substr(start, end - start);
+        start = end + 1;
+        CodeLine const read = ReadCodeLine(line, rows);
+        bool const codesAlone = read.Kind == CodeLine::Type::Entry && read.Note.empty();
+        if (read.Kind == CodeLine::Type::Nothing || (codesAlone && !whole))
+            continue;
+
+        if (codesAlone)
+        {
+            std::string entries;
+            for (std::size_t const row : read.Rows)
+                entries += (entries.empty() ? "" : "\n") + WithoutWalks(*rows.Find(row));
+
+            out += entries;
+        }
+        else
+        {
+            // The code of a row that nothing names (its one link is a waypoint, which is drawn as nothing) is still
+            // there: "this", as for a row that is a sentence about several things (InlineHandles).
+            std::string const named = NameRows(line, rows).Text;
+            for (std::size_t i = 0; i < named.size();)
+            {
+                std::size_t number = 0;
+                std::size_t length = 0;
+                bool const left = (i == 0 || !IsWord(named[i - 1]))
+                    && ReadHandle(std::string_view(named).substr(i), number, length) && rows.Find(number);
+                out += left ? std::string("this") : std::string(1, named[i]);
+                i += left ? length : 1;
+            }
+        }
+
+        if (end < text.size())
+            out += '\n';
+    }
+
     return out;
 }
 
@@ -4466,7 +4535,8 @@ std::string CountNote(RowBook::CutLine const& note, std::size_t picked, std::siz
 }
 
 // The row of an entry in front of the entry's own line: "<the row in plain words>. Also: <the line>". The
-// line keeps its indent and its bullet, that of a conclusion (`concludes`) its opening words up to the colon.
+// line keeps its indent and its bullet, that of a conclusion (`concludes`) its opening words up to the colon. A line
+// that opens with the row's very words, as a sentence, adds only what follows them.
 std::string WithRowWords(std::string const& line, std::string const& shows, bool concludes)
 {
     std::size_t text = std::min(line.find_first_not_of(' '), line.size());
@@ -4489,7 +4559,11 @@ std::string WithRowWords(std::string const& line, std::string const& shows, bool
     if (std::string_view(".!?:").find(shows.back()) == std::string_view::npos)
         out += '.';
 
-    std::string_view const own = Trimmed(std::string_view(line).substr(text));
+    std::string_view own = Trimmed(std::string_view(line).substr(text));
+    bool const sentence = std::string_view(".!?").find(shows.back()) != std::string_view::npos;
+    if (own == shows || (sentence && StartsWith(own, shows)))
+        own = Trimmed(own.substr(shows.size()));
+
     return own.empty() ? out : out + " Also: " + std::string(own);
 }
 
@@ -4567,11 +4641,470 @@ std::string NamedMarkers(std::string_view line, LinkNameOf const& nameOf,
 
     return out;
 }
+
+// An entry in the text CodelessView makes of a result: where its line begins and ends, how long the row's words are
+// that open it (0: none), and its row (0: it has none).
+struct ViewEntry
+{
+    std::size_t At = 0;
+    std::size_t End = 0;
+    std::size_t Words = 0;
+    std::size_t Row = 0;
+};
+
+// What tells a place apart, by whichever of its names a marker has: "33 Booty Bay", of "Stranglethorn Vale (Booty
+// Bay)" too.
+std::string PlaceKey(PlaceMarker const& place)
+{
+    std::string_view name = place.Label;
+    if (std::size_t const open = name.rfind(" ("); open != std::string_view::npos && name.back() == ')')
+        name = name.substr(open + 2, name.size() - open - 3);
+
+    return std::string(place.Spot.substr(4, place.Spot.find(':', 4) - 4)) + " " + std::string(name);
+}
+
+// An entry apart from its place, for the entries that stand under that place's name.
+struct EntryPlace
+{
+    std::string Key;          // PlaceKey; empty when it names no place, two, or one it is not in ("go to M")
+    std::string Marker;
+    std::string Rest;         // the entry without it: "[A] in M sells it" is "[A] sells it"
+    std::string Holder;       // who has or gives the entry's thing there, as the entry names it: "[B]" of "[A] is sold
+                              // by [B] in M"
+    std::size_t HolderAt = 0; // where that stands in Rest
+};
+
+// `words`: how long the words of its row are, which say where it is for a player. The places that only its own line
+// behind them has stay there ("also sold at").
+EntryPlace PlaceOfEntry(std::string_view entry, std::size_t words)
+{
+    EntryPlace of;
+    bool named = false; // the row's words name the place
+    std::string& out = of.Rest;
+    for (std::size_t i = 0; i < entry.size();)
+    {
+        std::size_t const close = entry.compare(i, 6, "[[loc:") == 0 ? MarkerEnd(entry, i) : std::string_view::npos;
+        if (close == std::string_view::npos)
+        {
+            out += entry[i++];
+            continue;
+        }
+
+        PlaceMarker place;
+        bool const known = ReadPlace(entry.substr(i + 2, close - i - 2), place) && !place.Label.empty();
+        std::string_view const marker = entry.substr(i, close + 2 - i);
+        bool const first = known && of.Key.empty();
+        bool const extra = named && i >= words;
+        if (first)
+        {
+            of.Key = PlaceKey(place);
+            of.Marker = std::string(marker);
+            named = i < words;
+        }
+        else if (!known || PlaceKey(place) != of.Key)
+        {
+            if (!extra)
+                return {};
+
+            out += marker;
+            i = close + 2;
+            continue;
+        }
+
+        i = close + 2;
+        std::string_view const rest = entry.substr(i);
+        if (out.ends_with(" in "))
+        {
+            out.resize(out.size() - 4);
+            std::size_t const open = out.ends_with(']') ? out.rfind('[') : std::string::npos;
+            std::size_t const before = open == std::string::npos || !open ? open : out.rfind(']', open);
+            // Not the entry's own thing, and not the second of two ("[A] and [B]").
+            constexpr std::size_t both = std::string_view("] and ").size();
+            if (first && before != std::string::npos && before < open && open - before > both)
+            {
+                of.Holder = out.substr(open);
+                of.HolderAt = open;
+            }
+
+            // Behind a thing the sentence can do without its place, a verb cannot.
+            if (out.ends_with(','))
+                out.pop_back();
+            else if (!out.ends_with(']') && !out.ends_with(')'))
+                out += " there";
+        }
+        // (Not one of several with a number each: of "N (14), M (8)" the 8 would be left with N.)
+        else if (out.ends_with(", ") && (rest.empty()
+            || std::string_view(",;.|)").find(rest.front()) != std::string_view::npos || StartsWith(rest, " - ")
+            || (StartsWith(rest, " (") && rest.find_first_not_of("0123456789", 2) != rest.find(')'))))
+            out.resize(out.size() - 2);
+        else if (extra)
+            out += marker;
+        else
+            return {};
+    }
+
+    return of.Key.empty() ? EntryPlace() : of;
+}
+
+// The entry's own line behind the row's words (from `from` on) without who has or gives its thing, where a heading has
+// said that: "quest:153 Red Leather Bandanas (level 15) from npc:878 Scout Galiaan, close by" goes without the part
+// that holds the id. Only a part of its own, up to a comma, a dash or the end, and not the first of several. `holder`:
+// the name in square brackets.
+void DropHolder(std::string& line, std::size_t from, std::string_view holder)
+{
+    std::string const name = " " + std::string(holder.substr(1, holder.size() - 2));
+    for (std::size_t at = line.find(name, from); at != std::string::npos; at = line.find(name, at + 1))
+    {
+        std::size_t const id = line.rfind(' ', at - 1) + 1;
+        std::size_t const end = at + name.size();
+        if (id <= from || ThingIdLength(line, id) != at - id
+            || (end < line.size() && line[end] != ',' && line.compare(end, 3, " - ") != 0)
+            || (end + 2 < line.size() && ThingIdLength(line, end + 2)))
+            continue;
+
+        std::size_t const mark = line.find_last_of("),", id);
+        std::size_t const dash = line.rfind(" - ", id);
+        std::size_t begin = mark == std::string::npos ? 0 : mark + (line[mark] == ')' ? 1 : 0);
+        begin = std::max(begin, dash == std::string::npos ? 0 : dash);
+        if (begin > from)
+            line.erase(begin, end - begin);
+
+        return;
+    }
+}
+
+// What a row says of its entry in a marked part of its own, a styled one or an amount of money, as it stands there:
+// behind a comma (", [[money:2000]] for 5", ", [[bad:other faction]]") or in round brackets right behind the entry's
+// thing (" ([[dim:level 15]])"). None that links something.
+std::vector<std::string> MarkedParts(std::string_view row)
+{
+    std::vector<std::string> parts;
+    auto const keep = [&parts](std::string_view part, std::size_t front)
+    {
+        for (std::string_view const kind : { "[[money:", "[[dim:", "[[good:", "[[warn:", "[[bad:" })
+            if (StartsWith(part.substr(front), kind) && part.find("[[", front + 2) == std::string_view::npos)
+                parts.emplace_back(part);
+    };
+
+    std::size_t from = std::string_view::npos; // the comma of the part that is being read
+    std::size_t depth = 0;
+    bool opened = false; // the entry's thing has been read
+    for (std::size_t i = 0; i < row.size(); ++i)
+    {
+        if (std::size_t const close = row.compare(i, 2, "[[") == 0 ? row.find("]]", i) : std::string_view::npos;
+            close != std::string_view::npos)
+        {
+            std::size_t const next = row.find_first_not_of(' ', close + 2);
+            if (std::size_t const end = opened || next == std::string_view::npos || row.compare(next, 3, "([[") != 0
+                    ? std::string_view::npos : row.find("]])", next); end != std::string_view::npos)
+                keep(" " + std::string(row.substr(next, end + 3 - next)), 2);
+
+            // (A waypoint stands between the thing and what follows it.)
+            opened = opened || next == std::string_view::npos || row.compare(next, 6, "[[loc:") != 0;
+            i = close + 1;
+            continue;
+        }
+
+        depth += row[i] == '(' ? 1 : 0;
+        depth -= row[i] == ')' && depth ? 1 : 0;
+        if (depth || std::string_view(",;.").find(row[i]) == std::string_view::npos
+            || (i + 1 < row.size() && row[i + 1] != ' '))
+            continue;
+
+        if (from != std::string_view::npos)
+            keep(row.substr(from, i - from), 2);
+
+        from = row[i] == ',' ? i : std::string_view::npos;
+    }
+
+    if (from != std::string_view::npos)
+        keep(row.substr(from), 2);
+
+    return parts;
+}
+
+// Row codes for a reader: "R1, R3 to R6".
+std::string CodeList(std::vector<std::size_t> const& rows)
+{
+    std::string out;
+    for (std::size_t i = 0; i < rows.size();)
+    {
+        std::size_t last = i;
+        while (last + 1 < rows.size() && rows[last + 1] == rows[last] + 1)
+            ++last;
+
+        if (last == i + 1)
+            last = i;
+
+        out += (i ? ", R" : "R") + std::to_string(rows[i]) + (last > i ? " to R" + std::to_string(rows[last]) : "");
+        i = last + 1;
+    }
+
+    return out;
+}
+
+// A view with what the entries of a list share said once: the place they are in, who has their things there, and the
+// marked parts of their rows (a price, a level, a side). What holds for every entry of a list stands in one line above
+// them, a place that only some of them share above those, and in none of these entries. A model that read it in every
+// line wrote it in every line, and said of all what it saw in most. Amounts of money that differ are given as a span.
+// Entries of one place are put together, unless the order of their list says something of its own. `shared`: the same
+// by row codes, for a model that has read the entries as they stood.
+std::string SayOnce(std::string_view view, std::vector<ViewEntry> const& entries, RowBook const& rows,
+    std::function<std::string(std::string const& row)> const& plain, std::string* shared)
+{
+    std::string out;
+    std::size_t done = 0; // how much of the view has gone into `out`
+    std::map<std::string, std::string> named; // the places named so far, each with its first marker
+    auto const pass = [&](std::size_t to)
+    {
+        for (std::size_t at = view.find("[[loc:", done); at < to; at = view.find("[[loc:", at + 1))
+        {
+            PlaceMarker place;
+            std::size_t const close = MarkerEnd(view, at);
+            if (close != std::string_view::npos && ReadPlace(view.substr(at + 2, close - at - 2), place)
+                && !place.Label.empty())
+                named.emplace(PlaceKey(place), view.substr(at, close + 2 - at));
+        }
+
+        out.append(view.substr(done, to - done));
+        done = to;
+    };
+    auto const indentAt = [view](std::size_t at)
+        { return std::min(view.find_first_not_of(' ', at), view.size()) - at; };
+
+    for (std::size_t first = 0, last = 0; first < entries.size(); first = last)
+    {
+        std::size_t const indent = indentAt(entries[first].At);
+        for (last = first + 1; last < entries.size() && entries[last].At == entries[last - 1].End + 1
+                 && indentAt(entries[last].At) == indent;)
+            ++last;
+
+        // An entry with lines of its own under it keeps its place in front of them.
+        if (last > first + 1 && entries[last - 1].End + 1 < view.size() && view[entries[last - 1].End + 1] != '\n'
+            && indentAt(entries[last - 1].End + 1) > indent)
+            --last;
+
+        std::size_t const count = last - first;
+        if (count < 2)
+            continue;
+
+        std::vector<std::string> lines;
+        std::vector<std::vector<std::string>> marked; // by entry
+        std::vector<std::size_t> words;
+        bool haveRows = static_cast<bool>(plain);
+        for (std::size_t i = first; i < last; ++i)
+        {
+            lines.emplace_back(view.substr(entries[i].At, entries[i].End - entries[i].At));
+            words.push_back(entries[i].Words);
+            std::string const* const row = rows.Find(entries[i].Row);
+            marked.push_back(row ? MarkedParts(*row) : std::vector<std::string>());
+            haveRows = haveRows && row && entries[i].Words;
+        }
+
+        // The marked parts every row has.
+        std::vector<std::string> same;
+        for (std::string const& part : haveRows ? marked.front() : std::vector<std::string>())
+        {
+            std::string const text = plain(part);
+            bool const bracket = part.front() == ' ';
+            std::vector<std::size_t> found; // where it stands in each entry
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                std::string_view const own = std::string_view(lines[i]).substr(0, words[i]);
+                std::size_t at = own.find(text);
+                while (at != std::string_view::npos && !bracket && at + text.size() < own.size()
+                    && std::string_view(",;.").find(own[at + text.size()]) == std::string_view::npos)
+                    at = own.find(text, at + 1);
+
+                if (at != std::string_view::npos
+                    && std::find(marked[i].begin(), marked[i].end(), part) != marked[i].end())
+                    found.push_back(at);
+            }
+
+            if (found.size() < count)
+                continue;
+
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                lines[i].erase(found[i], text.size());
+                words[i] -= text.size();
+            }
+
+            same.push_back(text.substr(2, text.size() - (bracket ? 3 : 2)));
+        }
+
+        // One amount of money in each, of the same number of things, and not the same amount.
+        std::string span;
+        std::string_view const money = ", [[money:";
+        std::uint64_t least = 0;
+        std::uint64_t most = 0;
+        std::string_view behind;
+        bool amounts = haveRows;
+        for (std::size_t i = 0; i < count && amounts; ++i)
+        {
+            auto const isMoney = [money](std::string const& part) { return StartsWith(part, money); };
+            auto const part = std::find_if(marked[i].begin(), marked[i].end(), isMoney);
+            amounts = part != marked[i].end() && std::count_if(marked[i].begin(), marked[i].end(), isMoney) == 1;
+            if (!amounts)
+                break;
+
+            std::uint64_t const copper = std::strtoull(part->c_str() + money.size(), nullptr, 10);
+            std::string_view const rest = std::string_view(*part).substr(part->find("]]") + 2);
+            amounts = !i || rest == behind;
+            behind = rest;
+            least = i ? std::min(least, copper) : copper;
+            most = i ? std::max(most, copper) : copper;
+        }
+
+        if (amounts && least < most)
+            span = plain("[[money:" + std::to_string(least) + "]]") + " to "
+                + plain("[[money:" + std::to_string(most) + "]]") + std::string(behind);
+
+        // The entries by their place, and those of one place by who has their things there: each where the first of
+        // them stands, or only where they stand together anyway.
+        std::size_t rowed = 0;
+        for (std::size_t i = first; i < last && !rowed; ++i)
+            rowed = entries[i].Row;
+
+        std::size_t const number = rows.LookupOf(rowed);
+        RowBook::Lookup const* const lookup = number && number <= rows.Lookups().size() ? &rows.Lookups()[number - 1]
+                                                                                       : nullptr;
+        bool const ordered = !lookup || lookup->Scored || lookup->Nearest || lookup->ReadFirst || lookup->SaysWhole;
+        bool moved = false;
+        std::vector<EntryPlace> places;
+        for (std::size_t i = 0; i < count; ++i)
+            places.push_back(PlaceOfEntry(lines[i], words[i]));
+
+        using Group = std::vector<std::size_t>;
+        auto const apart = [&](Group const& from, std::string EntryPlace::* by)
+        {
+            std::vector<Group> groups;
+            for (std::size_t const i : from)
+            {
+                auto const same = [&](Group const& group)
+                    { return !(places[i].*by).empty() && places[group.front()].*by == places[i].*by; };
+                auto const group = std::find_if(ordered && !groups.empty() ? std::prev(groups.end()) : groups.begin(),
+                    groups.end(), same);
+                if (group == groups.end())
+                    groups.push_back({ i });
+                else
+                {
+                    moved = moved || std::next(group) != groups.end();
+                    group->push_back(i);
+                }
+            }
+
+            return groups;
+        };
+        Group every(count);
+        std::iota(every.begin(), every.end(), std::size_t(0));
+        std::vector<Group> const byPlace = apart(every, &EntryPlace::Key);
+        std::vector<std::vector<Group>> byHolder;
+        for (Group const& group : byPlace)
+            byHolder.push_back(apart(group, &EntryPlace::Holder));
+
+        bool const all = byPlace.size() == 1;
+        if (same.empty() && span.empty() && byPlace.size() == count)
+            continue;
+
+        pass(entries[first].At);
+        std::string const margin(indent, ' ');
+        std::string const total = std::to_string(count);
+        // The same for a model that knows the entries by their codes; nothing of fewer than two.
+        auto const note = [&](Group const& group, std::string const& said)
+        {
+            std::vector<std::size_t> codes;
+            for (std::size_t const i : group)
+                if (entries[first + i].Row)
+                    codes.push_back(entries[first + i].Row);
+
+            std::sort(codes.begin(), codes.end());
+            if (shared && codes.size() > 1)
+                *shared += "- " + CodeList(codes) + said + "\n";
+        };
+        // "in [[loc:...:Booty Bay]]", or "[Tanak] in [[loc:...]]" when he has the things of all the entries there.
+        auto const where = [&](std::size_t g)
+        {
+            EntryPlace const& head = places[byPlace[g].front()];
+            return (byHolder[g].size() == 1 && !head.Holder.empty() ? head.Holder + " in " : std::string("in "))
+                + named.emplace(head.Key, head.Marker).first->second;
+        };
+        if (all)
+            same.insert(same.begin(), where(0));
+
+        if (!same.empty())
+        {
+            std::string said;
+            for (std::string const& one : same)
+                said += (said.empty() ? "" : "; ") + one;
+
+            out += margin + "(Counted by the server, the same for each of the " + total + " below: " + said + ".)\n";
+            note(every, ", the same for each: " + said);
+        }
+
+        if (!span.empty())
+        {
+            out += margin + "(Counted by the server, not the same for the " + total + " below: " + span + ".)\n";
+            note(every, ", not the same for all: " + span);
+        }
+
+        if (moved)
+            out += margin + "(The entries below are put together by place, no longer in the order named above.)\n";
+
+        std::string listed;
+        for (std::size_t g = 0; g < byPlace.size(); ++g)
+        {
+            bool const placed = byPlace[g].size() > 1;
+            std::string under = margin;
+            if (placed && !all)
+            {
+                std::string head = where(g);
+                note(byPlace[g], ": " + head);
+                if (StartsWith(head, "in "))
+                    head[0] = 'I';
+
+                listed += margin + head + ":\n";
+                under += "  ";
+            }
+
+            for (Group const& group : byHolder[g])
+            {
+                std::string const& holder = places[group.front()].Holder;
+                bool const held = placed && group.size() > 1 && !holder.empty();
+                bool const headed = held && byHolder[g].size() > 1;
+                if (headed)
+                {
+                    listed += under + holder + ":\n";
+                    note(group, ": " + holder);
+                }
+
+                for (std::size_t const i : group)
+                {
+                    std::string line = placed ? places[i].Rest : lines[i];
+                    if (held)
+                    {
+                        DropHolder(line, places[i].HolderAt + holder.size(), holder);
+                        line.replace(places[i].HolderAt, holder.size(), "the same");
+                    }
+
+                    listed += under + (headed ? "  " : "") + line.substr(indent) + "\n";
+                }
+            }
+        }
+
+        listed.pop_back(); // the last line's break stands in the view behind it
+        out += listed;
+        done = entries[last - 1].End;
+    }
+
+    pass(view.size());
+    return out;
+}
 }
 
 std::string CodelessView(std::string_view result, RowBook const* rows,
     std::function<std::string(std::string const& row)> const& plain, std::string_view question,
-    LinkNameOf const& nameOf, std::function<std::size_t(std::string_view text)> const& nameEnds)
+    LinkNameOf const& nameOf, std::function<std::size_t(std::string_view text)> const& nameEnds, std::string* shared)
 {
     // Whether the question holds the name of a thing that a line links, or the name an entry without a link opens with
     // (a faction): the game's names, no other word is read.
@@ -4592,6 +5125,7 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
     };
     ListRead const read = rows ? ReadList(result, *rows, named) : ListRead();
     std::string out;
+    std::vector<ViewEntry> entries;
     std::vector<std::size_t> picked; // the entries with a row above the present line, since the last count
     for (std::size_t start = 0; start < result.size();)
     {
@@ -4631,11 +5165,13 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
         std::string shows;
         SpotNames told; // the places it names
         RowKind kind = RowKind::Plain;
+        std::size_t rowNumber = 0;
         if (std::string const* row = rows ? rows->Find(RowOnLine(line)) : nullptr)
         {
-            kind = rows->KindOf(RowOnLine(line));
+            rowNumber = RowOnLine(line);
+            kind = rows->KindOf(rowNumber);
             if (kind == RowKind::Plain)
-                picked.push_back(RowOnLine(line));
+                picked.push_back(rowNumber);
 
             shows = plain ? std::string(Trimmed(plain(NamedPlaces(*row, nameOf, told)))) : std::string();
             for (std::size_t at = shows.find("  "); at != std::string::npos; at = shows.find("  ", at + 3))
@@ -4668,7 +5204,19 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
             line.erase(no, SaysNoMark.size() + (line.compare(no + SaysNoMark.size(), 1, " ") == 0 ? 1 : 0));
 
         line = NamedMarkers(line, nameOf, nameEnds, told);
-        out += shows.empty() ? line : WithRowWords(line, WithMarkers(std::move(shows), told), kind != RowKind::Plain);
+        std::size_t const at = out.size();
+        std::size_t words = 0;
+        if (!shows.empty())
+        {
+            shows = WithMarkers(std::move(shows), told);
+            line = WithRowWords(line, shows, kind != RowKind::Plain);
+            words = line.find(shows) + shows.size();
+        }
+
+        out += line;
+        if (kind == RowKind::Plain && StartsWith(Trimmed(line), "- "))
+            entries.push_back({ at, out.size(), words, rowNumber });
+
         if (lineBreak)
             out += '\n';
     }
@@ -4676,7 +5224,7 @@ std::string CodelessView(std::string_view result, RowBook const* rows,
     if (auto const count = read.Counts.find(result.size()); count != read.Counts.end())
         out += (out.empty() || out.back() == '\n' ? "" : "\n") + count->second + "\n";
 
-    return out;
+    return rows ? SayOnce(out, entries, *rows, plain, shared) : out;
 }
 
 std::string CutAtLine(std::string text, std::size_t maxBytes)
@@ -5822,6 +6370,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         == "temperature", "a rejected temperature is recognised in text");
     expect(RejectedParameter("Extra inputs are not permitted: stream_options") == "stream_options",
         "a rejected stream_options is recognised");
+    expect(RejectedParameter("Unknown field: reasoning_effort") == "reasoning_effort",
+        "a rejected reasoning_effort is recognised");
     expect(RejectedParameter(R"({"error":{"message":"Incorrect API key provided","param":null}})").empty(),
         "an authentication error rejects no field");
     expect(RejectedParameter("max_tokens is too large: 9000 exceeds the limit").empty(),
@@ -5833,7 +6383,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     // Priming the model server's prompt cache: what is sent, and when.
     {
         nlohmann::json const question = nlohmann::json::parse(R"({"model":"m","stream":true,"max_tokens":700,)"
-            R"("temperature":0.5,"chat_template_kwargs":{"enable_thinking":true},"tool_choice":"required",)"
+            R"("temperature":0.5,"reasoning_effort":"low","tool_choice":"required",)"
             R"("tools":[{"type":"function","function":{"name":"find"}}],"messages":[)"
             R"({"role":"system","content":"rules"},{"role":"user","content":"earlier"},)"
             R"({"role":"assistant","content":"answer"},{"role":"user","content":"state and question"}]})");
@@ -6186,6 +6736,27 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         == "R2-D2 is a pet.\nUse [[npc:1]] rank 4 of R77.",
         "words that look like handles stay");
     expect(ExpandRows("R4 here", book) == "plain text row", "a row without a link is shown in place of the sentence");
+    expect(WithoutCodes("Two things.\nR1 sells R2 for 5s.\n- R3\nR9\nR2, R4\nThe R2-D2.", book, true)
+        == "Two things.\n[[npc:1]] sells [[item:2]] for 5s.\n[[quest:3]] - [[npc:9]] - 12 yd S\n"
+           "[[item:2]] - upgrade\nplain text row\nThe R2-D2."
+        && WithoutCodes("R1", book, false).empty() && WithoutCodes("R1 sells", book, false) == "[[npc:1]] sells"
+        && WithoutCodes("No code.\n", book, true) == "No code.\n",
+        "an answer the model writes alone shows no row code");
+    {
+        RowBook unnamed;
+        unnamed.Add("The quest asks for \"Capture It\" [[loc:1:2.0:3.0:>5 yd N;Town]]in Town.");
+        expect(WithoutCodes("Go on with R1 then.", unnamed, true) == "Go on with this then.",
+            "nor the code of a row that nothing names");
+    }
+    {
+        nlohmann::json const sent = nlohmann::json::parse(R"([{"role":"user","content":"q"},)"
+            R"({"role":"tool","tool_call_id":"1","content":"t"}])");
+        nlohmann::json const after = MessagesAfter(sent, "R1", "again");
+        expect(after.size() == 4 && after[0] == sent[0] && after[1] == sent[1] && after[2]["role"] == "assistant"
+            && after[3]["role"] == "user" && MessagesAfter(sent, "", "again").size() == 3
+            && MessagesAfter(nlohmann::json::array({ sent[0] }), "", "again")[0]["content"] == "q\n\nagain",
+            "the second answer's request goes on behind the row answer's, never with two user turns in a row");
+    }
     {
         RowBook sentences;
         sentences.Add("[[loc:148:50.0:50.0:Darkshore]] is for levels 11-19.");
@@ -6845,6 +7416,17 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 "a sentence links the place of a walking step without the length of the walk, the step itself with it");
         }
         {
+            RowBook book;
+            std::string const text = "- First Aid: you can make [item:1]. (17 recipes)"
+                + book.Add("First Aid: you can make [[item:1]].") + "\n- Cooking: you can make [item:2]."
+                + book.Add("Cooking: you can make [[item:2]].") + "\n- Mining of item:3"
+                + book.Add("Mining") + "\n";
+            expect(CodelessView(text, &book, plain)
+                    == "- First Aid: you can make [item:1]. Also: (17 recipes)\n- Cooking: you can make [item:2].\n"
+                       "- Mining. Also: Mining of item:3\n",
+                "a line that opens with the sentence of its row is read once by the model that writes alone");
+        }
+        {
             // A place carries its name in its marker: the longest name in front, else the zone's.
             auto const nameEnds = [](std::string_view text) -> std::size_t
             {
@@ -6926,6 +7508,93 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             expect(LinkListed("Bloodscalp Ears asks for a Bloodscalp Ear.", { { "Bloodscalp Ear", "item:1519" },
                        { "Bloodscalp Ears", "quest:189" } }) == "[[quest:189]] asks for a [[item:1519]].",
                 "a name written in full is no plural of a shorter one");
+        }
+        {
+            // What the entries of a list share is said once above them. `shared` gets it by row codes.
+            auto const readOf = [&plain](std::vector<std::string> const& entries, bool scored, std::string& shared)
+            {
+                RowBook list;
+                list.BeginLookup("nearby", "{}");
+                std::string text = "Found:\n";
+                for (std::size_t i = 0; i < entries.size(); ++i)
+                    text += "- entry " + std::to_string(i + 1) + list.Add(entries[i]) + "\n";
+
+                if (scored)
+                    list.NoteScored();
+
+                text = list.EndLookup(text, true);
+                std::vector<std::string> const before = list.All();
+                std::string const read = CodelessView(text, &list, plain, {}, {}, {}, &shared);
+                return list.All() == before ? read : std::string();
+            };
+            std::string shared;
+            expect(readOf({ "[[npc:1]] repairs in [[loc:33:28.3:75.5:Booty Bay]].",
+                       "[[npc:2]], Smith, stands in [[loc:33:27.5:77.5:Stranglethorn Vale (Booty Bay)]]." }, false,
+                       shared)
+                    == "Found:\n(Counted by the server, the same for each of the 2 below: in "
+                       "[[loc:33:28.3:75.5:Booty Bay]].)\n- [npc:1] repairs there. Also: entry 1\n"
+                       "- [npc:2], Smith, stands there. Also: entry 2\n"
+                && shared == "- R1, R2, the same for each: in [[loc:33:28.3:75.5:Booty Bay]]\n",
+                "a place all the entries are in is said once above them, whichever of its names they have");
+
+            std::vector<std::string> const mixed = { "[[quest:1]] comes from [[npc:1]] in [[loc:40:54.0:53.0:Hill]].",
+                "[[quest:2]] comes from [[npc:2]] in [[loc:40:56.0:31.2:Farm]].",
+                "[[quest:3]] comes from [[npc:3]] in [[loc:40:56.4:47.6:Westfall (Hill)]]." };
+            shared.clear();
+            expect(readOf(mixed, false, shared)
+                    == "Found:\n(The entries below are put together by place, no longer in the order named above.)\n"
+                       "In [[loc:40:54.0:53.0:Hill]]:\n"
+                       "  - [quest:1] comes from [npc:1]. Also: entry 1\n"
+                       "  - [quest:3] comes from [npc:3]. Also: entry 3\n"
+                       "- [quest:2] comes from [npc:2] in [[loc:40:56.0:31.2:Farm]]. Also: entry 2\n"
+                && shared == "- R1, R3: in [[loc:40:54.0:53.0:Hill]]\n",
+                "entries of one place are put together under its name, where the first of them stands");
+            shared.clear();
+            expect(readOf(mixed, true, shared).find("- [quest:2] comes from [npc:2] in [[loc:40:56.0:31.2:Farm]]. "
+                       "Also: entry 2\n- [quest:3] comes from [npc:3] in [[loc:") != std::string::npos
+                && shared.empty(),
+                "a list ranked by score keeps its order");
+
+            shared.clear();
+            expect(readOf({ "[[item:1]] is sold by [[npc:1]] in [[loc:1:1.0:1.0:Town]], [[money:5]], [[bad:other "
+                       "faction]].", "[[item:2]] is sold by [[npc:1]] in [[loc:1:1.0:1.0:Town]], [[money:7]], "
+                       "[[bad:other faction]]." }, false, shared)
+                    == "Found:\n(Counted by the server, the same for each of the 2 below: [npc:1] in "
+                       "[[loc:1:1.0:1.0:Town]]; [bad:other faction].)\n(Counted by the server, not the same for the 2 "
+                       "below: [money:5] to [money:7].)\n- [item:1] is sold by the same, [money:5]. Also: entry 1\n"
+                       "- [item:2] is sold by the same, [money:7]. Also: entry 2\n"
+                && shared == "- R1, R2, the same for each: [npc:1] in [[loc:1:1.0:1.0:Town]]; [bad:other faction]\n"
+                             "- R1, R2, not the same for all: [money:5] to [money:7]\n",
+                "one seller and a side are said once, and a price that differs as a span");
+
+            {
+                // (`plain` gives a thing its id for a name.)
+                RowBook list;
+                list.BeginLookup("find", "{}");
+                std::string text = "Found:\n- quest:1 (level 5) from npc:1 npc:1, close by";
+                text += list.Add("[[quest:1]] comes from [[npc:1]] in [[loc:1:1.0:1.0:Town]].");
+                text += "\n- quest:2 - needs [[loc:1:3.0:3.0:Hill]] (14), [[loc:1:2.0:2.0:Town]] (8), sold by npc:1 "
+                        "npc:1, 5c";
+                text += list.Add("[[quest:2]] comes from [[npc:1]] in [[loc:1:2.0:2.0:Town]].") + "\n";
+                text = list.EndLookup(text, true);
+                expect(CodelessView(text, &list, plain)
+                        == "Found:\n(Counted by the server, the same for each of the 2 below: [npc:1] in "
+                           "[[loc:1:1.0:1.0:Town]].)\n- [quest:1] comes from the same. Also: quest:1 (level 5), close "
+                           "by\n- [quest:2] comes from the same. Also: quest:2 - needs [[loc:1:3.0:3.0:Hill]] (14), "
+                           "[[loc:1:2.0:2.0:Town]] (8), 5c\n",
+                    "who has the things of all is in no entry's own line, and a place with a number keeps it");
+            }
+
+            shared.clear();
+            expect(readOf({ "[[npc:1]] sells [[item:1]], [[money:20]] for 5.",
+                       "[[npc:2]] sells [[item:2]], [[money:20]] for 1." }, false, shared)
+                    == "Found:\n- [npc:1] sells [item:1], [money:20] for 5. Also: entry 1\n"
+                       "- [npc:2] sells [item:2], [money:20] for 1. Also: entry 2\n"
+                && readOf({ "Go to [[loc:1:1.0:1.0:Town]].", "Fly from [[loc:1:1.0:1.0:Town]]." }, false, shared)
+                    == "Found:\n- Go to [[loc:1:1.0:1.0:Town]]. Also: entry 1\n"
+                       "- Fly from [[loc:1:1.0:1.0:Town]]. Also: entry 2\n"
+                && shared.empty(),
+                "nothing is said of prices for another number of things, nor of a place that is no entry's own");
         }
         // The server's word under a cut list.
         auto const under = [](int total, int above)

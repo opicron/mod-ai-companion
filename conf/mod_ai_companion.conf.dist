@@ -81,8 +81,9 @@ AICompanion.Retries = 2
 
 # AICompanion.Thinking
 #     Description: Let the model reason before each reply, on servers that
-#                  switch this per request through the chat template (vLLM
-#                  and others; sent as chat_template_kwargs.enable_thinking).
+#                  take reasoning_effort per request. With 0 (and for calls
+#                  that are not to reason) "none" is sent, which keeps a model
+#                  that reasons by default from doing so.
 #                  The reasoning is never shown to the player. Answers get
 #                  slower and use more tokens; whether they get better
 #                  depends on the model, so measure it. A server that does
@@ -96,6 +97,12 @@ AICompanion.Thinking = 0
 #     Range:       0 - 16000
 #     Default:     1500
 AICompanion.ThinkingTokens = 1500
+
+# AICompanion.ThinkingEffort
+#     Description: The reasoning_effort sent where the model is to reason, in
+#                  the words your server knows ("low", "high", "max").
+#     Default:     low
+AICompanion.ThinkingEffort = "low"
 
 # AICompanion.ThinkingFirstCallOnly
 #     Description: With Thinking on, reason only before the first model call of
@@ -276,6 +283,24 @@ AICompanion.Style = ""
 #                  set here.
 #     Default:     "rows"
 AICompanion.Answer = "rows"
+
+# AICompanion.SecondAnswerContinues
+#     Description: How the second answer of a question is asked for (the one
+#                  the model writes alone, AICompanion.Answer "both" and
+#                  AICompanion.EvalAlsoModel). 0: in a request of its own,
+#                  with every lookup result written anew without row codes
+#                  and the whole style "prose" at its end. 1: in the same
+#                  conversation, behind the row answer, with the short
+#                  instructions of the style "prose-continued"
+#                  (prose-continued.txt in AICompanion.StylesDir; without
+#                  that file it is as with 0). A model server that caches
+#                  prompts then reads only some hundred tokens anew, and more
+#                  often still has the start the next question needs. A row
+#                  code the model writes into that answer is shown as the name
+#                  of its row. The evaluation record says which it was in
+#                  "model_style".
+#     Default:     0
+AICompanion.SecondAnswerContinues = 0
 
 # AICompanion.CompactTools
 #     Description: Compact tools that stand in for several lookups, so the

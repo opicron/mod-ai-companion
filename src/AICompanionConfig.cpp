@@ -71,6 +71,7 @@ void LoadConfig()
     c.thinking        = sConfigMgr->GetOption<bool>("AICompanion.Thinking", false);
     c.thinkingFirstCallOnly = sConfigMgr->GetOption<bool>("AICompanion.ThinkingFirstCallOnly", false);
     c.thinkingTokens  = sConfigMgr->GetOption<uint32>("AICompanion.ThinkingTokens", 1500);
+    c.thinkingEffort  = sConfigMgr->GetOption<std::string>("AICompanion.ThinkingEffort", "low");
     c.primeCache      = sConfigMgr->GetOption<bool>("AICompanion.PrimeCache", false);
     c.primeIdleSeconds = sConfigMgr->GetOption<uint32>("AICompanion.PrimeCacheIdleSeconds", 0);
     c.cacheBlockTokens = sConfigMgr->GetOption<uint32>("AICompanion.CacheBlockTokens", 0);
@@ -86,6 +87,7 @@ void LoadConfig()
     c.stylesDir       = sConfigMgr->GetOption<std::string>("AICompanion.StylesDir", "");
     c.style           = sConfigMgr->GetOption<std::string>("AICompanion.Style", "");
     std::string const answer = sConfigMgr->GetOption<std::string>("AICompanion.Answer", "rows");
+    c.secondContinues = sConfigMgr->GetOption<bool>("AICompanion.SecondAnswerContinues", false);
     c.compactTools    = sConfigMgr->GetOption<std::string>("AICompanion.CompactTools", "me,route,nearby,find,explain");
     c.shortDefinitions = sConfigMgr->GetOption<bool>("AICompanion.ShortDefinitions", false);
     c.compose         = sConfigMgr->GetOption<bool>("AICompanion.Compose", true);

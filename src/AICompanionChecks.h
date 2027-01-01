@@ -50,7 +50,7 @@ private:
 bool IsTransientStatus(int status);
 
 // The request field an HTTP 400/422 error body rejects as unsupported, one of "temperature",
-// "max_tokens", "stream_options" or "chat_template_kwargs", or empty when the error is about
+// "max_tokens", "stream_options" or "reasoning_effort", or empty when the error is about
 // something else.
 std::string RejectedParameter(std::string_view errorBody);
 
@@ -162,6 +162,11 @@ struct QuestionParts
 // last message, between the state and the question, so that a question has the same messages inside a conversation as
 // outside of one. `front`: how much of the last message the next question of the conversation can start with.
 nlohmann::json QuestionMessages(QuestionParts const& parts, bool inQuestion, std::size_t* front = nullptr);
+
+// The messages that go on behind an answer (AICompanion.SecondAnswerContinues): `sent` as it was, `answer` as the
+// model's turn and `note` as the next one. Two turns of the user never follow each other: a strict chat template
+// refuses that.
+nlohmann::json MessagesAfter(nlohmann::json sent, std::string const& answer, std::string const& note);
 
 // What is wrong with a tool call's arguments according to that tool's "parameters" schema, written
 // for the model, or empty when they are acceptable. Lenient where the tools are: a number may come
@@ -427,6 +432,7 @@ public:
         std::string              Whole;           // what it is one part of (NotePart); empty: nothing
         std::string              About;           // the one thing it is about (NoteAbout); empty: not said
         std::uint8_t             Way = 0;         // how closely it says how to come by that thing (NoteAbout)
+        bool                     Several = false; // it answers for several things one by one (NoteSeveral)
         bool                     SaysWhole = false; // it, or a list of it, is the whole answer (WholeInOrder ...)
         Adoption                 Adopted;
     };
@@ -492,6 +498,10 @@ public:
     // sells it near. Of lookups on one thing in one round the closest opens the answer (see RowStream): what a thing
     // is was looked up beside it.
     void NoteAbout(std::string thing, std::uint8_t way);
+    // The lookup that is running was asked for several things and answers for one after the other, each with its own
+    // conclusions. None of those answers the question ("which of those can I use" opened with the one that cannot be
+    // used), so no row of it opens the answer before the model has written (see RowStream).
+    void NoteSeveral();
 
     RowKind KindOf(std::size_t row) const;
     // Whether a conclusion was registered for the whole of its lookup (LeadPlace::Opens). Never one read from a
@@ -630,10 +640,13 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // that `question` names (`nameOf`: the name of a thing, by "npc:12"; of a place, "loc:33:32.5:29.3", its zone's).
 // With `nameEnds` (how many bytes at the end of a text are a place's name) a place marker holds its place's name:
 // "[[loc:33:32.5:29.3:Grom'gol Base Camp]]".
+// With `rows`, what the entries of a list share (the place they are in, a price, a level, a side) stands once above
+// them and in none of them. `shared` gets that by row codes, for a model that reads the result with the codes
+// (AICompanion.SecondAnswerContinues).
 std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
     std::function<std::string(std::string const& row)> const& plain = {}, std::string_view question = {},
     std::function<std::string(std::string_view target)> const& nameOf = {},
-    std::function<std::size_t(std::string_view text)> const& nameEnds = {});
+    std::function<std::size_t(std::string_view text)> const& nameEnds = {}, std::string* shared = nullptr);
 
 // "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
 // written after the name it stands for turns into. The bracket goes.
@@ -720,6 +733,12 @@ struct NamedLine
     std::vector<std::size_t> Beside;
 };
 NamedLine NameRows(std::string_view line, RowBook const& rows, std::vector<std::size_t> const* listed = nullptr);
+
+// A piece of an answer the model writes alone after it has read the row codes (AICompanion.SecondAnswerContinues),
+// without them: a code in a sentence is the name of its row (NameRows), a line of codes alone is those rows, and a line
+// that is a code nobody gave out goes. `whole`: the piece is complete lines. A line that is still being written waits
+// while it is codes alone: words may follow.
+std::string WithoutCodes(std::string_view text, RowBook const& rows, bool whole);
 
 // As NamedMoreThanWritten above, for a line whose codes were named by NameRows (`realLinks`: a row that opens
 // with a styled part counts by its first real link).

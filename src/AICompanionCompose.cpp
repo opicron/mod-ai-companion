@@ -2670,7 +2670,7 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, st
     for (std::size_t i = before; i < lookups.size(); ++i)
         for (std::size_t const row : lookups[i].Rows)
             // What an offer concludes answers no other lookup's question: it opens only an answer of its own (below).
-            if (lookups[i].Usable && !guessed(lookups[i]) && rows.Find(row) && rows.Standing(row)
+            if (lookups[i].Usable && !lookups[i].Several && !guessed(lookups[i]) && rows.Find(row) && rows.Standing(row)
                 && !rows.ToldBy(row, told)
                 && !(lookups[i].Offer && rows.KindOf(row) == RowKind::Verdict))
                 out.push_back(row);
@@ -2686,8 +2686,9 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, st
                 continue;
 
             // Two that answer side by side: which of them the answer opens with is the model's to say, unless both are
-            // about one thing and one tells more closely how to come by it (RowBook::NoteAbout).
-            if (guessed(lookups[i]))
+            // about one thing and one tells more closely how to come by it (RowBook::NoteAbout). So it is with the
+            // several things of one lookup.
+            if (guessed(lookups[i]) || lookups[i].Several)
                 return out;
 
             if (only && (only->About.empty() || only->About != lookups[i].About || only->Way == lookups[i].Way))
@@ -4740,6 +4741,28 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(early(halves("gathering 14")) == Handles{ 1, 3 } && early(halves("gathering 17")).empty()
             && streamed("R2\nR4\n", halves("gathering 14")) == "R1 R3 R2 R4",
             "two parts of one whole each open the answer, two wholes leave the opening to the model");
+
+        // Two items in one lookup, the second one not for the asker: which can be used is for the model to open with.
+        auto const twoItems = [&](bool several)
+        {
+            RowBook book;
+            book.BeginLookup("explain item", "{}");
+            if (several)
+                book.NoteSeveral();
+
+            std::string text = "=== A ===\n" + Entry(book, verdict + "it is so.", "[[item:1]] is a cloak.")
+                + Entry(book, "- a", "[[item:1]] can be used by every class.") + "=== B ===\n"
+                + "Verdict (worked out by the server): (this says no; the server shows it first) not for it."
+                + book.Add("You cannot use [[item:2]].", RowKind::No) + "\n"
+                + Entry(book, "- b", "[[item:2]] can be used by Rogue.");
+            book.EndLookup(book.AdoptMarkers(text), true);
+            RowBook loaded;
+            loaded.Load(book.All());
+            loaded.LoadMeta(book.Meta());
+            return loaded;
+        };
+        expect(early(twoItems(true)).empty() && !early(twoItems(false)).empty(),
+            "no row of a lookup that answers for several things opens the answer");
 
         // Where a thing is sold and what it is, asked side by side: the first opens, in whichever order they came.
         auto const sides = [&](std::string const& other, std::uint8_t first, std::uint8_t second)

@@ -186,7 +186,7 @@ how much health does this creature have, what does it cast, what abilities does 
 what is the biggest bag a vendor sells, who sells a bigger bag near me => find_nearby {"sells_kind":"bag"}
 which bag has the most slots, what is the biggest bag i can get => find_items {"category":"container"}
 where do i use this item, at which altar or object does it work, what quest does this item start => lookup_item {"query":"Rune of Distortion"}
-can i use this mount or item, can i wear it (a thing named in the question), is it for my side or my race, who can use it and what does it need => lookup_item {"query":"Swift Alliance Steed","fact":"usable"}
+can i wear robe of the magi, can i use swift alliance steed, who can use glyph of frostbolt, can my class wear wolfshead helm (one item by its name: whether it can be used opens the answer) => lookup_item {"query":"Robe of the Magi","fact":"usable"}
 what does the set bonus give, what do 2 or 4 pieces of this set do, which set is this item a piece of (ask with one piece of the set) => lookup_item {"query":"Cyclone Gloves"}
 does this boss drop anything i can use, is there anything for me from this creature => loot_table {"npc":"Bloodmage Thalnos","usable_by_player":true}
 what quest does this wanted poster give, which quest starts or ends at an object, what is this board or crate for => lookup_object {"query":"Wanted Poster"}
@@ -292,3 +292,14 @@ where is the emblem of valor vendor, who is the emblem of frost quartermaster (t
 what can i buy with emblems of heroism, what does a champion's seal buy, what are badges of justice good for (what a currency buys, not who sells) => lookup_item {"query":"Emblem of Heroism","fact":"used_in"}
 what do i need for runed scarlet ruby, what do i need for mageweave bag (ONE named gem, bag or other thing that is made: its recipe) => profession_info {"name":"Runed Scarlet Ruby"}
 what rep do i need for this pattern, which standing or skill does this recipe ask for (an item is named, not a faction) => lookup_item {"query":"Pattern: Enchanted Clefthoof Leggings","fact":"usable"}
+what should i do at level 80, what is there to do at max level, im level 80 what now => zone_info {"level":80}
+what food should a level 16 buy, which food is best for a level 30 (what to buy, not where) => find_items {"category":"food","for_level":16}
+what water should i buy for my level, what is the best drink for me (what to buy, not where; food: category food) => find_items {"category":"drink"}
+can i make a goblin shaman, can i play a pandaren, can worgen be druids (a race this game may not have is given as asked, with the class when one is named: the lookup says whether it exists) => class_spells {"race":"goblin","class":"shaman"}
+where do i get sulfron hammer, who sells hevy leather (an item's name typed wrong goes in as it was typed, never corrected: the lookup finds the one meant) => item_sources {"query":"sulfron hammer"}
+what dungeon should my group run, which dungeon can we do now (the group, and no dungeon is named) => lookup_dungeon {"group_check":true}
+can horde take the zeppelin to grom'gol, can i take the boat to theramore (the place named is where it goes: that one, not where the line may start) => flight_paths {"transports_at":"Grom'gol"}
+what can i make with first aid, what can i cook now, what can my tailoring make (everything ONE profession makes, as far as the character can make it: its name, no name of a thing) => profession_info {"profession":"First Aid","list":"can_make"}
+what can my blacksmithing make that i can use, which things from leatherworking can i wear (of ONE profession, what the character can use) => profession_info {"profession":"Blacksmithing","list":"can_use"}
+show me the npcs around me, who is around here, which npcs are near me => find_nearby {}
+what friendly npcs in gadgetzan, which npcs are in ratchet, who can i find in a named town (everyone there, no service named) => find_nearby {"zone":"Gadgetzan"}

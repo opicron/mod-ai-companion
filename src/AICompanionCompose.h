@@ -193,8 +193,9 @@ struct StreamHooks
 //    (RowBook::NotePart: the herbs of a zone and its ore) open with one verdict each, in the order asked. Two on one
 //    thing (RowBook::NoteAbout) open with the one that tells more closely how to come by it. No row of a lookup that
 //    missed, nor of one beside it of the same kind: the model is told to look again. Nor of one that offers names
-//    alone (RowBook::NoteOffer): what it finds next is the answer. Nor a row whose facts (RowBook::AddFacts) all
-//    stand in rows shown in an earlier round: the next one of its lookup opens instead.
+//    alone (RowBook::NoteOffer): what it finds next is the answer. Nor of one that answers for several things
+//    (RowBook::NoteSeveral). Nor a row whose facts (RowBook::AddFacts) all stand in rows shown in an earlier round:
+//    the next one of its lookup opens instead.
 //    What can be acted on now (RowBook::Due) goes out with the verdict of its lookup.
 // 2. Next, with the text that has arrived: a complete line of codes goes out as its rows, in the order written. A row
 //    of a list its lookup calls whole brings that list (as in ComposeAnswer, rule 1). A verdict that stands over a row
