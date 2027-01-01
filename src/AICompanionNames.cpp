@@ -1088,6 +1088,18 @@ NameAny FindAny(std::span<NameIndex const* const> kinds, std::string_view text, 
                 any.Clear = ClearlyAhead(first, any.Hits.size() > 1 ? &any.Hits[1].Hit : nullptr, slices);
                 break;
         }
+
+        std::string_view const text = kinds[any.Hits.front().Kind]->Text(first.Name);
+        auto const other = std::find_if(any.Hits.begin(), any.Hits.end(),
+            [&kinds, text](NameAnyHit const& hit) { return kinds[hit.Kind]->Text(hit.Hit.Name) != text; });
+        // As written: the names of the first's tier and of the other one are all this name. Else the next name counts.
+        any.ClearName = first.Tier == NameTier::Close
+            ? ClearlyAhead(first, other != any.Hits.end() ? &other->Hit : nullptr, slices)
+            : first.Tier != NameTier::Exact
+                && static_cast<std::size_t>(std::count_if(any.Hits.begin(), other, [](NameAnyHit const& hit)
+                       { return hit.Hit.Tier != NameTier::Close; }))
+                    == any.InTier[static_cast<std::size_t>(NameTier::Prefix)]
+                        + any.InTier[static_cast<std::size_t>(NameTier::Words)];
     }
 
     if (any.Hits.size() > limit)
@@ -1634,7 +1646,8 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
         expect(one.Clear && !one.Hits.empty() && one.Hits[0].Kind == 0 && one.Hits[0].Hit.Tier == NameTier::Close
             && two.InTier[0] == 2 && !two.Clear && two.Hits[0].Kind == 1 && two.Hits[1].Kind == 3
             && two.Hits.size() == 3 && two.Total == 3 && two.Hits[2].Kind == 0
-            && two.Hits[2].Hit.Tier == NameTier::Close && twins.Hits.size() == 2 && !twins.Clear && stealth.Clear
+            && two.Hits[2].Hit.Tier == NameTier::Close && twins.Hits.size() == 2 && !twins.Clear && twins.ClearName
+            && one.ClearName && !two.ClearName && stealth.Clear
             && stealth.Hits.size() == 2 && stealth.Hits[0].Kind == 2
             && stealth.Hits[1].Hit.Tier == NameTier::Prefix && FindAny(kinds, "zzqqxx", 8).Hits.empty()
             && FindAny(kinds, "13224", 8).Hits.empty() && FindAny(kinds, "sun", 2).Hits.size() == 2,
@@ -1645,7 +1658,7 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
         NameAny const single = FindAny(kinds, "iron bor", 1);
         expect(only.Clear && only.InTier[1] == 1 && only.Hits[0].Kind == 0
             && only.Hits[0].Hit.Tier == NameTier::Prefix && !both.Clear && both.InTier[1] == 2
-            && both.Hits.size() == 2 && both.Hits[0].Kind == 1 && both.Hits[1].Kind == 3
+            && both.ClearName && both.Hits.size() == 2 && both.Hits[0].Kind == 1 && both.Hits[1].Kind == 3
             && single.Hits.size() == 1 && !single.Clear && FindAny(kinds, "heeling potion", 1).Clear,
             "over all kinds a name that starts with the query is taken only when no other does, whatever is asked for");
         // Rule 3 as Find reads it, counted over all kinds together: the only name that starts with the query is
@@ -1654,7 +1667,8 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
         NameAny const rivers = FindAny(kinds, "river", 8);
         NameAny const hogs = FindAny(kinds, "hog", 8);
         NameAny const hearts = FindAny(kinds, "river's", 8);
-        expect(!rivers.Clear && rivers.InTier[1] == 1 && rivers.InTier[2] == 1 && rivers.Hits.size() >= 2
+        expect(!rivers.Clear && !rivers.ClearName && rivers.InTier[1] == 1 && rivers.InTier[2] == 1
+            && rivers.Hits.size() >= 2
             && rivers.Hits[0].Kind == 1 && rivers.Hits[0].Hit.Tier == NameTier::Prefix
             && rivers.Hits[1].Kind == 1 && rivers.Hits[1].Hit.Tier == NameTier::Words
             && !hogs.Clear && hogs.InTier[1] == 1 && hogs.InTier[2] == 1 && hogs.Hits.size() == 2

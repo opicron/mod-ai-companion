@@ -66,8 +66,9 @@
 //   \Lt<style>^<text>\E                                  a styled part of a row; style is d (dim),
 //                                                        g (good), w (warn) or b (bad). Protocol 2.
 //   \L$<copper>\E                                        an amount of money, drawn as coins. Protocol 2.
-//   \Lp<zone id>^<x>^<y>^<zone name>[^<label>]\E        place on a zone map (x, y in percent), shown as its label
-//                                                        from protocol 3
+//   \Lp<zone id>^<x>^<y>^<zone name>[^<label>[^<walk>]]\E   place on a zone map (x, y in percent), shown as its
+//                                                        label from protocol 3; the length of the walk that leads
+//                                                        there ("372 yd SE", for the tooltip) from protocol 6
 //   \Lp<zone id>^<x>^<y>^<zone name>^><distance>;<area>\E   a waypoint: where the thing in the link before it on
 //                                                        the line stands ("440", "51.0", "29.3", "Tanaris",
 //                                                        ">193 yd SW;Gadgetzan"). Not shown: the link's tooltip
@@ -91,14 +92,15 @@ namespace AICompanion
 constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
 // 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links;
-// 5: what NPC and quest links say of the player who asked, as it is when the link is sent
-constexpr unsigned         ProtocolVersion = 5;
+// 5: what NPC and quest links say of the player who asked, as it is when the link is sent; 6: how far a walk leads to a
+// place, behind the label of its link
+constexpr unsigned         ProtocolVersion = 6;
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.
 constexpr std::size_t      DeltaBudget = MaxWireLength - EnvelopeLength - 2 - MaxIdLength - 1;
 // Longest "[[...]]" marker body the stream scanner waits for before treating "[[" as plain text.
-constexpr std::size_t      MaxMarkerLength = 64;
+constexpr std::size_t      MaxMarkerLength = 80;
 
 // Request ids come from the client and are echoed back; keep them boring.
 inline bool IsValidId(std::string_view id)

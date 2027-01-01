@@ -195,7 +195,8 @@ inline constexpr char AnswerChar = '\x02'; // the entries are the whole answer
 inline constexpr char ListChar = '\x03';   // every entry of this list belongs to an answer that shows one
 inline constexpr char AsideChar = '\x04';  // the entries belong to an answer only when the question asks for them
 inline constexpr char MoreChar = '\x05';   // a number follows: the entries of the list above that are not written
-inline constexpr std::string_view RowBookChars = "\x02\x03\x04\x05";
+inline constexpr char TakenChar = '\x06';  // before a row's code: an entry of its list stands in a conclusion instead
+inline constexpr std::string_view RowBookChars = "\x02\x03\x04\x05\x06";
 // How a lookup says that its entries are the whole answer. In a heading that ends in a colon it is said of that list,
 // anywhere else of the whole result.
 inline constexpr char const* WholeInOrder = "show all of them, in this order\x02";
@@ -270,6 +271,35 @@ public:
     // Whether the row states facts and `told` holds them all.
     bool ToldBy(std::size_t row, std::set<std::string> const& told) const;
 
+    // What a row is about, by that thing's link, for the rows on one thing an answer shows one under the other: each of
+    // them began with the same link. The first `Bytes` of the row name the thing and nothing else, and under a row
+    // about the same thing `Instead` stands in their place ("It", "Its set bonus"). With 0 bytes the row names it
+    // further in ("You cannot use [X]"), or is no sentence that starts with it, and stands as it is everywhere.
+    struct Opening
+    {
+        std::string Thing;
+        std::size_t Bytes = 0;
+        std::string Instead;
+    };
+    void AddOpening(std::size_t row, Opening opening);
+    // `text`, the row as an answer shows it with its links made, as it stands directly under the row `above` (0: under
+    // no row). The upper of the two keeps the link, with its tooltip and what a click on it does.
+    std::string Continued(std::string text, std::size_t row, std::size_t above) const;
+    // What a row is about, by that thing's link: the place the row opens with (no waypoint, which belongs to the link
+    // before it), else what its lookup registered (AddOpening). Empty where neither is known.
+    std::string ThingOf(std::size_t row) const;
+
+    // The entries of its list that a conclusion names and that have no row of their own for it, by their links:
+    // "[npc] drops [item] and 4 more". An answer that shows the conclusion has listed them (HeadsOf).
+    void AddNamed(std::size_t row, std::vector<std::string> things);
+    // Empty for a row nothing was said about.
+    std::vector<std::string> const& NamedIn(std::size_t row) const;
+
+    // A part of an entry that may be the same on every entry of its list ("needs level 68"), as the row writes it. When
+    // the lookup is over and all of them have it, it goes out of the rows, and `said` goes behind the row that stands
+    // over the list, a sentence with a space in front; empty where that row says as much already.
+    void AddTag(std::size_t row, std::string part, std::string said = {});
+
     // What follows the row, as sentences of their own, where it is the one entry an answer shows in full. A lookup
     // gives it to the entries of a list it ranks; the composer picks the entry (see ComposeAnswer).
     void AddMore(std::size_t number, std::string more);
@@ -280,8 +310,9 @@ public:
     void Hide(std::size_t number);
 
     // Takes one part out of every row after the first `from`: a tag that a verdict row of the same lookup
-    // already says for all of them ("not an upgrade" on every row under "none of these is an upgrade").
-    void DropPart(std::size_t from, std::string_view part);
+    // already says for all of them ("not an upgrade" on every row under "none of these is an upgrade"). `rows`: of no
+    // more rows than that.
+    void DropPart(std::size_t from, std::string_view part, std::size_t rows = std::string::npos);
 
     // The line of a handle that was given out and not withdrawn, or nullptr.
     std::string const* Find(std::size_t number) const;
@@ -394,6 +425,8 @@ public:
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
         std::string              Whole;           // what it is one part of (NotePart); empty: nothing
+        std::string              About;           // the one thing it is about (NoteAbout); empty: not said
+        std::uint8_t             Way = 0;         // how closely it says how to come by that thing (NoteAbout)
         bool                     SaysWhole = false; // it, or a list of it, is the whole answer (WholeInOrder ...)
         Adoption                 Adopted;
     };
@@ -408,6 +441,7 @@ public:
         std::vector<std::size_t> Members;         // the entries that kept their handle, in handle order
         std::size_t              Hidden = 0;      // entries beyond those, which the lookup held back
         bool                     Unwritten = false; // a line under its last entry says how many those are
+        std::size_t              Taken = 0;       // entries that open the answer and were taken out of it (TakenChar)
         // What an answer leaves out of it is said as a number, and its entries share the answer's budget: a
         // list its lookup cut, or one of four or more entries of one kind. Shorter ones are facts about a thing.
         bool                     Counted = false;
@@ -453,6 +487,11 @@ public:
     // and its ore); `whole` names that whole. Asked in one round each part opens with its own row (see RowStream):
     // neither answers the question alone, so there is nothing to choose between them.
     void NotePart(std::string whole);
+    // The lookup that is running is about one thing, `thing` by a name the lookups make up for it ("item 2470"), and
+    // `way` says how closely it tells how to come by it: 0 what it is, 1 where it comes from, 2 the way there or who
+    // sells it near. Of lookups on one thing in one round the closest opens the answer (see RowStream): what a thing
+    // is was looked up beside it.
+    void NoteAbout(std::string thing, std::uint8_t way);
 
     RowKind KindOf(std::size_t row) const;
     // Whether a conclusion was registered for the whole of its lookup (LeadPlace::Opens). Never one read from a
@@ -502,12 +541,16 @@ private:
     void GrowMeta();
     void ReadParts(std::string_view result);
     void CloseLookup();
+    void SettleTags();
     bool IsNoLike(std::size_t row) const;
     bool HasPlainRows(std::uint16_t lookup) const;
 
     std::vector<std::string> _rows; // a withdrawn row is empty
     std::map<std::size_t, std::string> _more; // by row, for the rows that have more to say (AddMore)
     std::map<std::size_t, std::set<std::string>> _facts; // by row, for the rows whose lookup says what they state
+    std::map<std::size_t, Opening> _openings; // by row (AddOpening)
+    std::map<std::size_t, std::vector<std::string>> _named; // by row (AddNamed)
+    std::map<std::size_t, std::pair<std::string, std::string>> _tags; // by row, until the lookup is over (AddTag)
     std::vector<bool> _held;        // rows not handed out yet; shorter than _rows when later rows are not held
     std::vector<std::vector<std::size_t>> _pinned;
     std::vector<Cut> _cuts;
@@ -575,18 +618,22 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // A lookup result as a model reads it that writes the whole answer itself (a style without rows): the lookup's
 // own text, without what only means something beside rows. The row codes go. What the server concluded about
 // one entry stays on that entry's line, said in words. A verdict that says no loses the note that the server
-// shows it. Of the note under a list KeepTopRows cut, only how many entries the text does not hold is left.
+// shows it. Of the note under a list KeepTopRows cut, only how many entries there are in all is left.
 // With `rows` the model also reads what the rows hold: an entry that has a row reads "<the row in plain words>.
-// Also: <the entry's own line>" (`plain` gives a row as the player reads it; a place the row labels stands in
-// it by its name), a verdict line keeps its opening words in front, and the note under a cut list becomes the
-// server's count of the entries, so that the model need not count them. Of a list or section the lookup cut, however
-// short, the entries without a row are left out, and how many those are is said in their place: given them all, the
-// model retold up to 36, one a line, and the server adds no count to such an answer. Not where the result says it is
+// Also: <the entry's own line>" (`plain` gives a row as the player reads it; a place the row names stands in it as
+// its marker, with that name, and not once more in the entry's own line), a verdict line keeps its opening words in
+// front, and the note under a cut list becomes the server's count of the entries, so that the model need not count
+// them. Of a list or section the lookup cut, however short, the entries without a row are left out: given them all, the
+// model retold up to 36, one a line, and the server adds no count to such an answer. How many entries there are in all
+// stands in their place, and in that of the lookup's own "14 more not listed". Not where the result says it is
 // whole, not what is due in a list that goes by turn (RowBook::NoteReadFirst), and not an entry with something in it
-// that `question` names (`nameOf`: the name of a thing, by "npc:12").
+// that `question` names (`nameOf`: the name of a thing, by "npc:12"; of a place, "loc:33:32.5:29.3", its zone's).
+// With `nameEnds` (how many bytes at the end of a text are a place's name) a place marker holds its place's name:
+// "[[loc:33:32.5:29.3:Grom'gol Base Camp]]".
 std::string CodelessView(std::string_view result, RowBook const* rows = nullptr,
     std::function<std::string(std::string const& row)> const& plain = {}, std::string_view question = {},
-    std::function<std::string(std::string_view target)> const& nameOf = {});
+    std::function<std::string(std::string_view target)> const& nameOf = {},
+    std::function<std::size_t(std::string_view text)> const& nameEnds = {});
 
 // "The Bravery (The Bravery)": a name followed by itself in brackets, which is what a handle
 // written after the name it stands for turns into. The bracket goes.
@@ -775,6 +822,13 @@ std::string UnlabelPlaces(std::string_view text);
 // not close on the same line within a marker's length. An unclosed "[[" is then ordinary text.
 std::size_t MarkerEnd(std::string_view text, std::size_t at);
 
+// The link of a place a walk leads to holds the length of that walk behind the place's name, for the link's tooltip
+// alone: "[[loc:440:51.0:29.3:Gadgetzan>2706 yd S]]". WithoutWalk gives the inside of such a marker, or its label, as
+// everyone else reads it: "...:Gadgetzan". A waypoint (":>193 yd SW;Gadgetzan") has its distance in front of the name
+// and is given back as it is. WithoutWalks does it for every place link of a text.
+std::string_view WithoutWalk(std::string_view place);
+std::string WithoutWalks(std::string_view text);
+
 // For a marker of a kind that does not exist ("[[zone:Tanaris]]", "[[Tanaris]]"): the text to show
 // in its place. Empty for the kinds that do exist.
 std::string UnknownMarkerText(std::string_view marker);
@@ -811,6 +865,21 @@ void CollectLinkTargets(std::string_view text, LinkNameOf const& nameOf, std::ma
 void CollectRowLinks(std::string_view result, RowBook const& rows, LinkNameOf const& nameOf,
     std::map<std::string, std::string>& names, std::size_t max);
 
+// What an answer of rows was about and what it listed, as links, for the next question ("it", "there", "the first
+// one"). Things and places that stand only in the remark of a row are neither: read from the text of the answer, "the
+// first one" after a quest log was the creature its first quest asks for, and "there" after the way to Desolace the
+// zone that way leads over.
+struct AnswerHeads
+{
+    std::uint32_t            Goal = 0; // the area a way leads to, as its lookup says it (RowBook::NoteAbout); 0: no way
+    std::string              Thing;   // empty: the answer was about a place, or about nothing with a link
+    std::string              Place;   // where that thing stands, or the place itself
+    std::vector<std::string> Entries; // the thing each entry is about, in the order shown
+};
+
+// `opening`: the row that says what the answer is about; `shown`: the rows shown, in that order.
+AnswerHeads HeadsOf(RowBook const& rows, std::size_t opening, std::vector<std::size_t> const& shown);
+
 // How many words the longest name of a link list has.
 std::size_t LongestNameWords(std::map<std::string, std::string> const& names);
 
@@ -818,9 +887,10 @@ std::size_t LongestNameWords(std::map<std::string, std::string> const& names);
 // whole words, and the longest one that stands at a place wins ("Two-Handed Axes" before "Axes"); nothing
 // inside a [[...]] marker is touched. A name right behind its own kind and id ("object:176404 Mailbox") is one
 // link, a name in the square brackets a row's plain words put around a link ("[Bows]") is that link, and a
-// place's name in front of a [[loc:...]] marker is that marker's label; in front of a capitalised word it only
-// begins a longer name ("Orgrimmar Grunt") and is left alone. Of several things of one name the one whose id
-// stands behind the name is meant, else the first seen (ChooseLinkTarget); a thing that is also listed under a
+// place's name in front of a [[loc:...]] marker is that marker's label (and goes where the marker has it already);
+// in front of a capitalised word it only begins a longer name ("Orgrimmar Grunt") and is left alone. Of several
+// things of one name the one whose id stands behind the name is meant, else the first seen (ChooseLinkTarget); a
+// thing that is also listed under a
 // label with a bracket ("Fireball (Rank 3)" beside "Fireball") is the one of the label that is written, and the
 // bracket stays in the text. Money written coin by coin ("0g 12s 60c") becomes [[money:1260]], which is shown
 // the way a row shows money.

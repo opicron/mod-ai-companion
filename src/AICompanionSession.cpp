@@ -182,6 +182,7 @@ struct Job
     // The handles the answer has shown as entries so far: a range ("R2-R6") means those of them
     // that lie between its ends. World thread only.
     std::vector<std::size_t> Listed;
+    bool WordsFirst = false; // words of the model's stand in front of them in the complete answer
 
     // AICompanion.StreamRows: the answer goes out while the model writes it, each row when its code has arrived.
     // Stream is fixed when the job is created. Early: the rows that went out before the model wrote the answer.
@@ -342,6 +343,7 @@ struct Session
     // The addon reads what an NPC's and a quest's link say of the player (protocol 5). Off until it says so: an
     // older one shows the fields behind a quest's title as part of it.
     bool                 LinkStanding = false;
+    bool                 LinkWalks = false; // it reads how far a walk leads to a place (protocol 6); off likewise
 
     // Names the model has been shown in this conversation, for Linkify.
     LinkNames Links;
@@ -1605,8 +1607,8 @@ std::string NamedThings(std::string const& linked)
 }
 
 // An answer as it goes into the conversation history: things by id and name, styled parts and money as plain
-// words, a waypoint as its distance, the server's own lines (Job::CountLines) left out: read as its own earlier
-// answer, the model would start to write them itself.
+// words, no waypoint and no length of a walk, the server's own lines (Job::CountLines) left out: read as its own
+// earlier answer, the model would start to write them itself.
 std::string HistoryText(std::string const& shown, std::vector<std::string> const& countLines)
 {
     std::string text;
@@ -1628,7 +1630,7 @@ std::string HistoryText(std::string const& shown, std::vector<std::string> const
     }
 
     std::string out;
-    std::string const plain = PlainStyles(text);
+    std::string const plain = PlainStyles(WithoutWalks(text));
     for (std::size_t start = 0; start < plain.size();)
     {
         std::size_t const end = std::min(plain.find('\n', start), plain.size());
@@ -1757,6 +1759,13 @@ std::string RecordedResult(Job& job, ToolCall& call)
     if (auto const whole = recorded.find("part_of"); whole != recorded.end() && whole->is_string())
         job.Rows.NotePart(whole->get<std::string>());
 
+    if (auto const about = recorded.find("about"); about != recorded.end() && about->is_string())
+    {
+        auto const way = recorded.find("way");
+        job.Rows.NoteAbout(about->get<std::string>(),
+            way != recorded.end() && way->is_number_unsigned() ? way->get<std::uint8_t>() : std::uint8_t(0));
+    }
+
     return job.Rows.EndLookup(result, call.Usable);
 }
 
@@ -1767,7 +1776,7 @@ std::string RecordedResult(Job& job, ToolCall& call)
 std::string ProseView(std::string const& result, RowBook const& rows, std::string const& question)
 {
     return CodelessView(result, &rows, [](std::string const& row) { return PlainAnswer(row); }, question,
-        ThingNameOf);
+        ThingNameOf, PlaceNameLength);
 }
 
 void OpenAnswer(Job& job, Session& session, Config const& config, std::size_t before, ToolCall& last);
@@ -1921,6 +1930,12 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
             if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().Whole.empty())
                 job.Lookups.back()["part_of"] = job.Rows.Lookups().back().Whole;
 
+            if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().About.empty())
+            {
+                job.Lookups.back()["about"] = job.Rows.Lookups().back().About;
+                job.Lookups.back()["way"] = job.Rows.Lookups().back().Way;
+            }
+
             // What the text of a result does not say of its rows.
             nlohmann::json opens = nlohmann::json::array();
             nlohmann::json levels = nlohmann::json::array();
@@ -1967,14 +1982,14 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 // markers into link tokens. Returns how many bytes of `outbox` were consumed.
 // Text that may still become a marker or a complete UTF-8 sequence is held back
 // unless `final`. `levels`: the addon reads the levels some links carry (protocol 4, see ResolveLink); `standing`:
-// also what NPC and quest links say of the player (protocol 5).
+// also what NPC and quest links say of the player (protocol 5); `walks`: how far a walk leads to a place (protocol 6).
 std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels,
-    bool standing)
+    bool standing, bool walks)
 {
     std::size_t offset = 0;
     auto const resolve = [&](std::string_view marker)
     {
-        return ResolveLink(marker, levels, standing ? player : nullptr);
+        return ResolveLink(marker, levels, standing ? player : nullptr, walks);
     };
 
     for (std::string const& piece : DeltaPieces(outbox, offset, MaxPiecesPerFlush, final, resolve))
@@ -2087,8 +2102,13 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
     if (config.evalFile.empty())
         return;
 
-    // What the player would see: the reply with every known name turned into a link marker.
-    std::string const& shown = session.Shown;
+    // What the player would see: the reply with every known name turned into a link marker. (How far a walk leads only
+    // a tooltip says: it is left out here and of the rows, which are compared with the reply.)
+    std::string const shown = WithoutWalks(session.Shown);
+    std::vector<std::string> rows;
+    for (std::string const& row : job.Rows.All())
+        rows.push_back(WithoutWalks(row));
+
     nlohmann::json record = {
         { "character", job.Character },
         { "replay", job.Replay },
@@ -2099,7 +2119,7 @@ void WriteEvalRecord(Config const& config, Job const& job, Session const& sessio
         { "previous_about", job.PreviousAbout },
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
-        { "rows", job.Rows.All() },
+        { "rows", rows },
         { "row_meta", job.Rows.Meta() },
         { "checks", job.Checks },
         { "prompt_parts", job.PromptParts },
@@ -2263,6 +2283,7 @@ void ComposeComplete(std::string const& text, Job& job, Session& session, Config
         NoteSent(job, !answer.Listed.empty());
 
     job.Listed = std::move(answer.Listed);
+    job.WordsFirst = !answer.Lines.empty() && answer.Lines.front().Kind != AnswerLine::Type::Row;
     job.Finished = true;
     // Exactly what goes to the player is what is remembered and recorded.
     session.Shown += answer.Shown;
@@ -2523,6 +2544,7 @@ void FinishStream(Job& job, Session& session, Config const& config)
     job.Ahead.clear();
     job.ProseBegun = false;
     job.Listed = job.Rowing.Shown();
+    job.WordsFirst = !job.Rowing.Lines().empty() && job.Rowing.Lines().front().Kind != AnswerLine::Type::Row;
     job.Finished = true;
 }
 
@@ -2551,7 +2573,7 @@ void WriteAbortRecord(Config const& config, Session const& session)
         { "lookups", job.Lookups },
         { "rounds", job.Rounds },
         { "reply_raw", session.Reply },
-        { "reply_shown", session.Shown },
+        { "reply_shown", WithoutWalks(session.Shown) },
         { "seconds", std::chrono::duration<double>(Clock::now() - job.Started).count() },
         { "error", "aborted: the character logged out before the answer was complete" }
     };
@@ -3103,7 +3125,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
     if (player)
         session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, second ? job.ModelSent : done,
-            session.LinkLevels, session.LinkStanding));
+            session.LinkLevels, session.LinkStanding, session.LinkWalks));
     else
         session.Outbox.clear();
 
@@ -3217,7 +3239,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
                 job.LookupNote += Acore::StringFormat("; list cut: {} more not shown", hidden);
 
             session.History.push_back({ std::move(job.UserText), HistoryText(session.Shown, job.CountLines),
-                                        job.LookupNote, std::string(), ReadAnswer(player, session.Shown),
+                                        job.LookupNote, std::string(),
+                                        ReadAnswer(player, session.Shown, job.Rows, job.Listed, job.WordsFirst),
                                         job.Shape.Filler });
             session.Shown.clear();
             while (session.History.size() > config.historyTurns)
@@ -3292,7 +3315,7 @@ std::vector<std::string> WireProblems()
     uint32 const zoneId = longest["loc"].second;
     longest.erase("loc");
     std::string sample = "It costs [[money:1250]], [[dim:in all]].\n";
-    std::size_t links = 3;
+    std::size_t links = 4;
     for (auto const& [kind, thing] : longest)
         if (thing.second)
         {
@@ -3301,12 +3324,15 @@ std::vector<std::string> WireProblems()
             links += 3;
         }
 
+    // (A label as long as they get, MaxPlaceLabelBytes, with the length of a walk behind it.)
+    sample += Acore::StringFormat("- go on foot to [[loc:{}:51.0:29.3:{}>12706 yd SE]].\n", zoneId,
+        std::string(38, 'x'));
     sample += Acore::StringFormat("- then on foot to[[loc:{}:51.0:29.3:>2706 yd S;There]]", zoneId);
     std::size_t offset = 0;
     std::size_t made = 0;
     std::vector<std::string> problems;
     for (std::string const& piece : DeltaPieces(sample, offset, sample.size(), true,
-             [](std::string_view marker) { return ResolveLink(marker, true); }))
+             [](std::string_view marker) { return ResolveLink(marker, true, nullptr, true); }))
     {
         for (std::size_t at = piece.find("\\L"); at != std::string::npos; at = piece.find("\\L", at + 1))
             ++made;
@@ -3558,6 +3584,7 @@ void HandleMessage(Player* player, std::string_view payload)
             session.PlaceLabels = protocol >= 3;
             session.LinkLevels = protocol >= 4;
             session.LinkStanding = protocol >= 5;
+            session.LinkWalks = protocol >= 6;
             remembers = !session.History.empty();
         }
 

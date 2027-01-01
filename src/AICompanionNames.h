@@ -251,6 +251,8 @@ struct NameAny
                                     // only name of all kinds that matches as written (Prefix or Words, as Find
                                     // reads it within a kind), or a Close name at 0.5 or more that stands 0.1 or
                                     // more above the next name of any kind
+    bool        ClearName = false;  // the same for the name alone: no exact one, and what several kinds carry (a
+                                    // crafted item and the spell that makes it) counts as one name
 };
 
 // Searches every kind for a name whose kind is not known.

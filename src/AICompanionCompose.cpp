@@ -486,11 +486,19 @@ std::size_t LeftOfKinds(RowBook const& rows, std::vector<std::size_t> const& sho
     return left;
 }
 
+// Whether the one entry an answer shows of a list is what the answer is about: its only row (of `rowsShown`), or the
+// thing its words name (`words`: the model's own lines, links made).
+bool IsSubject(RowBook const& rows, std::vector<std::size_t> const& shown, std::size_t rowsShown,
+    std::string_view words)
+{
+    return shown.size() == 1 && (rowsShown == 1 || LinksThingOf(words, *rows.Find(shown.front())));
+}
+
 // What the count line of a list says when an answer shows the entries `shown` and leaves out those of `leftOut`, which
 // have a row; 0: it gets none. `leads`: the verdicts over the list the answer shows. `cut`: the budget took entries
-// of it.
+// of it. `subject`: one entry is shown, and it is what the answer is about.
 std::size_t CountOf(RowBook const& rows, std::uint16_t id, std::vector<std::size_t> const& shown,
-    std::vector<std::size_t> const& leftOut, std::vector<std::size_t> const& leads, bool cut)
+    std::vector<std::size_t> const& leftOut, std::vector<std::size_t> const& leads, bool cut, bool subject)
 {
     // A count always says all the answer does not show of its list: the entries left out and those the lookup held
     // back. A list the composer cut itself is counted whatever else holds.
@@ -525,7 +533,13 @@ std::size_t CountOf(RowBook const& rows, std::uint16_t id, std::vector<std::size
             std::string const link = OpeningThing(*rows.Find(lead));
             return KindOfThing(link) == KindOfThing(*entries.begin()) && !entries.count(link);
         });
-        return shown.size() + (opened ? 1 : 0) >= 2 ? hidden : 0;
+        if (shown.size() + (opened ? 1 : 0) >= 2)
+            return hidden;
+
+        // One of a long list, beside other rows, read as the only one there is (1 of 36 quests to pick up). (One picked
+        // from names, to look it up, is what the answer is about.)
+        bool const names = list.Lookup && rows.Lookups()[list.Lookup - 1].Names;
+        return list.Counted && !subject && !names ? hidden : 0;
     }
 
     return LeftOfKinds(rows, shown, leftOut);
@@ -709,7 +723,7 @@ void Hold(Held& held, std::string_view text, bool entry, ComposeHooks const& hoo
             at = way;
 
         if (marker[at] != ']')
-            words = marker.substr(at + 1, marker.size() - at - 3);
+            words = WithoutWalk(std::string_view(marker).substr(at + 1, marker.size() - at - 3));
 
         part();
         held.Zones.insert(zone);
@@ -1006,6 +1020,11 @@ bool PicksAmong(std::string_view linked, Held const& row, ComposeHooks const& ho
     });
 }
 
+// The row the answer ends with so far, which the next one stands directly under; 0 where its last line is no row.
+std::size_t RowAbove(std::vector<AnswerLine> const& lines)
+{
+    return lines.empty() || lines.back().Kind != AnswerLine::Type::Row ? 0 : lines.back().Handle;
+}
 }
 
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
@@ -1905,6 +1924,10 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         if (std::find(listsUsed.begin(), listsUsed.end(), list) == listsUsed.end())
             listsUsed.push_back(list);
 
+    std::string written; // the model's own lines, with their links
+    for (OwnText const& text : texts)
+        written += link(NameRows(text.Written, rows).Text) + "\n";
+
     for (std::uint16_t const id : listsUsed)
     {
         RowBook::List const& list = rows.Lists()[id - 1];
@@ -1928,7 +1951,8 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
                 return std::binary_search(members.begin(), members.end(), member);
             });
         });
-        use.Count = CountOf(rows, id, use.Shown, use.LeftOut, leads, cutOf.count(id) != 0);
+        use.Count = CountOf(rows, id, use.Shown, use.LeftOut, leads, cutOf.count(id) != 0,
+            IsSubject(rows, use.Shown, sequence.size(), written));
 
         answer.Lists.push_back(std::move(use));
     }
@@ -2101,7 +2125,7 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             line.Kind = AnswerLine::Type::Row;
             line.Handle = row;
             line.List = rows.ListOf(row);
-            line.Text = std::move(shown);
+            line.Text = rows.Continued(std::move(shown), row, RowAbove(answer.Lines));
             answer.Lines.push_back(std::move(line));
             answer.Notes.emplace_back("the model named no row: the row of the one thing its lookup explained stands "
                                       "under its words");
@@ -2449,7 +2473,9 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
         line.Kind = AnswerLine::Type::Row;
         line.Handle = row;
         line.List = rows.ListOf(row);
-        line.Text = shownText[row];
+        // (What the player was sent already stands as it was sent.)
+        line.Text = sentRows.count(row) ? shownText[row]
+                                        : rows.Continued(shownText[row], row, RowAbove(answer.Lines));
         answer.Lines.push_back(std::move(line));
         if (auto const count = countUnder.find(row); count != countUnder.end())
         {
@@ -2592,8 +2618,9 @@ bool HoldsWhole(std::string_view text, std::string_view part)
         && (at + part.size() == text.size() || text[at + part.size()] == ' ');
 }
 
-// The verdict a lookup wrote first, above all its entries, the head of a list aside; 0 where it wrote none.
-std::size_t FirstVerdict(RowBook const& rows, RowBook::Lookup const& lookup)
+// The verdict a lookup wrote first, above all its entries, the head of a list aside; 0 where it wrote none. Not one
+// that only states what the rows shown before have (`told`).
+std::size_t FirstVerdict(RowBook const& rows, RowBook::Lookup const& lookup, std::set<std::string> const& told)
 {
     for (std::size_t const row : lookup.Rows)
     {
@@ -2601,7 +2628,8 @@ std::size_t FirstVerdict(RowBook const& rows, RowBook::Lookup const& lookup)
             break;
 
         std::uint16_t const list = rows.ListOf(row);
-        if (rows.KindOf(row) == RowKind::Verdict && rows.Find(row) && !(list && rows.Lists()[list - 1].Head == row))
+        if (rows.KindOf(row) == RowKind::Verdict && rows.Find(row) && !(list && rows.Lists()[list - 1].Head == row)
+            && !rows.ToldBy(row, told))
             return row;
     }
 
@@ -2609,7 +2637,7 @@ std::size_t FirstVerdict(RowBook const& rows, RowBook::Lookup const& lookup)
 }
 
 // The rows that open the answer whatever the model writes, of the lookups after the first `before` (RowStream, 1).
-std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before)
+std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, std::set<std::string> const& told)
 {
     std::vector<std::size_t> out;
     std::vector<RowBook::Lookup> const& lookups = rows.Lookups();
@@ -2618,7 +2646,7 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before)
     for (std::size_t i = before; i < lookups.size() && lookups.size() > before + 1; ++i)
     {
         std::size_t const verdict = lookups[i].Usable && !lookups[i].Whole.empty()
-            && lookups[i].Whole == lookups[before].Whole ? FirstVerdict(rows, lookups[i]) : 0;
+            && lookups[i].Whole == lookups[before].Whole ? FirstVerdict(rows, lookups[i], told) : 0;
         if (!verdict)
         {
             out.clear();
@@ -2631,10 +2659,19 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before)
     if (!out.empty())
         return out;
 
+    // Beside a call of the same kind that missed, one that found something may be a guess at the same name: two made-up
+    // names for the vendor of an emblem, and the one that exists sells flasks. The model looks again or takes it.
+    auto const guessed = [&lookups, before](RowBook::Lookup const& lookup)
+    {
+        return std::any_of(lookups.begin() + static_cast<std::ptrdiff_t>(before), lookups.end(),
+            [&lookup](RowBook::Lookup const& other)
+            { return !other.Usable && !other.Kind.empty() && other.Kind == lookup.Kind; });
+    };
     for (std::size_t i = before; i < lookups.size(); ++i)
         for (std::size_t const row : lookups[i].Rows)
             // What an offer concludes answers no other lookup's question: it opens only an answer of its own (below).
-            if (lookups[i].Usable && rows.Find(row) && rows.Standing(row)
+            if (lookups[i].Usable && !guessed(lookups[i]) && rows.Find(row) && rows.Standing(row)
+                && !rows.ToldBy(row, told)
                 && !(lookups[i].Offer && rows.KindOf(row) == RowKind::Verdict))
                 out.push_back(row);
 
@@ -2648,14 +2685,19 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before)
             if (!lookups[i].Usable || lookups[i].Offer != offers || lookups[i].Names || lookups[i].Rows.empty())
                 continue;
 
-            // Two that answer side by side: which of them the answer opens with is the model's to say.
-            if (only)
+            // Two that answer side by side: which of them the answer opens with is the model's to say, unless both are
+            // about one thing and one tells more closely how to come by it (RowBook::NoteAbout).
+            if (guessed(lookups[i]))
                 return out;
 
-            only = &lookups[i];
+            if (only && (only->About.empty() || only->About != lookups[i].About || only->Way == lookups[i].Way))
+                return out;
+
+            if (!only || only->Way < lookups[i].Way)
+                only = &lookups[i];
         }
 
-    if (std::size_t const verdict = only ? FirstVerdict(rows, *only) : 0)
+    if (std::size_t const verdict = only ? FirstVerdict(rows, *only, told) : 0)
         out.push_back(verdict);
 
     return out;
@@ -2760,6 +2802,8 @@ bool RowStream::Show(std::size_t row, RowBook const& rows, StreamHooks const& ho
     if (Trimmed(line.Text).empty())
         return false;
 
+    line.Text = rows.Continued(std::move(line.Text), row, RowAbove(_lines));
+
     _facts.insert(rows.FactsOf(row).begin(), rows.FactsOf(row).end());
     _texts.emplace_back(head, text);
     if (lead)
@@ -2813,7 +2857,18 @@ void RowStream::CloseList(std::uint16_t next, RowBook const& rows, StreamHooks c
             { return rows.Find(member) && std::binary_search(under.begin(), under.end(), member); });
     });
     AnswerLine count;
-    count.Hidden = CountOf(rows, id, shown, leftOut, leads, _cut.count(id) != 0);
+    std::string words;
+    // While the answer goes on, the row that follows is one more: the entry shown is not its only row.
+    std::size_t rowLines = _over ? 0 : 1;
+    for (AnswerLine const& line : _lines)
+    {
+        rowLines += line.Kind == AnswerLine::Type::Row ? 1 : 0;
+        if (line.Kind == AnswerLine::Type::Sentence || line.Kind == AnswerLine::Type::Own)
+            words += line.Text + "\n";
+    }
+
+    count.Hidden = CountOf(rows, id, shown, leftOut, leads, _cut.count(id) != 0,
+        IsSubject(rows, shown, rowLines, words));
     // Where one list of a lookup is counted all are: two of three kinds of ore without a count read as all there are.
     auto const isCounted = [&](std::uint16_t other)
     {
@@ -2933,12 +2988,78 @@ void RowStream::ShowDue(std::size_t row, RowBook const& rows, StreamHooks const&
     }
 }
 
+// Whether a row whose code the model wrote has to wait: the row that opened the answer is of another lookup, which has
+// entries to show and none that the model wrote yet.
+bool RowStream::Waits(std::size_t row, RowBook const& rows)
+{
+    if (!_opened)
+        return false;
+
+    std::vector<std::size_t> const& own = rows.Lookups()[_opened - 1].Rows;
+    bool const entry = rows.KindOf(row) == RowKind::Plain;
+    if (rows.LookupOf(row) == _opened)
+    {
+        _begun = _begun || entry;
+        return false;
+    }
+
+    return !_begun && std::any_of(own.begin(), own.end(), [&](std::size_t left)
+    {
+        return rows.Find(left) && rows.KindOf(left) == RowKind::Plain && !rows.Aside(left) && !_in.count(left)
+            && !rows.ToldBy(left, _facts);
+    });
+}
+
+// The answer moves on from the lookup that opened it, or ends: the rows that waited for its entries follow.
+void RowStream::Release(RowBook const& rows, StreamHooks const& hooks)
+{
+    _opened = 0;
+    for (std::size_t const row : std::exchange(_waiting, {}))
+        Pick(row, rows, hooks);
+}
+
+// What the asker has goes in front of the first row of an offer (RowStream, 2): one of the eight quests in its log and
+// "7 more not shown" stood over six presents to pick up. (Not of an offer of names: nothing of those is the asker's.)
+void RowStream::ShowOwn(std::size_t row, RowBook const& rows, StreamHooks const& hooks)
+{
+    std::vector<RowBook::Lookup> const& lookups = rows.Lookups();
+    std::uint16_t const offer = rows.LookupOf(row);
+    if (!offer || !lookups[offer - 1].Offer || lookups[offer - 1].Names || std::any_of(_shown.begin(), _shown.end(),
+            [&rows, offer](std::size_t shown) { return rows.LookupOf(shown) == offer; }))
+        return;
+
+    for (RowBook::Lookup const& lookup : lookups)
+        if (lookup.Usable && !lookup.Offer && lookup.Kind == lookups[offer - 1].Kind)
+        {
+            // (With what can be acted on now, which its opening brought and a list may hold outside the budget.)
+            auto const has = [&] { return static_cast<std::size_t>(std::count_if(lookup.Rows.begin(), lookup.Rows.end(),
+                [&](std::size_t own) { return rows.KindOf(own) == RowKind::Plain && _in.count(own); })); };
+            for (std::size_t const own : lookup.Rows)
+                if (rows.KindOf(own) == RowKind::Plain && std::max(_entries, has()) < RowBudget - LeadBrings)
+                    Entry(own, false, rows, hooks);
+        }
+}
+
 // A row whose code the model wrote.
 void RowStream::Pick(std::size_t row, RowBook const& rows, StreamHooks const& hooks)
 {
     if (std::find(_listed.begin(), _listed.end(), row) == _listed.end())
         _listed.push_back(row);
 
+    if (Waits(row, rows))
+    {
+        _waiting.push_back(row);
+        // More of them than an answer shows of a list: it has moved on, and nothing is held until its text ends.
+        if (_waiting.size() > RowBudget)
+            Release(rows, hooks);
+
+        return;
+    }
+
+    if (_opened && rows.LookupOf(row) != _opened)
+        Release(rows, hooks);
+
+    ShowOwn(row, rows, hooks);
     bool const entry = rows.KindOf(row) == RowKind::Plain;
     if (std::uint16_t const list = entry ? 0 : rows.ListOf(row); list && rows.Lists()[list - 1].Head == row)
     {
@@ -2983,13 +3104,20 @@ void RowStream::Pick(std::size_t row, RowBook const& rows, StreamHooks const& ho
 std::string RowStream::Open(RowBook const& rows, std::size_t before, StreamHooks const& hooks)
 {
     _out.clear();
-    for (std::size_t const row : OpeningRows(rows, before))
+    std::vector<std::size_t> const opening = OpeningRows(rows, before, _facts);
+    for (std::size_t const row : opening)
         if (!_in.count(row))
         {
             MoveTo(row, rows, hooks);
             Show(row, rows, hooks);
             ShowDue(row, rows, hooks);
         }
+
+    // Of several parts of one whole each has opened: their entries follow as the model writes them. So do those of a
+    // round that nothing opens: what an earlier one opened with only led to it.
+    _begun = false;
+    _opened = !opening.empty() && std::all_of(opening.begin(), opening.end(), [&](std::size_t row)
+        { return rows.LookupOf(row) == rows.LookupOf(opening.front()); }) ? rows.LookupOf(opening.front()) : 0;
 
     return std::exchange(_out, {});
 }
@@ -3144,6 +3272,7 @@ std::string RowStream::Next(std::string& raw, bool over, RowBook const& rows, St
 
     if (over && !_over)
     {
+        Release(rows, hooks);
         _over = true;
         Finish(rows, hooks);
     }
@@ -4485,6 +4614,113 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(streamed("R1\n", below) == "R1 R2" && streamed("R4\nR2\n", beside) == "R3 R4 R1 R2",
             "a verdict goes in front of the rows it stands over, or keeps its place under them");
 
+        // Two guesses at a name in one round, of which one missed; the same pair in two rounds.
+        RowBook guesses;
+        for (bool const hit : { false, true })
+        {
+            guesses.BeginLookup("explain npc", "{}");
+            std::string const id = hit ? "2" : "1";
+            result = Entry(guesses, verdict + "it is there.", "[[npc:" + id + "]] stands in Town " + id + ".");
+            guesses.EndLookup(guesses.AdoptMarkers(result + Entry(guesses, "- a", "[[npc:" + id + "]] sells.")), hit);
+        }
+
+        expect(early(guesses).empty() && early(guesses, 1) == Handles{ 3 } && streamed("R4\n", guesses) == "R3 R4",
+            "beside a call of its kind that missed a lookup opens nothing until the model takes it");
+
+        // A conclusion the rows before have said stays away, and the next one of its lookup opens in its place.
+        RowBook part;
+        RowStream twice;
+        for (bool const route : { false, true })
+        {
+            if (route)
+                twice.Open(part, 0, {});
+
+            part.BeginLookup(route ? "route" : "explain zone", "{}");
+            result = Entry(part, verdict + "a part.", route ? "The Vale is a part of Tirisfal."
+                                                            : "The Vale is a part of Tirisfal, for levels 1-11.");
+            part.AddFacts(part.Size(), { "where it lies" });
+            if (!route)
+                part.AddFacts(part.Size(), { "its levels" });
+            else
+                result += Entry(part, verdict + "two steps.", "The way takes 2 steps.");
+
+            result += Entry(part, "- a", route ? "First take the ship." : "Nobody stands there.");
+            part.EndLookup(part.AdoptMarkers(result), true);
+        }
+
+        twice.Open(part, 1, {});
+        std::string codes = "R2\nR5\n";
+        twice.Next(codes, true, part, {});
+        expect(twice.Shown() == Handles({ 1, 4, 5, 2 }),
+            "where a place lies is said once, and a row of the lookup before stands behind the way");
+
+        // The same with a place the question put in another zone: each of the two lookups says no to that.
+        RowBook wrong;
+        RowStream once;
+        for (bool const route : { false, true })
+        {
+            if (route)
+                once.Open(wrong, 0, {});
+
+            wrong.BeginLookup(route ? "route" : "explain zone", "{}");
+            result = "- no" + wrong.Add(route ? "Tuurem is in Terokkar, not in Dun Morogh."
+                : "Tuurem is in Terokkar, for levels 62-65, not in Dun Morogh.", RowKind::No, LeadPlace::Among) + "\n";
+            wrong.AddFacts(wrong.Size(), { "where it lies, not there" });
+            if (!route)
+                wrong.AddFacts(wrong.Size(), { "its levels" });
+            else
+                result += Entry(wrong, verdict + "two steps.", "The way takes 2 steps.")
+                    + Entry(wrong, "- a", "First take the ship.");
+
+            wrong.EndLookup(wrong.AdoptMarkers(result), true);
+        }
+
+        once.Open(wrong, 1, {});
+        expect(once.Shown() == Handles({ 1, 3 }), "a no the rows before have said leaves the opening to the next row");
+
+        // The quests to pick up beside the zone to go to: the zones first, whichever the model wrote first.
+        RowBook zones;
+        for (bool const offers : { true, false })
+        {
+            zones.BeginLookup(offers ? "find quests" : "explain zone", "{}");
+            result = Entry(zones, verdict + "so it is.", offers ? "You can pick up 9 quests." : "Go to Redridge.");
+            for (int i = 1; i <= 2; ++i)
+                result += Entry(zones, "- a", (offers ? "[[quest:" : "[[npc:") + std::to_string(i) + "]] is one.");
+
+            if (offers)
+                zones.NoteOffer();
+
+            zones.EndLookup(zones.AdoptMarkers(result), true);
+        }
+
+        expect(early(zones) == Handles{ 4 } && streamed("R1\nR2\nR3\nR5\nR6\n", zones) == "R4 R5 R6 R1 R2 R3"
+            && streamed("R5\nR2\nR6\n", zones) == "R4 R5 R1 R2 R6" && streamed("R2\n", zones) == "R4 R1 R2",
+            "the entries of the lookup that opened the answer stand under its row, those of another one behind them");
+
+        // Nine codes of another lookup, and the model still writing: they go out, none waits for the end of its text.
+        RowBook beyond;
+        for (bool const offers : { true, false })
+        {
+            beyond.BeginLookup(offers ? "find quests" : "explain zone", "{}");
+            result = Entry(beyond, verdict + "so it is.", offers ? "You can pick up 9 quests." : "Go to Redridge.");
+            for (int i = 1; i <= (offers ? 9 : 1); ++i)
+                result += Entry(beyond, "- a", (offers ? "[[quest:" : "[[npc:") + std::to_string(i) + "]] is one.");
+
+            if (offers)
+                beyond.NoteOffer();
+
+            beyond.EndLookup(beyond.AdoptMarkers(result), true);
+        }
+
+        RowStream writing;
+        writing.Open(beyond, 0, {});
+        codes = "R2\nR3\nR4\nR5\nR6\nR7\nR8\nR9\n";
+        writing.Next(codes, false, beyond, {});
+        bool const held = writing.Shown() == Handles{ 11 };
+        codes = "R10\n";
+        writing.Next(codes, false, beyond, {});
+        expect(held && writing.Shown().size() > 2, "rows of another lookup wait for a list's worth of codes at most");
+
         // The herbs of a zone and its ore, asked side by side: each opens, the entries follow; not those of two zones.
         auto const halves = [&](std::string const& other)
         {
@@ -4504,6 +4740,135 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(early(halves("gathering 14")) == Handles{ 1, 3 } && early(halves("gathering 17")).empty()
             && streamed("R2\nR4\n", halves("gathering 14")) == "R1 R3 R2 R4",
             "two parts of one whole each open the answer, two wholes leave the opening to the model");
+
+        // Where a thing is sold and what it is, asked side by side: the first opens, in whichever order they came.
+        auto const sides = [&](std::string const& other, std::uint8_t first, std::uint8_t second)
+        {
+            RowBook book;
+            for (int i = 0; i < 2; ++i)
+            {
+                book.BeginLookup(i ? "nearby" : "explain item", "{}");
+                book.NoteAbout(i ? other : "item 1", i ? second : first);
+                std::string text = Entry(book, verdict + "it is so.", "Verdict " + std::to_string(i + 1) + ".");
+                text += Entry(book, "- a", "[[npc:" + std::to_string(i + 1) + "]] has it.");
+                book.EndLookup(book.AdoptMarkers(text), true);
+            }
+
+            RowBook loaded;
+            loaded.Load(book.All());
+            loaded.LoadMeta(book.Meta());
+            return loaded;
+        };
+        expect(early(sides("item 1", 0, 2)) == Handles{ 3 } && early(sides("item 1", 2, 1)) == Handles{ 1 }
+            && early(sides("item 1", 0, 0)).empty() && early(sides("item 2", 0, 2)).empty(),
+            "of two lookups about one thing the one that tells how to come by it opens, else the model's words");
+
+        // An empty log that opens with what there is to pick up, and that list itself: said once, in either order.
+        for (bool const logFirst : { true, false })
+        {
+            std::string const offered = "You can pick up 4 quests. The nearest: [[quest:1]] comes from [[npc:1]].";
+            RowBook book;
+            for (bool const log : { logFirst, !logFirst })
+            {
+                book.BeginLookup("find quests", log ? R"({"in_log":true})" : "{}");
+                std::string text = verdict + "it is so." + book.Add((log ? "[[bad:Your quest log is empty]]. " : "")
+                    + offered, RowKind::Verdict) + "\n";
+                book.AddFacts(book.Size(), { "how many", "quest 1" });
+                if (log)
+                    book.AddFacts(book.Size(), { "empty log" });
+
+                for (int i = 1; !log && i <= 4; ++i)
+                {
+                    std::string const id = std::to_string(i);
+                    text += Entry(book, "- a", "[[quest:" + id + "]] comes from [[npc:" + id + "]].");
+                    if (i == 1)
+                        book.AddFacts(book.Size(), { "quest 1" });
+                }
+
+                if (!log)
+                    book.NoteOffer();
+
+                book.EndLookup(text, true);
+            }
+
+            expect(logFirst ? early(book) == Handles{ 1 } && streamed("R3\nR4\n", book) == "R1 R4 (2)"
+                            : early(book) == Handles{ 6 } && streamed("R2\nR3\n", book) == "R6 R3 (2)",
+                "an empty log and the quests to pick up open with one row, and the quest it names is not listed again");
+        }
+
+        // The log looked at a round after the list opened the answer: that it is empty is still to be said.
+        {
+            RowBook book;
+            RowStream answer;
+            for (bool const log : { false, true })
+            {
+                std::size_t const before = book.Lookups().size();
+                book.BeginLookup("find quests", log ? R"({"in_log":true})" : "{}");
+                std::string const row = std::string(log ? "[[bad:Your quest log is empty]]. " : "")
+                    + "You can pick up 4 quests.";
+                std::string const text = verdict + "it is so." + book.Add(row, RowKind::Verdict) + "\n";
+                book.AddFacts(book.Size(), { "how many" });
+                if (log)
+                    book.AddFacts(book.Size(), { "empty log" });
+                else
+                    book.NoteOffer();
+
+                book.EndLookup(text, true);
+                answer.Open(book, before, {});
+            }
+
+            expect(answer.Shown() == Handles{ 1, 2 }, "an empty log is said also after the quests to pick up");
+        }
+
+        // The quests in the log and those to pick up: the log's own first, also those the model passed over, with room
+        // for three of the others.
+        for (std::size_t const quests : { std::size_t(4), std::size_t(8) })
+        {
+            RowBook book;
+            for (bool const log : { true, false })
+            {
+                book.BeginLookup("find quests", log ? R"({"in_log":true})" : "{}");
+                std::string text = Entry(book, verdict + "it is so.", log ? "None is ready." : "You can pick up 6.");
+                std::vector<std::size_t> entries;
+                for (std::size_t i = 1; i <= (log ? quests : 6); ++i)
+                {
+                    text += Entry(book, "- a", "[[quest:" + std::to_string(log ? i : 10 + i) + "]] is one.");
+                    entries.push_back(book.Size());
+                }
+
+                book.NoteCut(entries, 0);
+                if (!log)
+                    book.NoteOffer();
+
+                book.EndLookup(book.AdoptMarkers(text), true);
+            }
+
+            expect(quests == 4 ? streamed("R2\nR7\nR8\nR9\nR10\nR11\n", book) == "R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 (2)"
+                        && streamed("R2\n", book) == "R1 R2 (3)"
+                    : streamed("R2\nR11\nR12\nR13\nR14\n", book) == "R1 R2 R3 R4 R5 R6 (3) R10 R11 R12 R13 (3)"
+                        && streamed("R11\n", book) == "R1 R2 R3 R4 R5 R6 (3) R10 R11 (5)",
+                "the quests in the log go in front of those to pick up, with room for three of these");
+        }
+
+        // One of a long list beside other rows: the rest is said, unless the words name that one.
+        {
+            RowBook picked;
+            for (int i = 0; i < 2; ++i)
+            {
+                picked.BeginLookup(i ? "find quests" : "find creatures", "{}");
+                picked.BeginList({});
+                for (int j = 1; j <= 5; ++j)
+                    picked.Add((i ? "[[quest:" : "[[npc:") + std::to_string(j) + "]] is one.");
+
+                picked.EndLookup({}, true);
+            }
+
+            expect(streamed("R1\nR2\nR6\n", picked) == "R1 R2 (3) R6 (4)" && streamed("R6\n", picked) == "R6"
+                && streamed("R6\nR1\nR2\n", picked) == "R6 (4) R1 R2 (3)"
+                && streamed("Take [[quest:1]].\nR1\nR2\nR6\n", picked) == "S R1 R2 (3) R6"
+                && Brief(ComposeAnswer("R1\nR2\nR6\n", picked, {}, ComposeHooks())) == "R1 R2 (3) R6 (4)",
+                "one entry of a long list beside other rows gets its count, the thing the words name does not");
+        }
 
         // The entry an opening row picked and told in full stays away under it, and is no entry left out.
         {
@@ -4664,6 +5029,81 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
         expect(streamed("It is a Priest spell.", spell) == "S R1" && streamed("[[spell:1]] is one.", spell) == "S R1"
             && streamed("One.\n\nTwo.", RowBook()) == "S own",
             "words alone bring the row of the one thing explained, whatever the words are");
+
+        // Rows on one thing, one under the other: numbered anew as after a lookup, and read back from a record.
+        RowBook thing;
+        thing.BeginLookup("explain item", "{}");
+        thing.Add("[[item:1]] set bonus: armor.");
+        thing.Add("[[item:1]] requires level 70.");
+        thing.Add("You cannot use [[item:1]].");
+        thing.Add("[[npc:1]] sells [[item:1]].");
+        thing.Add("[[item:1]] is cloth.");
+        thing.AddOpening(1, { "[[item:1]]", 20, "Its set bonus" });
+        thing.AddOpening(2, { "[[item:1]]", 10, "It" });
+        thing.AddOpening(3, { "[[item:1]]", 0, {} });
+        thing.AddOpening(4, { "[[npc:1]]", 0, {} });
+        thing.AddOpening(5, { "[[item:1]]", 10, "It" });
+        thing.Reorder(0, { 3, 2, 1, 4, 5 });
+        thing.EndLookup({}, true);
+        RowBook read;
+        read.Load(thing.All());
+        read.LoadMeta(thing.Meta());
+        auto const both = [&stream](std::string const& text, RowBook const& book)
+        {
+            RowStream answer;
+            stream(text, book, {}, answer, 0);
+            std::string sent;
+            for (AnswerLine const& line : answer.Lines())
+                sent += line.Text + "\n";
+
+            std::string whole;
+            for (AnswerLine const& line : ComposeAnswer(text, book, {}, ComposeHooks()).Lines)
+                whole += line.Text + "\n";
+
+            return sent == whole ? sent : "stream: " + sent + "whole: " + whole;
+        };
+        for (RowBook const* const book : { &std::as_const(thing), &std::as_const(read) })
+            expect(both("R1\nR2\nR3\nR4\nR5\n", *book) == "You cannot use [[item:1]].\nIt requires level 70.\n"
+                    "Its set bonus: armor.\n[[npc:1]] sells [[item:1]].\n[[item:1]] is cloth.\n"
+                && both("R3\nR5\n", *book) == "[[item:1]] set bonus: armor.\nIt is cloth.\n"
+                && both("R2\n", *book) == "[[item:1]] requires level 70.\n",
+                "a row under one about the same thing does not open with its link again, alone or elsewhere it does");
+
+        RowBook there;
+        there.BeginLookup("explain npc", "{}");
+        there.Add("[[npc:1]] [[loc:1:2.0:3.0:>9 yd N;Ratchet]]stands in Ratchet.");
+        there.Add("[[npc:1]] [[loc:1:2.0:3.0:>9 yd N;Ratchet]]teaches.");
+        there.Add("[[npc:1]] repairs.");
+        there.AddOpening(1, { "[[npc:1]]", 43, "He " });
+        there.AddOpening(2, { "[[npc:1]]", 43, "He " });
+        there.AddOpening(3, { "[[npc:1]]", 9, "He" });
+        there.EndLookup({}, true);
+        expect(both("R1\nR2\nR3\n", there) == *there.Find(1) + "\nHe teaches.\nHe repairs.\n"
+            && both("R2\n", there) == *there.Find(2) + "\n",
+            "the waypoint on a link goes with it where the row above has the same one");
+
+        // What every entry of a list has is said by the row over it.
+        auto const waiting = [&verdict](std::string const& last)
+        {
+            RowBook quests;
+            quests.BeginLookup("me", "{}");
+            std::string text = Entry(quests, verdict + "none is open.", "None is open.");
+            for (std::string const& level : { std::string("level 68"), last })
+            {
+                std::string const part = "[[warn:needs " + level + "]]";
+                text += Entry(quests, "- quest", "[[quest:" + std::to_string(quests.Size()) + "]] is given here, "
+                    + part + ".");
+                quests.AddTag(quests.Size(), part, " Each " + part + ".");
+            }
+
+            quests.EndLookup(quests.AdoptMarkers(text), true);
+            return *quests.Find(1) + "|" + *quests.Find(2) + "|" + *quests.Find(3);
+        };
+        expect(waiting("level 68") == "None is open. Each [[warn:needs level 68]].|[[quest:1]] is given here."
+                "|[[quest:2]] is given here."
+            && waiting("level 70") == "None is open.|[[quest:1]] is given here, [[warn:needs level 68]]."
+                "|[[quest:2]] is given here, [[warn:needs level 70]].",
+            "a tag all entries of a list have stands once, in the row over them; two different ones stay");
         expect(parts, "what went out step by step is the whole answer");
     }
 }

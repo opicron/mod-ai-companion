@@ -116,8 +116,10 @@ struct ComposedAnswer
 //    the lookup kept of it, three or more, or the verdict that stands over it, and for any list the budget cut.
 //    Rows cut from a list the answer shows nothing of are counted under the last row. A list of different things
 //    is counted whatever its length once two of them are shown, the one its lookup took out of it for the verdict
-//    included: one row alone is a pick. Those who have one thing ("[item] is dropped by [npc]", "[npc] sells [item]")
-//    are counted beside a single one too. In a list of several kinds of things only the rest of a kind counts of
+//    included: one row alone is a pick. Of a long list (RowBook::List::Counted) it is one only where it is the
+//    answer's only row, or the model's words name it, or its lookup gave names to pick from. Those who have one thing
+//    ("[item] is dropped by [npc]", "[npc] sells [item]") are counted beside a single one too. In a list of several
+//    kinds of things only the rest of a kind counts of
 //    which two are shown. Where the count would be of one entry that has a row, that row stands there in its place.
 //    Where two or more counted lists have a head that opens with a link, each line says whose it is ("(of [npc]: 23
 //    more not shown)"), and the lists of that lookup without a shown row are named in the closing line.
@@ -136,6 +138,9 @@ struct ComposedAnswer
 //    (a whole list keeps its order). Where those words hold no code of a shown row, it is the entry that a verdict
 //    over the list links ("Go for [X] first"), and without one the first shown row that has more to say: a lookup
 //    gives that only to a list it ranks.
+// 11. A row directly under one about the same thing does not open with that thing's link again: what its lookup
+//    registered for that ("It", RowBook::AddOpening) stands there. The first of them keeps the link, and so does a row
+//    under a count line or under a line of the model's.
 ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, std::vector<std::size_t> const& sent,
     ComposeHooks const& hooks);
 
@@ -185,13 +190,19 @@ struct StreamHooks
 //    the "no" rows that stand; without one it is the verdict the lookup the answer rests on wrote first, above all its
 //    entries, the head of a list aside. The answer rests on the only lookup of the round with rows: those of an earlier
 //    round led to it, and one that only offers something stands beside it. Two lookups that are the parts of one whole
-//    (RowBook::NotePart: the herbs of a zone and its ore) open with one verdict each, in the order asked. No row of a
-//    lookup that missed: the model is told to look again. Nor of one that offers names alone (RowBook::NoteOffer): what
-//    it finds next is the answer.
+//    (RowBook::NotePart: the herbs of a zone and its ore) open with one verdict each, in the order asked. Two on one
+//    thing (RowBook::NoteAbout) open with the one that tells more closely how to come by it. No row of a lookup that
+//    missed, nor of one beside it of the same kind: the model is told to look again. Nor of one that offers names
+//    alone (RowBook::NoteOffer): what it finds next is the answer. Nor a row whose facts (RowBook::AddFacts) all
+//    stand in rows shown in an earlier round: the next one of its lookup opens instead.
 //    What can be acted on now (RowBook::Due) goes out with the verdict of its lookup.
 // 2. Next, with the text that has arrived: a complete line of codes goes out as its rows, in the order written. A row
 //    of a list its lookup calls whole brings that list (as in ComposeAnswer, rule 1). A verdict that stands over a row
-//    goes in front of it, or keeps the place its lookup gave it under that row.
+//    goes in front of it, or keeps the place its lookup gave it under that row. The entries of the lookup that opened
+//    the answer stand under its opening row: codes of another lookup written before the first of them wait until the
+//    model goes on from them, has written more than a list's worth of others, or its text ends. In front of the first
+//    row of an offer (RowBook::NoteOffer) go the entries the same kind of lookup gave of what the asker has, those the
+//    model passed over too: its own quests before the ones to pick up, with room left for three of these.
 // 3. Not sent: a row the answer has, one whose text another shown row holds whole, an entry past the budget
 //    (ComposeAnswer, rule 4, in the order written; lists under heads of their own have even shares of it), and an entry
 //    of a list whose count line has gone out: that line counts it.
@@ -201,6 +212,8 @@ struct StreamHooks
 //    are not shown, nor is a note behind a code.
 // 6. The head of a list goes out with the first entry under it. Heads and no entry at all bring the first entries
 //    (ComposeAnswer, rule 1), and words alone the row of the one thing the lookups explained, whatever they say.
+// 7. How a row opens under one about the same thing (ComposeAnswer, rule 11) is decided when it goes out, by the line
+//    that went out before it.
 class RowStream
 {
 public:
@@ -222,8 +235,11 @@ public:
 
 private:
     void Say(AnswerLine line);
+    bool Waits(std::size_t row, RowBook const& rows);
+    void Release(RowBook const& rows, StreamHooks const& hooks);
     void Pick(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
     void ShowDue(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
+    void ShowOwn(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
     void Entry(std::size_t row, bool whole, RowBook const& rows, StreamHooks const& hooks);
     bool Show(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
     void MoveTo(std::size_t row, RowBook const& rows, StreamHooks const& hooks);
@@ -249,6 +265,9 @@ private:
     std::vector<std::size_t> _heads;           // the heads of lists the model wrote the codes of
     std::size_t              _entries = 0;     // shown, of the lists the budget is for
     std::size_t              _named = 0;       // the entry the opening words hold the code of
+    std::uint16_t            _opened = 0;      // the lookup whose row opened the answer, until that moves on from it
+    bool                     _begun = false;   // the model has written an entry of that lookup
+    std::vector<std::size_t> _waiting;         // the rows of other lookups it wrote before that (Waits)
     bool                     _full = false;    // one entry has been shown in full (RowBook::MoreOf)
     bool                     _inWords = false; // a part of the line that is being written has gone out as words
     bool                     _blank = false;   // a blank line came behind the opening words

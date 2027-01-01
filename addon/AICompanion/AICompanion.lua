@@ -10,8 +10,9 @@
 local PREFIX = "AICMP"
 -- 2: styled parts and money (see BuildLink); 3: place links may carry a label; 4: object links may carry the
 -- gathering skill a node needs, dungeon links the Dungeon Finder's levels; 5: NPC links may carry how the NPC
--- stands to the player, quest links the level the quest is taken from and how far the player is with it
-local PROTOCOL = 5
+-- stands to the player, quest links the level the quest is taken from and how far the player is with it; 6: the link
+-- of a place a walk leads to may carry how far that walk is
+local PROTOCOL = 6
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -111,8 +112,6 @@ local dungeonInfo = {}
 -- Group member links, by character name, and zone names of location links, by zone id.
 local memberInfo = {}
 local placeNames = {}
--- How far a place link is from where the row says the walk starts, by "zone:x:y": shown in its tooltip.
-local placeDistance = {}
 -- Where the thing behind a link stands, when the server sent that with the row: link key
 -- ("aicnpc:5411", "quest:2605") -> { zone, x, y, distance, area }. A click sets the waypoint from it.
 local wayInfo = {}
@@ -188,6 +187,12 @@ local function RequestItem(id)
     scanTip:Hide()
 end
 
+-- How far a walk leads to a place ("372 yd SE"), as the end of that place's link, for its tooltip. It rides in the link
+-- and is not kept by place: another link to the same place on the line above says nothing of that walk.
+local function WalkPart(distance)
+    return distance and distance ~= "" and ":" .. distance:gsub("[|:_]", ""):gsub(" ", "_") or ""
+end
+
 local function BuildLinkText(token)
     local kind, body = token:sub(1, 1), token:sub(2)
     if kind == "i" then
@@ -252,7 +257,9 @@ local function BuildLinkText(token)
         end
     elseif kind == "p" then
         -- A place on a zone map. Everything the click needs is in the link itself.
-        local zone, x, y, name, label = body:match("^(%d+)%^([%d%.]+)%^([%d%.]+)%^([^%^]*)%^?(.*)$")
+        -- How far the walk is that leads there comes last (protocol 6); an older server sends five fields.
+        local zone, x, y, name, label, walk =
+            body:match("^(%d+)%^([%d%.]+)%^([%d%.]+)%^([^%^]*)%^?([^%^]*)%^?(.*)$")
         if zone then
             -- A row gives the place a name to show; otherwise only the coordinates are shown, to
             -- keep lines short. The zone and the coordinates are in the tooltip either way.
@@ -274,7 +281,8 @@ local function BuildLinkText(token)
             -- The label rides in the link as the waypoint's title. Link data stays one word: the spaces come back on
             -- the click.
             local title = label:gsub("[|:_]", ""):gsub(" ", "_")
-            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. ":" .. title .. "|h[" .. text .. "]|h|r"
+            return COLOR_PLACE .. "|Haicloc:" .. zone .. ":" .. x .. ":" .. y .. ":" .. title .. WalkPart(walk) .. "|h["
+                .. text .. "]|h|r"
         end
     elseif kind == "d" then
         -- The Dungeon Finder's levels come last (protocol 4); an older server sends four fields.
@@ -296,11 +304,8 @@ local function LooseWaypoint()
     if not way or (tonumber(way.x) == 0 and tonumber(way.y) == 0) then
         return ""
     end
-    if way.distance and way.distance ~= "" then
-        placeDistance[way.zone .. ":" .. way.x .. ":" .. way.y] = way.distance
-    end
-    return "  " .. COLOR_PLACE .. "|Haicloc:" .. way.zone .. ":" .. way.x .. ":" .. way.y .. ":|h["
-        .. (way.area ~= "" and Sanitize(way.area) or "map") .. "]|h|r"
+    return "  " .. COLOR_PLACE .. "|Haicloc:" .. way.zone .. ":" .. way.x .. ":" .. way.y .. ":"
+        .. WalkPart(way.distance) .. "|h[" .. (way.area ~= "" and Sanitize(way.area) or "map") .. "]|h|r"
 end
 
 local function BuildLink(token)
@@ -615,7 +620,7 @@ local function OnLinkEnter(self, link)
     GameTooltip:SetOwner(self, "ANCHOR_NONE")
     local npcId = link:match("^aicnpc:(%d+)")
     local dungeonId = link:match("^aicdgn:(%d+)")
-    local placeZoneId, placeX, placeY = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+)")
+    local placeZoneId, placeX, placeY, placeWalk = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+):?[^:]*:?(.*)$")
     local memberName = link:match("^aicmem:(.+)$")
     local objectId = link:match("^aicobj:(%d+)")
     if objectId then
@@ -651,10 +656,9 @@ local function OnLinkEnter(self, link)
     elseif placeX then
         GameTooltip:AddLine(placeNames[placeZoneId] or "Map location", 1, 1, 1)
         GameTooltip:AddLine(placeX .. ", " .. placeY, 0.4, 0.8, 1)
-        local away = placeDistance[placeZoneId .. ":" .. placeX .. ":" .. placeY]
-        if away then
-            local yards, direction = away:match("^(%d+) yd ?(.*)$")
-            GameTooltip:AddLine(yards and (yards .. " yards " .. direction) or away, 1, 1, 1)
+        local yards, direction = placeWalk:match("^(%d+)_yd_?(.*)$")
+        if yards then
+            GameTooltip:AddLine(yards .. " yards " .. direction, 1, 1, 1)
         end
         if WaypointAddon() then
             GameTooltip:AddLine("Click for a waypoint", 0.5, 1, 0.5)
@@ -804,7 +808,7 @@ local function OnLinkClick(self, link, text, mouseButton)
         end
         return
     end
-    local placeZone, placeX, placeY, placeTitle = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+):?(.*)$")
+    local placeZone, placeX, placeY, placeTitle = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+):?([^:]*)")
     if placeZone then
         if IsAltKeyDown() and state.travel then
             SendAddonMessage(PREFIX, "GO~zonexy~" .. placeZone .. "~" .. placeX .. "~" .. placeY, "WHISPER",

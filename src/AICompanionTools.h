@@ -161,26 +161,31 @@ void CollectDungeonNames(LinkNames& names);
 // the first seen first (see LinkListed in AICompanionChecks.h). A row answer is never linked from this list.
 void CollectAnswerLinks(std::string_view result, RowBook const& rows, LinkNames& names);
 
-// What a finished answer (as shown, links kept) linked: the things, as "npc:8019 Fyldren Moonfeather (level 65)" (the
-// level of an NPC only) in the order it links them, and the area the first of them stands in (Standing), else the
-// area its first place link shows.
+// What a finished answer (as shown, links kept) was about. Of an answer of rows that is what its opening row registered
+// as its subject (HeadsOf), and Entries are what it listed; of words it is everything they link, the first of it in
+// front. A thing is "npc:8019 Fyldren Moonfeather (level 65)" (the level of an NPC only), a place its name. Without
+// Things it was about Place itself: the area the first thing stands in (Standing), else the one shown with it.
 // Away: that area lies in another zone than the character stood in then.
 struct AnswerLinks
 {
     std::vector<std::string> Things;
+    std::vector<std::string> Entries;
     uint32_t                 Place = 0;
     bool                     Standing = false;
     bool                     Away = false;
 };
 
-// Read when the answer is shown, from the spawns nearest the character then. World thread only.
-AnswerLinks ReadAnswer(Player* player, std::string_view shown);
+// Read when the answer is shown, from the spawns nearest the character then. `listed`: the rows it shows, in that
+// order, none for an answer of words alone; `wordsFirst`: words of the model's stand in front of them. World thread
+// only.
+AnswerLinks ReadAnswer(Player* player, std::string_view shown, RowBook const& rows,
+    std::vector<std::size_t> const& listed, bool wordsFirst);
 
 // What the conversation has been about, as one line for the state of the next question: its answers (`answers`,
-// oldest first) are read back from the latest that links something for as long as they stay in one zone, with the
-// things they linked and that place. A follow-up's "there" and "near it" had nothing to go by, and "who is the
-// innkeeper" three answers into Everlook went to the innkeeper nearest the character. Empty when nothing is linked.
-// World thread only.
+// oldest first) are read back from the latest that links something for as long as they stay in one zone, with what
+// each was about, what the latest listed and that place. A follow-up's "there" and "near it" had nothing to go by,
+// and "who is the innkeeper" three answers into Everlook went to the innkeeper nearest the character. Empty when
+// nothing is linked. World thread only.
 std::string AnswerSubject(Player* player, std::vector<AnswerLinks> const& answers);
 
 // Prepares streamed model text for sending: plain mentions of known names become
@@ -217,12 +222,21 @@ std::string PlainAnswer(std::string_view linked);
 // The name of a thing by its link ("quest:9793" gives "The Dead Mire"); empty when there is none.
 std::string ThingNameOf(std::string_view target);
 
+// How many bytes at the end of a text are the name of a place, as a lookup writes it in front of its marker: a flight
+// point by its whole name ("Ratchet, The Barrens"), a ship, a zone with a part of it in brackets, or either alone. 0:
+// none.
+std::size_t PlaceNameLength(std::string_view text);
+
 // A lookup result as the model reads it. Every entry that has a row ("... || handle R3") becomes
 // "R3 shows: <the row in plain words>. Also: <the entry's other facts>", so the model sees exactly
 // what the player gets for a handle. Under the list the server states what the rows say about
 // distance, and for `tool`s that list things by level how each compares with `characterLevel`
 // (0: unknown): comparisons a model gets wrong when it has to work them out. World thread only.
 std::string ModelView(std::string const& result, RowBook const& rows, std::string_view tool, unsigned int characterLevel);
+
+// A text with every link as the name it shows and no brackets: "The [[loc:17:51.5:30.4:Crossroads]]" is "The
+// Crossroads".
+std::string LinksAsNames(std::string_view linked);
 
 // The same text with styled parts and money written as plain words and every link marker kept: what
 // is sent to an addon that does not know styled parts yet (protocol 1).
@@ -258,8 +272,9 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
 // is malformed or names something that does not exist. With `levels` (an addon of protocol 4) a node's link
 // carries the skill it needs and a dungeon's link its levels. With `asker` (an addon of protocol 5) an NPC's link
 // carries how it stands to that character now, a quest's link the level it is taken from and how far the character
-// is with it. World thread only.
-std::string ResolveLink(std::string_view marker, bool levels = false, Player* asker = nullptr);
+// is with it. With `walks` (protocol 6) the link of a place a walk leads to carries how far (WithoutWalk). World thread
+// only.
+std::string ResolveLink(std::string_view marker, bool levels = false, Player* asker = nullptr, bool walks = false);
 }
 
 #endif
