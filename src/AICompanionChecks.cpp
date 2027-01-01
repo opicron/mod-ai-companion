@@ -4351,22 +4351,56 @@ std::string InAll(std::size_t total)
         + " in all";
 }
 
+// The same with what it counts, for a part of a result: by the first words of its heading ("Not yet (soonest first):").
+// "17 in all in this list" under the quests in progress was told as the number of the whole log, which has 21.
+std::string InAllOf(std::size_t total, std::string_view heading)
+{
+    if (heading.empty())
+        return InAll(total) + " in this list";
+
+    std::size_t end = heading.size() - 1;
+    for (std::string_view const mark : { " (", ", ", "; ", ": " })
+        end = std::min(end, heading.find(mark));
+
+    return InAll(total) + " under \"" + std::string(heading.substr(0, end)) + "\"";
+}
+
+// Whether the server's conclusions say with this number how many things there are: "17 quests", "4 of the 17 quests",
+// in a row also "[[good:17 quests]]". It is no count in "(0/17)", "npc:17" or "17%".
+bool SaysCount(std::string_view concluded, std::string const& number)
+{
+    for (std::size_t at = concluded.find(number); at != std::string_view::npos; at = concluded.find(number, at + 1))
+    {
+        std::string_view const front = concluded.substr(0, at);
+        bool opens = front.empty();
+        for (std::string_view const mark : { " ", "(", "\n", "[[dim:", "[[good:", "[[warn:", "[[bad:" })
+            opens = opens || front.ends_with(mark);
+
+        std::string_view behind = concluded.substr(at + number.size());
+        if (StartsWith(behind, "]]"))
+            behind.remove_prefix(2);
+
+        if (opens && behind.size() > 1 && behind[0] == ' ' && behind[1] >= 'a' && behind[1] <= 'z')
+            return true;
+    }
+
+    return false;
+}
+
 // The server's word under a list or section of which that model reads the first `above` entries only. `total` is how
-// many entries there are, 0 when the server kept no count. Of the nearest few of many no number is given. Where the
-// lookup said that `total` is a part of what it lists, its own words have both numbers (RowBook::NoteCountOf).
-std::string CutCount(std::size_t above, std::size_t total, RowBook::Lookup const* lookup)
+// many entries there are, 0 when the server kept no count, and `counted` that in words, empty where a conclusion has
+// said it. Of the nearest few of many no number is given.
+std::string CutCount(std::size_t above, std::size_t total, std::string const& counted, RowBook::Lookup const* lookup)
 {
     std::string const read = std::to_string(above) + " above are the ";
     if (lookup && lookup->Nearest)
         return "(The " + read + "nearest and the answer: say nothing of how many more there are.)";
 
     std::string const picks = read + "server's picks for the player and all that the answer lists.";
-    // (Of this list: under the quests in progress "15 in all" was no number of the 19 in the log.)
-    if (total && lookup && total == lookup->CountOf)
-        return "(Counted by the server: there are " + lookup->CountSays + "; the " + picks + ")";
+    if (!total)
+        return "(The " + picks + " The others rank lower: write no number of them.)";
 
-    return total ? InAll(total) + " in this list; the " + picks + ")"
-                 : "(The " + picks + " The others rank lower: write no number of them.)";
+    return counted.empty() ? "(The " + picks + ")" : counted + "; the " + picks + ")";
 }
 
 // What is read of a list or section the lookup cut, however short it is: its entries with a row. Given the others too,
@@ -4387,9 +4421,12 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
         std::size_t              End = 0;    // where the line behind it begins
         std::size_t              Lists = 0;  // how many lists of it the server counted
         std::size_t              Hidden = 0; // the entries those have beyond the ones with a row
+        std::size_t              Unwritten = 0; // the entries its own line says are not written
+        std::string_view         Heading;    // the line that opens it
     };
     std::vector<Section> sections(1);
     std::vector<std::size_t> entries; // where each entry of the result begins
+    std::string concluded; // the conclusions, each with its row
     auto const lineAt = [result](std::size_t start)
         { return result.substr(start, std::min(result.find('\n', start), result.size()) - start); };
     // The list ends at the note of KeepTopRows. Without one the lookup may have cut it itself (the reputations).
@@ -4406,8 +4443,14 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
         std::string_view const line = Trimmed(lineAt(start));
         std::size_t const tag = line.rfind(RowTag);
         std::size_t const number = RowOnLine(line);
-        bool const unlisted = UnlistedWords(line).first != 0;
+        std::size_t const unlisted = UnlistedWords(line).first;
         bool const pick = number && rows.KindOf(number) == RowKind::Plain;
+        if (!pick && IsVerdictLine(line))
+        {
+            std::string const* const row = rows.Find(number);
+            concluded += std::string(line.substr(0, tag)) + "\n" + (row ? *row : std::string()) + "\n";
+        }
+
         if (Section& section = sections.back(); pick || (StartsWith(line, "- ") && !unlisted))
         {
             std::size_t const indent = lineAt(start).find_first_not_of(' ');
@@ -4419,6 +4462,7 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
         }
 
         sections.back().Closed = sections.back().Closed || unlisted;
+        sections.back().Unwritten += unlisted ? std::strtoul(line.data() + unlisted, nullptr, 10) : 0;
         if (pick)
         {
             sections.back().Picks.push_back(number);
@@ -4428,11 +4472,11 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
             sections.back().Behind.clear();
             entries.push_back(start);
         }
-        // Sections as KeepTopRows reads them. It ranks one list only, whatever headings stand in that.
-        else if (!ranked && tag == std::string_view::npos && line.ends_with(':'))
+        // Sections as KeepTopRows reads them.
+        else if (tag == std::string_view::npos && line.ends_with(':'))
         {
             sections.back().End = start;
-            sections.emplace_back();
+            sections.emplace_back().Heading = line;
         }
         else if (StartsWith(line, "- "))
         {
@@ -4488,6 +4532,17 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
         std::uint16_t const list = rows.ListOf(section.Picks.front());
         return (list ? rows.Lists()[list - 1].Taken : 0) + (kept ? 1 : 0);
     };
+    // The number with what it counts. Nothing where a conclusion has it: the answer opens with that, and had the number
+    // twice. One in a heading is no such case, the player reads none. Where the lookup said what it counts, its own
+    // words stand for it (RowBook::NoteCountOf).
+    auto const inWords = [&concluded, lookup](Section const& section, std::size_t total)
+    {
+        if (lookup && lookup->CountOf && total == lookup->CountOf)
+            return lookup->CountSays.empty() ? std::string()
+                                             : "(Counted by the server: there are " + lookup->CountSays;
+
+        return SaysCount(concluded, std::to_string(total)) ? std::string() : InAllOf(total, section.Heading);
+    };
     // Up to here a list in turn is read whole.
     std::size_t const later = !lookup || !lookup->ReadFirst ? 0
         : *lookup->ReadFirst < entries.size() ? entries[*lookup->ReadFirst] : stop;
@@ -4514,8 +4569,9 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
                 std::size_t const above = section.Picks.size() + i;
                 std::size_t const total = above + rows.Lists()[list - 1].Taken
                     + std::strtoul(line.c_str() + digits, nullptr, 10);
-                read.Counts.emplace(rowless[i], lookup && lookup->Nearest ? CutCount(above, total, lookup)
-                    : InAll(total) + " in this list" + line.substr(behind));
+                std::string const said = inWords(section, total);
+                read.Counts.emplace(rowless[i], lookup && lookup->Nearest ? CutCount(above, total, said, lookup)
+                    : (said.empty() ? "(Not all of them are written here" : said) + line.substr(behind));
             }
 
             continue;
@@ -4547,8 +4603,12 @@ ListRead ReadList(std::string_view result, RowBook const& rows, std::function<bo
             else
                 read.Unread.insert(start);
 
-        read.Counts.emplace(section.End, CutCount(above, section.Hidden ? section.Picks.size() + section.Hidden
-            + opening(section) : 0, lookup));
+        // A line of the lookup's own on entries it did not write that the server left out of its count.
+        std::uint16_t const list = rows.ListOf(section.Picks.front());
+        std::size_t const unwritten = section.Even && list && !rows.Lists()[list - 1].Unwritten ? section.Unwritten : 0;
+        std::size_t const total = section.Hidden ? section.Picks.size() + section.Hidden + unwritten + opening(section)
+                                                 : 0;
+        read.Counts.emplace(section.End, CutCount(above, total, inWords(section, total), lookup));
     }
 
     return read;
@@ -7826,10 +7886,11 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 && shared.empty(),
                 "nothing is said of prices for another number of things, nor of a place that is no entry's own");
         }
-        // The server's word under a cut list.
-        auto const under = [](int total, int above)
+        // The server's word under a cut list, or under the part of a result with that heading.
+        auto const under = [](int total, int above, std::string const& part = {})
         {
-            return "\n(Counted by the server: there are " + std::to_string(total) + " in all in this list; the "
+            return "\n(Counted by the server: there are " + std::to_string(total)
+                + " in all " + (part.empty() ? "in this list" : "under \"" + part + "\"") + "; the "
                 + std::to_string(above) + " above are the server's picks for the player and all that the answer "
                   "lists.)\n";
         };
@@ -7896,19 +7957,19 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 return CodelessView(text, &again, plain, question, nameOf) == read ? read : std::string();
             };
             std::string const parts = readOf(9, 30, -1);
-            expect(parts.find("Also: quest:6" + under(9, 6)
+            expect(parts.find("Also: quest:6" + under(9, 6, "Ready to hand in")
                         + "Still in progress:\n- [quest:10].") != std::string::npos
-                && parts.ends_with("Also: quest:15" + under(30, 6)),
+                && parts.ends_with("Also: quest:15" + under(30, 6, "Still in progress")),
                 "of a result in sections each is read by its picks, with its own count under it");
             std::string const log = readOf(16, 10, 16);
-            expect(log.find("Also: quest:14\n- quest:15\n- quest:16" + under(16, 16) + "Still in progress:\n")
-                    != std::string::npos
-                && log.ends_with("Also: quest:22" + under(10, 6))
+            expect(log.find("Also: quest:14\n- quest:15\n- quest:16" + under(16, 16, "Ready to hand in")
+                        + "Still in progress:\n") != std::string::npos
+                && log.ends_with("Also: quest:22" + under(10, 6, "Still in progress"))
                 && readOf(8, 10, 8).find("Also: quest:8\nStill in progress:\n") != std::string::npos,
                 "of a quest log every quest to hand in is read, up to fourteen with a row, and of the others those "
                 "with a row");
             expect(readOf(8, 10, 8, {}, "where do i go for triage?").ends_with("Also: quest:14\n- quest:15"
-                    + under(10, 7)),
+                    + under(10, 7, "Still in progress")),
                 "an entry the question names is read wherever it stands");
             expect(readOf(8, 10, 8, std::string("These entries are the whole list: ") + WholeInOrder + ".\n")
                         .find("- quest:18\n") != std::string::npos,
@@ -7935,7 +7996,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 RowBook cut;
                 cut.BeginLookup("find creatures", "{}");
                 std::string const pick = "npc:" + std::to_string(picked);
-                std::string text = std::string(VerdictPrefix) + ": of the 13 kinds here " + pick + " fits best"
+                std::string text = std::string(VerdictPrefix) + ": of all kinds here " + pick + " fits best"
                     + cut.Add("[[" + pick + "]] fits best.", RowKind::Verdict, LeadPlace::Among) + "\n";
                 for (int i = 1; i <= 13; ++i)
                     text += "- npc:" + std::to_string(i)
@@ -7978,10 +8039,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             cut.NoteCut(kept, 3);
             text = cut.EndLookup(text, true);
             std::string const read = CodelessView(text, &cut, plain, "am i close to friendly with anybody?");
-            expect(read.ends_with("Also: Booty Bay: Neutral" + under(5, 2)),
+            expect(read.ends_with("Also: Booty Bay: Neutral" + under(5, 2, "The reputations")),
                 "a list its lookup cut itself is read by its picks too");
             expect(CodelessView(text, &cut, plain, "how far am i with ratchet?")
-                        .ends_with("- Ratchet: Neutral" + under(5, 3)),
+                        .ends_with("- Ratchet: Neutral" + under(5, 3, "The reputations")),
                 "an entry without a link is known by its name");
         }
         {
@@ -7994,13 +8055,19 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
 
             std::string const said = "- (3 more not listed)\n";
             RowBook written = cut;
+            RowBook kinds = cut;
+            kinds.NoteCountOf(7, "7 kinds in all");
             NoteWholeLists(cut.AdoptMarkers(text + said), cut);
             std::string const silent = cut.EndLookup(text, true);
             NoteWholeLists(written.AdoptMarkers(text + said), written);
             std::string const told = written.EndLookup(written.AdoptMarkers(text + said), true);
-            expect(CodelessView(silent, &cut, plain).ends_with(under(7, 4))
+            NoteWholeLists(kinds.AdoptMarkers(text + said), kinds);
+            expect(CodelessView(kinds.EndLookup(kinds.AdoptMarkers(text + said), true), &kinds, plain)
+                    .ends_with("Also: npc:4\n(Counted by the server: there are 7 kinds in all)\n"),
+                "under a list its lookup cut itself stand the words the lookup gave for the number");
+            expect(CodelessView(silent, &cut, plain).ends_with(under(7, 4, "Vendors"))
                 && told == text + said && CodelessView(told, &written, plain)
-                    .ends_with("Also: npc:4\n(Counted by the server: there are 7 in all in this list)\n"),
+                    .ends_with("Also: npc:4\n(Counted by the server: there are 7 in all under \"Vendors\")\n"),
                 "of a list its lookup did not write whole the model reads how many there are, once");
 
             // The entry that opens the answer was taken out of the list (TakenChar).
@@ -8016,7 +8083,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             recorded.LoadMeta(taken.Meta());
             expect(rest.find(TakenChar) == std::string::npos
                 && CodelessView(rest, &recorded, plain)
-                    .ends_with("Also: npc:2\n(Counted by the server: there are 6 in all in this list)\n"),
+                    .ends_with("Also: npc:2\n(Counted by the server: there are 6 in all under \"Sold by\")\n"),
                 "the entry that was taken out of a list to open the answer is counted with the list");
 
             // The same where the first entry is written as the conclusion; no number of things that have several lines
@@ -8037,10 +8104,50 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 return read.substr(read.find("item:4\n") + 7);
             };
             std::string const verdict = std::string(VerdictPrefix) + ": item:1 is the likeliest";
-            expect(counted(verdict + TakenChar, {}) == "(Counted by the server: there are 7 in all in this list)\n"
-                && counted(verdict, {}) == "(Counted by the server: there are 6 in all in this list)\n"
+            auto const held = [](int total)
+            {
+                return "(Counted by the server: there are " + std::to_string(total)
+                    + " in all under \"What it holds\")\n";
+            };
+            expect(counted(verdict + TakenChar, {}) == held(7) && counted(verdict, {}) == held(6)
                 && counted(verdict, "\n  - its lock").empty() && counted(verdict, "\n- (2 more not listed)").empty(),
                 "a conclusion in the place of an entry is counted, and a list that cannot be counted has no number");
+        }
+        {
+            // Ten entries under a conclusion and a heading, and behind them a part without a row. `more`: how many the
+            // lookup says it did not write, in words that are not for the row book.
+            auto const readOf = [&plain](std::string const& concludes, std::string const& heading, int more = 0,
+                std::size_t part = 0)
+            {
+                RowBook cut;
+                cut.BeginLookup("route", "{}");
+                if (part)
+                    cut.NoteCountOf(part, {});
+
+                std::string text = std::string(VerdictPrefix) + ": " + concludes
+                    + cut.Add(concludes, RowKind::Verdict, LeadPlace::Among) + "\n" + heading;
+                for (int i = 1; i <= 10; ++i)
+                    text += "- npc:" + std::to_string(i) + cut.Add("[[npc:" + std::to_string(i) + "]]") + "\n";
+
+                text += more ? "- (" + std::to_string(more) + " more not listed; narrow it)\n" : "";
+                std::string const read = CodelessView(cut.EndLookup(KeepTopRows(text + "Boats:\n- The Zephyr\n", 6,
+                    cut), true), &cut, plain);
+                std::size_t const from = read.find("Also: npc:6\n") + 12;
+                return read.substr(from, read.find("Boats:\n- The Zephyr\n") - from);
+            };
+            std::string const picks = "(The 6 above are the server's picks for the player and all that the answer "
+                                      "lists.)\n";
+            expect(readOf("you lack 10 of the 14", "") == picks && readOf("10 kinds grow here", "Herbs:\n") == picks
+                && "\n" + readOf("you lack some", "Missing (10, near):\n") == under(10, 6, "Missing"),
+                "a number that a conclusion has is not said again under the list, one of its heading is");
+            expect(readOf("take [[good:10 kinds]] now", "") == picks && readOf("[[good:10]] of these", "") == picks
+                && readOf("you lack some", "", 5, 15) == picks,
+                "nor one in a coloured part of its row, nor one the lookup says needs no words");
+            expect("\n" + readOf("npc:10 is level 10, 10% and (0/10)", "Missing at 10:\n")
+                    == under(10, 6, "Missing at 10"),
+                "a number of something else is no count of the list");
+            expect("\n" + readOf("you lack some", "", 5) == under(15, 6),
+                "the entries the lookup did not write are counted, and a part behind the list is read after its count");
         }
     }
 

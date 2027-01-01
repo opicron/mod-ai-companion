@@ -2636,8 +2636,33 @@ std::size_t FirstVerdict(RowBook const& rows, RowBook::Lookup const& lookup, std
     return 0;
 }
 
+// What the lookups after the first `before` conclude that answer side by side: the first verdict of each, 0 for one
+// that has none. Nothing where one of them may be a guess or answers for several things.
+std::vector<std::size_t> Conclusions(RowBook const& rows, std::size_t before, std::set<std::string> const& told,
+    std::function<bool(RowBook::Lookup const& lookup)> const& guessed)
+{
+    std::vector<std::size_t> out;
+    std::vector<RowBook::Lookup> const& lookups = rows.Lookups();
+    for (std::size_t i = before; i < lookups.size(); ++i)
+    {
+        RowBook::Lookup const& lookup = lookups[i];
+        if (!lookup.Usable || lookup.Offer || lookup.Rows.empty())
+            continue;
+
+        if (guessed(lookup) || lookup.Several)
+            return {};
+
+        out.push_back(FirstVerdict(rows, lookup, told));
+    }
+
+    return out;
+}
+
 // The rows that open the answer whatever the model writes, of the lookups after the first `before` (RowStream, 1).
-std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, std::set<std::string> const& told)
+// Where that is left to the model, `choice` has the conclusions it may open with; beside an opening row it has the same
+// conclusion of each lookup that drew it.
+std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, std::set<std::string> const& told,
+    std::vector<std::size_t>& choice)
 {
     std::vector<std::size_t> out;
     std::vector<RowBook::Lookup> const& lookups = rows.Lookups();
@@ -2706,13 +2731,27 @@ std::vector<std::size_t> OpeningRows(RowBook const& rows, std::size_t before, st
                 continue;
 
             // Two that answer side by side: which of them the answer opens with is the model's to say, unless both are
-            // about one thing and one tells more closely how to come by it (RowBook::NoteAbout). So it is with the
-            // several things of one lookup.
+            // about one thing and one tells more closely how to come by it (RowBook::NoteAbout), or all conclude the
+            // same. So it is with the several things of one lookup.
             if (guessed(lookups[i]) || lookups[i].Several)
                 return out;
 
             if (only && (only->About.empty() || only->About != lookups[i].About || only->Way == lookups[i].Way))
+            {
+                choice = Conclusions(rows, before, told, guessed);
+                if (choice.size() > 1 && std::all_of(choice.begin(), choice.end(), [&](std::size_t row)
+                        { return row && choice.front() && *rows.Find(row) == *rows.Find(choice.front()); }))
+                {
+                    // The one with nothing above it: a "no" that does not stand would come along with the entries.
+                    auto const above = [&](std::size_t row)
+                        { return row - lookups[rows.LookupOf(row) - 1].Rows.front(); };
+                    return { *std::min_element(choice.begin(), choice.end(),
+                        [&above](std::size_t left, std::size_t right) { return above(left) < above(right); }) };
+                }
+
+                choice.erase(std::remove(choice.begin(), choice.end(), std::size_t(0)), choice.end());
                 return out;
+            }
 
             if (!only || only->Way < lookups[i].Way)
                 only = &lookups[i];
@@ -2931,6 +2970,15 @@ void RowStream::MoveTo(std::size_t row, RowBook const& rows, StreamHooks const& 
         return;
 
     std::uint16_t const last = _shown.empty() ? 0 : rows.LookupOf(_shown.back());
+    // Another conclusion of the lookup that opened the answer, before any entry: the list under both is still to come,
+    // though the opening row may have told of one or two of its entries.
+    if (!list && last == lookup && !_block.first && std::none_of(_shown.begin(), _shown.end(), [&](std::size_t shown)
+            { return rows.KindOf(shown) == RowKind::Plain && rows.ListOf(shown) == _block.second; }))
+    {
+        ShowBelow(row, rows, hooks);
+        return;
+    }
+
     CloseList(list, rows, hooks);
     ShowBelow(last == lookup ? row : 0, rows, hooks);
     _block = block;
@@ -3067,6 +3115,15 @@ void RowStream::Pick(std::size_t row, RowBook const& rows, StreamHooks const& ho
     if (std::find(_listed.begin(), _listed.end(), row) == _listed.end())
         _listed.push_back(row);
 
+    // Lookups that conclude the same mostly list the same: an entry the one that opened has in the same words is its.
+    if (_agreed && rows.LookupOf(row) != _agreed && rows.Find(row))
+        for (std::size_t const own : rows.Lookups()[_agreed - 1].Rows)
+            if (std::string const* const text = rows.Find(own); text && *text == *rows.Find(row))
+            {
+                row = own;
+                break;
+            }
+
     if (Waits(row, rows))
     {
         _waiting.push_back(row);
@@ -3122,10 +3179,19 @@ void RowStream::Pick(std::size_t row, RowBook const& rows, StreamHooks const& ho
         Entry(row, false, rows, hooks);
 }
 
-std::string RowStream::Open(RowBook const& rows, std::size_t before, StreamHooks const& hooks)
+std::string RowStream::Open(RowBook const& rows, std::size_t before, StreamHooks const& hooks, bool knows)
 {
     _out.clear();
-    std::vector<std::size_t> const opening = OpeningRows(rows, before, _facts);
+    _choice.clear();
+    std::vector<std::size_t> const opening = OpeningRows(rows, before, _facts, _choice);
+    if (knows)
+    {
+        if (!opening.empty())
+            _choice = opening;
+
+        return {};
+    }
+
     for (std::size_t const row : opening)
         if (!_in.count(row))
         {
@@ -3139,6 +3205,7 @@ std::string RowStream::Open(RowBook const& rows, std::size_t before, StreamHooks
     _begun = false;
     _opened = !opening.empty() && std::all_of(opening.begin(), opening.end(), [&](std::size_t row)
         { return rows.LookupOf(row) == rows.LookupOf(opening.front()); }) ? rows.LookupOf(opening.front()) : 0;
+    _agreed = _choice.empty() ? 0 : _opened;
 
     return std::exchange(_out, {});
 }
@@ -3321,9 +3388,22 @@ std::string RowStream::Told(RowBook const& rows) const
         return "The player already sees " + codes + ", and there is no other entry. When you have what you need, write "
             "\"done\" and nothing else: no words are shown any more.";
 
+    // Asked for a sentence, the model told what the conclusion it put under it says.
+    std::string conclusions;
+    for (std::size_t const row : _choice)
+        conclusions += (conclusions.empty() ? "R" : ", R") + std::to_string(row);
+
+    if (!conclusions.empty())
+        return "The player sees nothing yet and waits for your first code. What the server concludes is in "
+            + conclusions + ". When you have what you need, begin with the code of the conclusion that answers the "
+              "question, then write the codes of the other entries that belong to the answer, one per line, and no "
+              "sentence about what an entry says: the player would read it twice. Only for a part of the question "
+              "that no entry answers, write one opening sentence in front of the codes, with that part alone.";
+
     if (more)
-        return "The player sees no entry yet. When you have what you need, write one opening sentence that answers the "
-            "question, then the codes of the entries to show, one per line, and nothing behind them.";
+        return "The player sees no entry yet. When you have what you need and one entry answers the question by "
+            "itself, write only codes, one per line, that one first. Otherwise write one opening sentence that "
+            "answers the question, then the codes of the entries to show, one per line, and nothing behind them.";
 
     return "No entry has a code: when you have what you need, your words alone are the answer, in one or two short "
         "sentences.";
@@ -4846,9 +4926,62 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             loaded.LoadMeta(book.Meta());
             return loaded;
         };
-        expect(early(sides("item 1", 0, 2)) == Handles{ 3 } && early(sides("item 1", 2, 1)) == Handles{ 1 }
+        expect(early(sides("item 1", 0, 2)) == Handles{ 3 } && early(sides("item 1", 3, 2)) == Handles{ 1 }
             && early(sides("item 1", 0, 0)).empty() && early(sides("item 2", 0, 2)).empty(),
             "of two lookups about one thing the one that tells how to come by it opens, else the model's words");
+
+        // Two that answer side by side: what both conclude opens; of two conclusions the model writes the code of one.
+        auto const twoLists = [&](std::string const& second, bool no = false)
+        {
+            RowBook book;
+            for (int i = 0; i < 2; ++i)
+            {
+                book.BeginLookup(i && !no ? "nearby" : "find recipes", i ? R"({"skill":325})" : "{}");
+                std::string text = i || !no ? std::string()
+                    : "- no" + book.Add("You have not learned it.", RowKind::No) + "\n";
+                text += Entry(book, verdict + "it is so.", i ? second : "3 recipes still give points.");
+                for (int entry = 1; entry <= 2; ++entry)
+                    text += Entry(book, "- a", "[[item:" + std::to_string(entry) + "]] gives " + (i ? "one." : "two."));
+
+                book.EndLookup(book.AdoptMarkers(text), true);
+            }
+
+            return book;
+        };
+        RowBook const agree = twoLists("3 recipes still give points.");
+        expect(early(agree) == Handles{ 1 } && streamed("Three do.\nR4\nR5\nR6\n", agree) == "R1 R5 R6"
+            && early(twoLists("")).empty() && early(twoLists("3 recipes still give points.", true)) == Handles{ 5 },
+            "what two lookups side by side both conclude opens the answer, once");
+        RowBook const differ = twoLists("The trainer is [[npc:1]].");
+        RowStream choice;
+        bool const nothing = choice.Open(differ, 0, {}).empty();
+        expect(nothing && choice.Told(differ).find(" R1, R4. ") != std::string::npos
+            && streamed("R4\nR5\n", differ) == "R4 R5" && streamed("Neither.\nR2\n", differ) == "S R1 R2",
+            "of two different conclusions the model is asked for the code of one, and its words are still shown");
+        // A second conclusion of the lookup that opened, whose row told of the first entry: the list is still to come.
+        RowBook second;
+        second.BeginLookup("nearby", "{}");
+        std::string kinds = Entry(second, verdict + "the nearest.", "[[npc:1]] is the nearest of 7.");
+        second.AddFacts(second.Size(), { "npc 1" });
+        kinds += "- no" + second.Add("You are in no group.", RowKind::No, LeadPlace::Among) + "\n";
+        for (int i = 1; i <= 4; ++i)
+        {
+            kinds += Entry(second, "- a", "[[npc:" + std::to_string(i) + "]] is one.");
+            if (i == 1)
+                second.AddFacts(second.Size(), { "npc 1" });
+        }
+
+        second.NoteCut({ 3, 4, 5, 6 }, 3);
+        second.EndLookup(second.AdoptMarkers(kinds), true);
+        RowStream group;
+        std::string written = "R1\nR2\nR4\nR5\n";
+        group.Next(written, true, second, {});
+        expect(group.Shown() == Handles({ 1, 2, 4, 5 }),
+            "another conclusion under the opening row does not close the list whose first entry that row told");
+        RowStream knows;
+        expect(knows.Open(vendors, 0, {}, true).empty() && knows.Shown().empty()
+            && knows.Told(vendors).find(" R1. ") != std::string::npos,
+            "a model that answers from what it knows is shown the conclusion, and no row goes out before it writes");
 
         // An empty log that opens with what there is to pick up, and that list itself: said once, in either order.
         for (bool const logFirst : { true, false })

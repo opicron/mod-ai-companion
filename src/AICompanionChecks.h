@@ -427,7 +427,7 @@ public:
         bool                     Scored = false; // its list is ranked by a score for the character (NoteScored)
         bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
         std::size_t              CountOf = 0;     // its list is counted by this part of what it lists (NoteCountOf)
-        std::string              CountSays;       // the whole number and that part, each with what it counts
+        std::string              CountSays;       // what is counted, in words; empty: a conclusion has told it
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
@@ -479,9 +479,10 @@ public:
     // list it cuts: under an answer of rows that number is counted.
     void NoteNearest();
     // The number of entries the lookup that is running gives its list is that of a part of what it lists (the kinds
-    // near the character's level, of all it can fight). `says` has the whole number first, with what it counts, then
-    // the part: a model that writes the whole answer itself reads that in the place of `part` (CodelessView), which it
-    // took for the whole.
+    // near the character's level, of all it can fight; the quests in progress, of the whole log). `says` tells what
+    // is counted, the whole with its part or the part by its name: a model that writes the whole answer itself reads
+    // that in the place of `part` (CodelessView), which it took for the whole. Empty where the lookup's conclusion has
+    // told how many there are: that model reads no number then.
     void NoteCountOf(std::size_t part, std::string says);
     // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
@@ -503,8 +504,8 @@ public:
     void NotePart(std::string whole);
     // The lookup that is running is about one thing, `thing` by a name the lookups make up for it ("item 2470"), and
     // `way` says how closely it tells how to come by it: 0 what it is, 1 where it comes from, 2 the way there or who
-    // sells it near. Of lookups on one thing in one round the closest opens the answer (see RowStream): what a thing
-    // is was looked up beside it.
+    // sells it near, 3 that it is the one to go to. Of lookups on one thing in one round the closest opens the answer
+    // (see RowStream): what a thing is was looked up beside it.
     void NoteAbout(std::string thing, std::uint8_t way);
     // The lookup that is running was asked for several things and answers for one after the other, each with its own
     // conclusions. None of those answers the question ("which of those can I use" opened with the one that cannot be
@@ -647,7 +648,8 @@ std::string KeepTopRows(std::string const& result, std::size_t max, RowBook& row
 // front, and the note under a cut list becomes the server's count of the entries, so that the model need not count
 // them. Of a list or section the lookup cut, however short, the entries without a row are left out: given them all, the
 // model retold up to 36, one a line, and the server adds no count to such an answer. How many entries there are in all
-// stands in their place, and in that of the lookup's own "14 more not listed". Not where the result says it is
+// stands in their place, and in that of the lookup's own "14 more not listed": under a part of the result with the
+// words of its heading, and not where a conclusion has that number. Not where the result says it is
 // whole, not what is due in a list that goes by turn (RowBook::NoteReadFirst), and not an entry with something in it
 // that `question` names (`nameOf`: the name of a thing, by "npc:12"; of a place, "loc:33:32.5:29.3", its zone's).
 // With `nameEnds` (how many bytes at the end of a text are a place's name) a place marker holds its place's name:

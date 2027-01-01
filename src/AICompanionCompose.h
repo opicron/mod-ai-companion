@@ -198,6 +198,9 @@ struct StreamHooks
 //    alone (RowBook::NoteOffer): what it finds next is the answer. Nor of one that answers for several things
 //    (RowBook::NoteSeveral). Nor a row whose facts (RowBook::AddFacts) all stand in rows shown in an earlier round:
 //    the next one of its lookup opens instead.
+//    Two that answer side by side open with what both conclude. Where they conclude different things, and where the
+//    model has said that it answers from what it knows, the model chooses, and Told asks it for the code of a
+//    conclusion: asked for a sentence it told what the conclusion under that sentence says.
 //    What can be acted on now (RowBook::Due) goes out with the verdict of its lookup.
 // 2. Next, with the text that has arrived: a complete line of codes goes out as its rows, in the order written. A row
 //    of a list its lookup calls whole brings that list (as in ComposeAnswer, rule 1). A verdict that stands over a row
@@ -221,7 +224,8 @@ class RowStream
 {
 public:
     // The lookups after the first `before` were those of the round that is over. Returns what goes to the player.
-    std::string Open(RowBook const& rows, std::size_t before, StreamHooks const& hooks);
+    // `knows`: the model has said that it answers from what it knows, and no row goes out before it has written.
+    std::string Open(RowBook const& rows, std::size_t before, StreamHooks const& hooks, bool knows = false);
     // Takes from the front of `raw`, the model's text that has arrived, what can be decided, and returns what goes to
     // the player. `over`: the answer is complete. A RoundMark ends the round it stands behind.
     std::string Next(std::string& raw, bool over, RowBook const& rows, StreamHooks const& hooks);
@@ -266,9 +270,11 @@ private:
     std::set<std::uint16_t>  _cut;             // the lists the budget, or the cap of a whole list, took entries of
     std::vector<std::size_t> _below;           // verdicts whose place is under the row shown last
     std::vector<std::size_t> _heads;           // the heads of lists the model wrote the codes of
+    std::vector<std::size_t> _choice;          // the conclusions of the last round the model may open the answer with
     std::size_t              _entries = 0;     // shown, of the lists the budget is for
     std::size_t              _named = 0;       // the entry the opening words hold the code of
     std::uint16_t            _opened = 0;      // the lookup whose row opened the answer, until that moves on from it
+    std::uint16_t            _agreed = 0;      // that lookup, where another one concluded the same
     bool                     _begun = false;   // the model has written an entry of that lookup
     std::vector<std::size_t> _waiting;         // the rows of other lookups it wrote before that (Waits)
     bool                     _full = false;    // one entry has been shown in full (RowBook::MoreOf)

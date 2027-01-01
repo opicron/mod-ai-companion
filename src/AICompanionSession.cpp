@@ -2608,8 +2608,7 @@ void OpenAnswer(Job& job, Session& session, Config const& config, std::size_t be
         std::size_t const shown = job.Rowing.Shown().size();
         // The model has said that its answer comes from what it knows: its words are the answer then, and with a row
         // sent it would be told to write none.
-        if (!job.GeneralKnowledge)
-            part += job.Rowing.Open(job.Rows, before, hooks);
+        part += job.Rowing.Open(job.Rows, before, hooks, job.GeneralKnowledge);
 
         job.Early.insert(job.Early.end(), job.Rowing.Shown().begin() + static_cast<std::ptrdiff_t>(shown),
             job.Rowing.Shown().end());

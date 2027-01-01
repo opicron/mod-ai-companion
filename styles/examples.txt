@@ -114,7 +114,7 @@ quests in Westfall for a level 15, my friend is a level 15 druid in Darkshore wh
 what if i was level 70, where should i quest; what zone should a level 25 go to => zone_info {"level":70}
 is Felwood ok for a level 50, is darkshore or arathi better for an 11 (a zone and a level: one call for each zone) => zone_info {"zone":"Felwood","level":50}
 where does a horde priest train, where do alliance warriors train => find_nearby {"role":"class trainer","name":"priest","for_faction":"horde"}
-a level 20 rogue asks where to buy poison, food for a level 10 => find_nearby {"sells_kind":"food","for_level":10}
+food for a level 10, where can a level 30 buy something to eat (for a level that is not mine; water and drinks: drink) => find_nearby {"sells_kind":"food","for_level":10}
 what dungeon is good for a level 30 group, which dungeon for a level 60 party => lookup_dungeon {"level":30}
 how does a horde player get from orgrimmar to undercity, how does an alliance player get to ironforge => flight_paths {"to":"Undercity","from":"Orgrimmar","for_faction":"horde"}
 can a paladin use two-handed axes => class_spells {"class":"paladin","can_use":"two_hand_axe"}
@@ -304,3 +304,5 @@ what can my blacksmithing make that i can use, which things from leatherworking 
 show me the npcs around me, who is around here, which npcs are near me => find_nearby {}
 what friendly npcs in gadgetzan, which npcs are in ratchet, who can i find in a named town (everyone there, no service named) => find_nearby {"zone":"Gadgetzan"}
 where is the weapon master anskehwa, where is innkeeper skindel (a service and the name of the NPC that has it: the name as typed, also misspelled) => find_nearby {"role":"weapon master","name":"anskehwa"}
+a level 20 rogue asks where to buy poison, where can a level 30 rogue get poisons (an item to buy, for a level that is not mine) => find_nearby {"sells":"poison","for_level":20}
+where is a poison vendor for a level 20 rogue, which reagent vendor is good for a level 15 (a service for a level that is not mine) => find_nearby {"role":"poison vendor","for_level":20}
