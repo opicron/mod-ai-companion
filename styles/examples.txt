@@ -51,7 +51,7 @@ what does a mage learn at level 20, spells of another class at a level => class_
 when do i get this spell or its next rank, at what level do i learn it, what does it cost to train, is it a talent => lookup_spell {"query":"Mind Blast","fact":"learn"}
 what does this vendor sell, what can this trainer teach me => npc_offers {"npc":"Krinkle Goodsteel"}
 how do i get to Booty Bay or to another continent, can i fly there => flight_paths {"to":"Booty Bay"}
-which flight points am i still missing, nearest flight point i do not have => flight_paths {}
+nearest flight point i do not have yet, closest flight master i have not discovered (only the nearest) => flight_paths {}
 are there any rare mobs near me, any rares around => zone_creatures {"rare":true}
 what mobs are around me, what can i grind or kill here => zone_creatures {}
 where can a hunter tame a wolf, what pets can i tame here => zone_creatures {"family":"wolf","tameable":true}
@@ -169,7 +169,7 @@ tell me about hogger for a level 8, is hogger too hard for a level 10 (an NPC ju
 how do i get to scarlet monastery, the way to blackrock depths or dire maul (a dungeon called by the name its wings share: that name as it is) => flight_paths {"to":"Scarlet Monastery"}
 fastest way home, how do i get back to my inn, quickest way to where my hearthstone is set (home: the place the character's state says the hearthstone is set to) => flight_paths {"to":"Thunder Bluff"}
 show all my reputations, list every faction i have a standing with (the whole list, not the first few) => reputation {"all":true}
-show all the flight points i am missing, list every flight point here (the whole list, not the first few) => flight_paths {"all":true}
+which flight points am i missing, which flight points do i still need, show all the flight points i am missing (the whole list, not the first few) => flight_paths {"all":true}
 is there a portal to stormwind, where is the portal to shattrath, which portal leads to the blasted lands (a portal to a place: the place it leads to) => flight_paths {"to":"Stormwind","portals":true}
 which boat goes to auberdine, is there a boat to X, what zeppelins leave from X => flight_paths {"transports_at":"Auberdine"}
 which ship takes me to northrend, is there a boat to kalimdor, how do i sail to the eastern kingdoms (a whole continent as the goal: the continent itself, never a harbour) => flight_paths {"transports_at":"Northrend"}
