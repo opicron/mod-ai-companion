@@ -930,12 +930,12 @@ bool OpensInWords(std::string_view row)
     if (kind == "loc" || IsStyle(kind))
         return false;
 
-    // The thing's waypoint stands between its link and the words.
+    // The thing's waypoint stands between its link and the words, and what only its tooltip says.
     std::size_t at = row.find("]]");
     while (at != std::string_view::npos)
     {
         at = row.find_first_not_of(' ', at + 2);
-        if (at == std::string_view::npos || row.compare(at, 6, "[[loc:") != 0)
+        if (at == std::string_view::npos || (row.compare(at, 6, "[[loc:") != 0 && row.compare(at, 6, "[[tip:") != 0))
             break;
 
         at = row.find("]]", at);

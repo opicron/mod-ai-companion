@@ -823,6 +823,13 @@ bool IsWaypoint(std::string_view marker)
     return StartsWith(body, "[[loc:") && body.find(":>") != std::string_view::npos;
 }
 
+// What follows a link, without what only its tooltip says ("[[tip:(level 44)]]").
+std::string_view BehindTip(std::string_view text)
+{
+    text = Trimmed(text);
+    return StartsWith(text, "[[tip:") ? Trimmed(text.substr(std::min(text.find("]]"), text.size() - 2) + 2)) : text;
+}
+
 // The link a row is about, for a handle used inside a sentence; empty when it starts with text.
 // A row starts with its subject: where that thing stands (a waypoint) comes right after it.
 // `realLinks` (the composer): a row that opens with styled parts is about the link that follows them directly
@@ -4372,7 +4379,8 @@ std::string InAll(std::size_t total)
 }
 
 // The same with what it counts, for a part of a result: by the first words of its heading ("Not yet (soonest first):").
-// "17 in all in this list" under the quests in progress was told as the number of the whole log, which has 21.
+// "17 in all in this list" under the quests in progress was told as the number of the whole log, which has 21. In words
+// that can be told: of 'under "More vendors"' the player read "under that heading".
 std::string InAllOf(std::size_t total, std::string_view heading)
 {
     if (heading.empty())
@@ -4382,7 +4390,7 @@ std::string InAllOf(std::size_t total, std::string_view heading)
     for (std::string_view const mark : { " (", ", ", "; ", ": " })
         end = std::min(end, heading.find(mark));
 
-    return InAll(total) + " under \"" + std::string(heading.substr(0, end)) + "\"";
+    return InAll(total) + ": " + std::string(heading.substr(0, end));
 }
 
 // Whether the server's conclusions say with this number how many things there are: "17 quests", "4 of the 17 quests",
@@ -4407,18 +4415,19 @@ bool SaysCount(std::string_view concluded, std::string const& number)
     return false;
 }
 
-// The server's word under a list or section of which that model reads the first `above` entries only. `total` is how
+// The server's word under a list or section of which that model reads the first `above` entries only. (It names no
+// server and no picks: "these are the ones the server picks for you" was told to the player.) `total` is how
 // many entries there are, 0 when the server kept no count, and `counted` that in words, empty where a conclusion has
 // said it. Of the nearest few of many no number is given. Picks that are a part of the list are said to be one, with
 // the whole number and what sets them apart: under "there are 23 in all" six glyphs were told as "the ones that fit you
 // now", and six herbs under "10 kinds of herb" as the herbs of the zone.
 std::string CutCount(std::size_t above, std::size_t total, std::string const& counted, RowBook::Lookup const* lookup)
 {
-    std::string const read = std::to_string(above) + " above are the ";
     if (lookup && lookup->Nearest)
-        return "(The " + read + "nearest and the answer: say nothing of how many more there are.)";
+        return "(The " + std::to_string(above) + " above are the nearest and the answer: say nothing of how many more "
+            "there are.)";
 
-    std::string const picks = read + "server's picks for the player and all that the answer lists";
+    std::string const picks = std::to_string(above) + " above are all that the answer lists";
     if (!total)
         return "(The " + picks + ". The others rank lower: write no number of them.)";
 
@@ -4868,16 +4877,20 @@ struct EntryPlace
 void LeavePlace(std::string& out, std::string_view rest)
 {
     static constexpr std::array<std::string_view, 4> bound = { "most", "most often", "best found", "it stands" };
-    static constexpr std::array<std::string_view, 7> whereabouts = { "is", "stands", "found", "entered", "entrance",
-        "its entrance is", "these wings are entered" };
-    std::size_t const from = out.find_last_of(",;]") + 1; // 0 where the sentence has none of them
+    static constexpr std::array<std::string_view, 9> whereabouts = { "is", "stands", "and stands", "found", "is found",
+        "entered", "entrance", "its entrance is", "these wings are entered" };
+    std::size_t from = out.find_last_of(",;]") + 1; // 0 where the sentence has none of them
+    // (Nor does it begin with what the tooltip of its name says: TipWords.)
+    if (Trimmed(std::string_view(out).substr(from)).starts_with("(tooltip: "))
+        from = std::min(out.find(')', from), out.size() - 1) + 1;
+
     std::string_view const part = Trimmed(std::string_view(out).substr(from));
     if (std::any_of(bound.begin(), bound.end(), [part](std::string_view words) { return part.ends_with(words); }))
         out += " there";
     else if (from && std::find(whereabouts.begin(), whereabouts.end(), part) != whereabouts.end())
     {
         if (rest.empty() || std::string_view(".,;").find(rest.front()) != std::string_view::npos)
-            out.resize(out[from - 1] == ']' ? from : from - 1);
+            out.resize(std::string_view("])").find(out[from - 1]) != std::string_view::npos ? from : from - 1);
         else if (!StartsWith(rest, " on ")) // "its entrance is on Kalimdor"
             out += " there";
     }
@@ -5017,8 +5030,9 @@ std::vector<std::string> MarkedParts(std::string_view row)
                     ? std::string_view::npos : row.find("]])", next); end != std::string_view::npos)
                 keep(" " + std::string(row.substr(next, end + 3 - next)), 2);
 
-            // (A waypoint stands between the thing and what follows it.)
-            opened = opened || next == std::string_view::npos || row.compare(next, 6, "[[loc:") != 0;
+            // (A waypoint stands between the thing and what follows it, and what only its tooltip says.)
+            opened = opened || next == std::string_view::npos
+                || (row.compare(next, 6, "[[loc:") != 0 && row.compare(next, 6, "[[tip:") != 0);
             i = close + 1;
             continue;
         }
@@ -5877,7 +5891,7 @@ AnswerHeads HeadsOf(RowBook const& rows, std::size_t opening, std::vector<std::s
     for (std::size_t const row : about)
         if (std::string const* const text = rows.Find(row); text && !heads.Thing.empty() && heads.Place.empty())
             if (std::size_t const at = text->find(heads.Thing); at != std::string::npos)
-                if (std::string_view const rest = Trimmed(std::string_view(*text).substr(at + heads.Thing.size()));
+                if (std::string_view const rest = BehindTip(std::string_view(*text).substr(at + heads.Thing.size()));
                     StartsWith(rest, "[[loc:"))
                     heads.Place = linkIn(rest, true);
 
@@ -6321,7 +6335,7 @@ std::string LineTidier::Apply(std::string_view text)
         std::string_view const subject = trimmed;
         std::size_t const close = StartsWith(subject, "[[") ? MarkerEnd(subject, 0) : std::string_view::npos;
         std::string_view const after = close == std::string_view::npos ? std::string_view()
-                                                                      : Trimmed(subject.substr(close + 2));
+                                                                      : BehindTip(subject.substr(close + 2));
         if (close != std::string_view::npos && (after.empty() || after.front() == '-' || StartsWith(after, "[[")))
         {
             // An entry is known by its first link. A place link in front says where, not what: several
@@ -7727,9 +7741,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                     out += row[i++];
                 else
                 {
-                    // As PlainAnswer: a link in single brackets, a waypoint not at all.
+                    // As PlainAnswer: a link in single brackets, a waypoint not at all, a tooltip's words as such.
                     std::string const body = row.substr(i + 2, close - i - 2);
-                    out += body.find(":>") == std::string::npos ? "[" + body + "]" : std::string();
+                    out += body.starts_with("tip:") ? TipWords(body.substr(4))
+                        : body.find(":>") == std::string::npos ? "[" + body + "]" : std::string();
                     i = close + 2;
                 }
             }
@@ -7971,6 +7986,20 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                                    "Kalimdor. Also: entry 3\n- [dungeon:4] is new. Also: entry 4\n"),
                 "under its place's name an entry says nothing of where it is, and keeps how much of it is there");
 
+            expect(readOf({ "[[npc:1]][[tip:(level 4)]] is found in [[loc:1:1.0:1.0:Town]].",
+                       "[[npc:2]][[tip:(level 9)]] is a rare; it stands in [[loc:1:1.0:1.0:Town]]." }, false, shared)
+                        .ends_with(".)\n- [npc:1] (tooltip: level 4). Also: entry 1\n- [npc:2] (tooltip: level 9) is a "
+                                   "rare; it stands there. Also: entry 2\n"),
+                "what the tooltip of a name says stays with it when the place is told above");
+
+            shared.clear();
+            expect(readOf({ "[[npc:1]][[tip:(level 4)]] ([[dim:elite]]) gives 5 a kill, in Town.",
+                       "[[npc:2]][[tip:(level 9)]] ([[dim:elite]]) gives 7 a kill, in Town." }, false, shared)
+                        .find("the same for each of the 2 below: [dim:elite].)\n- [npc:1] (tooltip: level 4) "
+                              "gives 5 a kill")
+                    != std::string::npos,
+                "a remark that every name of a list has behind what its tooltip says is told once");
+
             shared.clear();
             expect(readOf({ "[[item:1]] is sold by [[npc:1]] in [[loc:1:1.0:1.0:Town]], [[money:5]], [[bad:other "
                        "faction]].", "[[item:2]] is sold by [[npc:1]] in [[loc:1:1.0:1.0:Town]], [[money:7]], "
@@ -8030,10 +8059,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         auto const under = [](int total, int above, std::string const& part = {})
         {
             return "\n(Counted by the server: there are " + std::to_string(total)
-                + " in all " + (part.empty() ? "in this list" : "under \"" + part + "\"") + "; the "
-                + std::to_string(above) + " above are the server's picks for the player and all that the answer "
-                  "lists" + (above < total ? ", but not all there are. Say so once, in the line in front of them: they "
-                  "are only some of the " + std::to_string(total) + ". Never call them the ones that fit.)\n" : ".)\n");
+                + " in all" + (part.empty() ? " in this list" : ": " + part) + "; the "
+                + std::to_string(above) + " above are all that the answer lists" + (above < total
+                    ? ", but not all there are. Say so once, in the line in front of them: they are only some of the "
+                        + std::to_string(total) + ". Never call them the ones that fit.)\n" : ".)\n");
         };
         {
             // A list of `lines` entries, of which the lookup says there are `total`, cut to six with a row.
@@ -8062,9 +8091,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 && readOf(12, 11).ends_with("Also: item:6" + under(11, 6))
                 && readOf(8, 0).ends_with("Also: item:6" + under(8, 6)),
                 "the count is the one the server kept for the list, however short that is");
-            expect(readOf(12, 0, false).ends_with("- [item:6]. Also: item:6\n(The 6 above are the server's picks for "
-                                                  "the player and all that the answer lists. The others rank lower: "
-                                                  "write no number of them.)\n"),
+            expect(readOf(12, 0, false).ends_with("- [item:6]. Also: item:6\n(The 6 above are all that the answer "
+                                                  "lists. The others rank lower: write no number of them.)\n"),
                 "a list of mixed kinds is read by its picks, without a number");
             expect(readOf(14, 0, false, true).find("- [item:6]. Also: item:6\n(The 6 above are the nearest and the "
                                                    "answer:") != std::string::npos
@@ -8158,8 +8186,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 && readOf(20).ends_with("Also: npc:6" + under(12, 6)),
                 "an entry that opens the answer and has no row of its own in the list is counted with it");
             expect(readOf(3, 13).ends_with("Also: npc:7\n(Counted by the server: there are 40 kinds in all here, 13 of "
-                                           "them near its level; the 6 above are the server's picks for the player and "
-                                           "all that the answer lists, but not all there are. Say so once, in the line "
+                                           "them near its level; the 6 above are all that the answer "
+                                           "lists, but not all there are. Say so once, in the line "
                                            "in front of them: they are only some of all there are. Never call them the "
                                            "ones that fit.)\n")
                 && readOf(3, 9).ends_with("Also: npc:7" + under(13, 6)),
@@ -8210,7 +8238,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 "under a list its lookup cut itself stand the words the lookup gave for the number");
             expect(CodelessView(silent, &cut, plain).ends_with(under(7, 4, "Vendors"))
                 && told == text + said && CodelessView(told, &written, plain)
-                    .ends_with("Also: npc:4\n(Counted by the server: there are 7 in all under \"Vendors\")\n"),
+                    .ends_with("Also: npc:4\n(Counted by the server: there are 7 in all: Vendors)\n"),
                 "of a list its lookup did not write whole the model reads how many there are, once");
 
             // The entry that opens the answer was taken out of the list (TakenChar).
@@ -8226,7 +8254,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             recorded.LoadMeta(taken.Meta());
             expect(rest.find(TakenChar) == std::string::npos
                 && CodelessView(rest, &recorded, plain)
-                    .ends_with("Also: npc:2\n(Counted by the server: there are 6 in all under \"Sold by\")\n"),
+                    .ends_with("Also: npc:2\n(Counted by the server: there are 6 in all: Sold by)\n"),
                 "the entry that was taken out of a list to open the answer is counted with the list");
 
             // The same where the first entry is written as the conclusion; no number of things that have several lines
@@ -8250,7 +8278,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             auto const held = [](int total)
             {
                 return "(Counted by the server: there are " + std::to_string(total)
-                    + " in all under \"What it holds\")\n";
+                    + " in all: What it holds)\n";
             };
             expect(counted(verdict + TakenChar, {}) == held(7) && counted(verdict, {}) == held(6)
                 && counted(verdict, "\n  - its lock").empty() && counted(verdict, "\n- (2 more not listed)").empty(),
@@ -8279,8 +8307,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 std::size_t const from = read.find("Also: npc:6\n") + 12;
                 return read.substr(from, read.find("Boats:\n- The Zephyr\n") - from);
             };
-            std::string const some = "(The 6 above are the server's picks for the player and all that the answer "
-                "lists, but not all there are. Say so once, in the line in front of them: they are ";
+            std::string const some = "(The 6 above are all that the answer lists, but not all there are. Say so once, "
+                "in the line in front of them: they are ";
             std::string const never = ". Never call them the ones that fit.)\n";
             std::string const picks = some + "only some of the 10" + never;
             expect(readOf("you lack 10 of the 14", "") == picks && readOf("10 kinds grow here", "Herbs:\n") == picks
@@ -8303,7 +8331,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             std::string const listed = "Vendors:\n- npc:1" + bare.Add("[[npc:1]]")
                 + "\nNot now (two):\n- npc:2\n- npc:3\n";
             expect(CodelessView(bare.EndLookup(listed + "- (6 more not listed)\n", true), &bare, plain)
-                    .ends_with("- npc:3\n(Counted by the server: there are 8 in all under \"Not now\")\n"),
+                    .ends_with("- npc:3\n(Counted by the server: there are 8 in all: Not now)\n"),
                 "under a part without a row the whole number stands in the place of the rest");
         }
     }

@@ -25,6 +25,8 @@
 #include "GameTime.h"
 #include "GameObject.h"
 #include "Group.h"
+#include "Guild.h"
+#include "GuildMgr.h"
 #include "Item.h"
 #include "ItemTemplate.h"
 #include "Log.h"
@@ -3284,6 +3286,10 @@ bool NamesItemSet(ItemsNamed const& found)
         { return other.Kind == NameKind::ItemSet && other.Tier == NameTier::Exact; });
 }
 
+std::string StandingStart(Player* player, FactionEntry const& faction);
+bool OpposingSideFaction(FactionEntry const* faction, Player* player);
+bool FactionClosedTo(Player* player, FactionEntry const& faction);
+
 // `forOther`: the question is about someone else than the asker (a class, a level or a side it names). The
 // item is then described as for nobody asking: the asker's money, bags and worn gear say nothing of that character.
 // `side`: the side it names, whose copy of an item made once for each side is the one meant.
@@ -3306,9 +3312,20 @@ std::string LookupItem(Player* player, std::string_view query, bool forOther = f
         if (LastItemOpened && !fact.empty() && fact != "stats" && fact != "usable")
             return details + WordsOnly(copy + compared);
 
+        // A standing that stands in the way of using it, with what gives it now.
+        std::string way;
+        if (FactionEntry const* faction = judged && alone && (fact.empty() || fact == "usable")
+                && !StandingLacks(judged, proto).first.empty()
+                ? sFactionStore.LookupEntry(proto.RequiredReputationFaction) : nullptr;
+            faction && !OpposingSideFaction(faction, judged) && !FactionClosedTo(judged, *faction))
+        {
+            std::string const row = StandingStart(judged, *faction) + ".";
+            way = "- " + PlainAnswer(row) + DisplayRow(row) + "\n";
+        }
+
         details += copy;
         if (fact != "stats" || !Concludes(compared))
-            return details + compared;
+            return details + compared + way;
 
         std::size_t const before = compared.rfind('\n', compared.size() - 2);
         std::size_t const at = before == std::string::npos ? 0 : before + 1;
@@ -3385,6 +3402,8 @@ void CountBags(Player* player, uint8 bagBegin, uint8 bagEnd, std::map<uint32, ui
     }
 }
 
+std::string HandInsOpen(Player* player, ItemTemplate const& proto);
+
 std::string DescribeContainer(char const* title, std::map<uint32, uint32> const& counts, std::string const& filter,
     std::size_t& lines, bool whenEmpty = true)
 {
@@ -3414,6 +3433,11 @@ std::string DescribeContainer(char const* title, std::map<uint32, uint32> const&
             DisplayRow(Parts({ Acore::StringFormat("[[item:{}]]", proto->ItemId),
                 Dim(Acore::StringFormat("{}x", count)), Coins(proto->SellPrice * count) })));
         ++lines;
+        // Of what was asked for by name, the quests open now that take it for standing: what else to do with it. An
+        // entry of its own, or the model reads it in the item's row and again in the item's line.
+        if (std::string const handIns = filter.empty() ? std::string() : HandInsOpen(ActivePlayer, *proto);
+            !handIns.empty())
+            out += "- " + PlainAnswer(handIns) + DisplayRow(handIns) + "\n";
     }
 
     if (out.empty() && !whenEmpty)
@@ -3487,10 +3511,102 @@ std::string BagsCompared(Player* player, ItemTemplate const& best, bool list, bo
                      best.ContainerSlots - *worn.Least))) + ".";
 }
 
+uint32 NearestOfType(Player* player, uint32 type);
+std::string ObjectInPlace(uint32 object);
+std::string ShortSource(ItemTemplate const& proto, Player* player, bool phrase);
+std::size_t ListCap(std::size_t usual);
+
+// The tabs of a guild's bank as the core holds them: no getter hands them out.
+struct GuildVault : Guild
+{
+    static auto const& TabsOf(Guild const& guild) { return guild.*(&GuildVault::m_bankTabs); }
+};
+
+// The bank of the character's guild: whether it has one, and what lies in the tabs its rank may look into, each with
+// where such a thing comes from. Who put it there is not told. `filter`: only what carries these words.
+std::string GuildBank(Player* player, std::string const& filter)
+{
+    Guild const* const guild = sGuildMgr->GetGuildById(player->GetGuildId());
+    if (!guild)
+    {
+        std::string const row = "You are " + Warn("in no guild") + ", so there is no guild bank to look into.";
+        return NoVerdict(PlainAnswer(row), row);
+    }
+
+    std::string const name = CleanName(guild->GetName(), 40);
+    uint32 const vault = NearestOfType(player, GAMEOBJECT_TYPE_GUILD_BANK);
+    auto const& tabs = GuildVault::TabsOf(*guild);
+    if (tabs.empty())
+    {
+        uint32 const cost = sWorld->getIntConfig(CONFIG_GUILD_BANK_TAB_COST_0);
+        std::string const row = Acore::StringFormat("Your guild, {}, has {}: nobody has bought its first tab, so "
+            "nothing is stored there.{}", name, Warn("no guild bank yet"), !vault || !cost ? std::string()
+                : Acore::StringFormat(" That tab costs {} at a {}.", Coins(cost), ObjectInPlace(vault)));
+        return NoVerdict(PlainAnswer(row), row);
+    }
+
+    struct Stack
+    {
+        ItemTemplate const* Item = nullptr;
+        uint32              Count = 0;
+        std::string         Tab;
+    };
+    std::vector<Stack> stacks;
+    std::size_t open = 0;
+    for (std::size_t i = 0; i < tabs.size(); ++i)
+    {
+        if (!guild->MemberHasTabRights(player->GetGUID(), static_cast<uint8>(i), GUILD_BANK_RIGHT_VIEW_TAB))
+            continue;
+
+        ++open;
+        std::map<uint32, uint32> counts;
+        for (uint8 slot = 0; slot < GUILD_BANK_MAX_SLOTS; ++slot)
+            CountItem(tabs[i].GetItem(slot), counts);
+
+        std::string const called = CleanName(tabs[i].GetName(), 20);
+        for (auto const& [entry, count] : counts)
+            if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
+                proto && (filter.empty() || ToLower(proto->Name1).find(filter) != std::string::npos))
+                stacks.push_back({ proto, count, called.empty() ? Acore::StringFormat("tab {}", i + 1)
+                                                                : "the tab \"" + called + "\"" });
+    }
+
+    std::stable_sort(stacks.begin(), stacks.end(), [](Stack const& a, Stack const& b)
+        { return std::tie(a.Item->Quality, a.Item->ItemLevel) > std::tie(b.Item->Quality, b.Item->ItemLevel); });
+    std::string const row = Acore::StringFormat("The bank of your guild, {}, has {} tab{}, and your rank may look into "
+        "{}{}{}.{}", name, tabs.size(), tabs.size() == 1 ? "" : "s",
+        open == tabs.size() ? Good("all of them") : Warn(open ? std::to_string(open) : std::string("none")),
+        !open ? std::string() : stacks.empty()
+            ? std::string("; nothing") + (filter.empty() ? "" : " of that name") + " lies there"
+            : Acore::StringFormat("; {} kind{} of things lie{} there", stacks.size(), stacks.size() == 1 ? "" : "s",
+                  stacks.size() == 1 ? "s" : ""),
+        guild->GetTotalBankMoney() ? "; its money is " + Coins(static_cast<uint32>(std::min<uint64>(
+            guild->GetTotalBankMoney(), std::numeric_limits<uint32>::max()))) : std::string(),
+        vault ? " The nearest vault is a " + ObjectInPlace(vault) + "." : std::string());
+    std::string out = Acore::StringFormat("{}: {}{}\n", VerdictPrefix, PlainAnswer(row), VerdictRow(row));
+    std::size_t const listed = std::min(stacks.size(), ListCap(12));
+    if (listed)
+        out += "What lies there, the best first, with where such a thing comes from (who put it in is not known "
+               "here):\n";
+
+    for (std::size_t i = 0; i < listed; ++i)
+    {
+        Stack const& one = stacks[i];
+        std::string const entry = Acore::StringFormat("[[item:{}]] ({} in {}) {}.", one.Item->ItemId, one.Count,
+            one.Tab, ShortSource(*one.Item, player, true));
+        out += "- " + PlainAnswer(entry) + DisplayRow(entry) + "\n";
+    }
+
+    return out + (stacks.size() > listed ? MoreNotListed(stacks.size() - listed) : std::string());
+}
+
 std::string ListInventory(Player* player, std::string_view location, std::string_view filterText)
 {
     std::string const where = ToLower(Trim(location));
     std::string const filter = ToLower(Trim(filterText));
+    if (where == "guild_bank")
+        return GuildBank(player, filter);
+
     bool const bags = where != "bank";
     bool const bank = where != "bags";
     std::size_t lines = 0;
@@ -4727,19 +4843,20 @@ std::string NpcRoles(uint32 flags)
 
 // The flags of an NPC that are a service one can go to it for. The flag of a quest giver alone is none: two of ten
 // spawned NPCs that carry it start and end no quest. (The core's lists hold a running event's quests as well.)
+bool AnyQuestOn(QuestRelationBounds const& quests)
+{
+    return std::any_of(quests.first, quests.second, [](auto const& relation)
+    {
+        return sObjectMgr->GetQuestTemplate(relation.second)
+            && !DisableMgr::IsDisabledFor(DISABLE_TYPE_QUEST, relation.second, nullptr);
+    });
+}
+
 uint32 ServiceFlags(CreatureTemplate const& creature)
 {
-    auto const open = [](QuestRelationBounds const& quests)
-    {
-        return std::any_of(quests.first, quests.second, [](auto const& relation)
-        {
-            return sObjectMgr->GetQuestTemplate(relation.second)
-                && !DisableMgr::IsDisabledFor(DISABLE_TYPE_QUEST, relation.second, nullptr);
-        });
-    };
     bool const quests = (creature.npcflag & UNIT_NPC_FLAG_QUESTGIVER)
-        && (open(sObjectMgr->GetCreatureQuestRelationBounds(creature.Entry))
-            || open(sObjectMgr->GetCreatureQuestInvolvedRelationBounds(creature.Entry)));
+        && (AnyQuestOn(sObjectMgr->GetCreatureQuestRelationBounds(creature.Entry))
+            || AnyQuestOn(sObjectMgr->GetCreatureQuestInvolvedRelationBounds(creature.Entry)));
     // Some who teach a profession carry the flag of a trainer alone (the masters of the Argent Tournament): their list
     // says what they are.
     Trainer::Trainer const* const trainer =
@@ -4749,24 +4866,42 @@ uint32 ServiceFlags(CreatureTemplate const& creature)
         | (craft ? uint32(UNIT_NPC_FLAG_TRAINER_PROFESSION) : 0u);
 }
 
+// (One that only takes quests in gives none: three of the class trainers in the Valley of Trials.)
 std::string NpcRoles(CreatureTemplate const& creature)
 {
-    return NpcRoles(ServiceFlags(creature));
+    uint32 const flags = ServiceFlags(creature);
+    if (!(flags & UNIT_NPC_FLAG_QUESTGIVER) || AnyQuestOn(sObjectMgr->GetCreatureQuestRelationBounds(creature.Entry)))
+        return NpcRoles(flags);
+
+    std::string const others = NpcRoles(flags & ~uint32(UNIT_NPC_FLAG_QUESTGIVER));
+    return "quest taker" + (others.empty() ? others : ", " + others);
 }
 
-// Without `bossRank` the rank word of a world boss is left out, for a sentence that says "boss" itself.
-std::string LevelText(CreatureTemplate const& creature, bool bossRank = true)
+// The level alone, "38-39".
+std::string LevelSpan(CreatureTemplate const& creature)
 {
-    std::string out = creature.minlevel == creature.maxlevel ? std::to_string(creature.minlevel)
+    return creature.minlevel == creature.maxlevel ? std::to_string(creature.minlevel)
         : Acore::StringFormat("{}-{}", creature.minlevel, creature.maxlevel);
+}
+
+// The rank alone; empty for an ordinary creature. Without `bossRank` the word of a world boss is left out, for a
+// sentence that says "boss" itself.
+std::string RankWord(CreatureTemplate const& creature, bool bossRank = true)
+{
     switch (creature.rank)
     {
-        case CREATURE_ELITE_ELITE:     return out + " elite";
-        case CREATURE_ELITE_RAREELITE: return out + " rare elite";
-        case CREATURE_ELITE_WORLDBOSS: return bossRank ? out + " boss" : out;
-        case CREATURE_ELITE_RARE:      return out + " rare";
-        default:                       return out;
+        case CREATURE_ELITE_ELITE:     return "elite";
+        case CREATURE_ELITE_RAREELITE: return "rare elite";
+        case CREATURE_ELITE_WORLDBOSS: return bossRank ? "boss" : "";
+        case CREATURE_ELITE_RARE:      return "rare";
+        default:                       return {};
     }
+}
+
+std::string LevelText(CreatureTemplate const& creature, bool bossRank = true)
+{
+    std::string const rank = RankWord(creature, bossRank);
+    return LevelSpan(creature) + (rank.empty() ? rank : " " + rank);
 }
 
 // Where a creature is, as the two place parts of a row: the waypoint that goes in front (its
@@ -5026,6 +5161,64 @@ std::string LevelGapPart(Player* player, CreatureTemplate const& creature)
     }
 
     return high < own ? Acore::StringFormat("{} below you", own - high) : std::string("your level");
+}
+
+bool IsTip(std::string_view part)
+{
+    return part.starts_with("[[tip:");
+}
+
+// The level of a quest or a creature in the row that links it: where the tooltip of that link says the same one only
+// the model reads it (Tip, to stand right behind the link), else it is in the words, "level 82" (of the heroic version
+// of a boss the tooltip has the other's), as is that of a quest too far above the asker to be done now. Empty for a
+// quest without a level of its own, which fits whoever takes it.
+std::string LevelMark(std::string const& link, std::string const& level)
+{
+    std::size_t const colon = link.find(':');
+    uint32 id = 0;
+    std::string shown;
+    if (link.ends_with("]]") && colon != std::string::npos
+        && ParseId(std::string_view(link).substr(colon + 1, link.size() - colon - 3), id))
+    {
+        if (link.starts_with("[[quest:"))
+        {
+            Quest const* const quest = sObjectMgr->GetQuestTemplate(id);
+            if (!quest || quest->GetQuestLevel() <= 0)
+                return {};
+
+            if (!ActivePlayer || quest->GetQuestLevel() <= static_cast<int32>(ActivePlayer->GetLevel()) + 2)
+                shown = std::to_string(quest->GetQuestLevel());
+        }
+        else if (CreatureTemplate const* const creature = link.starts_with("[[npc:")
+                     ? sObjectMgr->GetCreatureTemplate(id) : nullptr)
+            shown = LevelSpan(*creature);
+    }
+
+    return shown == level ? Tip(Acore::StringFormat("(level {})", level)) : Dim("level " + level);
+}
+
+// The same as what stands behind the link: the tooltip's words, or " (level 82)".
+std::string LevelPart(std::string const& link, std::string const& level)
+{
+    std::string const mark = LevelMark(link, level);
+    return mark.empty() || IsTip(mark) ? mark : " (" + mark + ")";
+}
+
+// A creature's link with what it is behind it, for a row: "[Tarantula]", "[Gorlash] (elite)", and with its level in
+// the words where that stands in the asker's way, "[Gorlash] (level 47 elite)". `creature`: the version of it that is
+// meant; `way`: the waypoint; `more`: further parts for the brackets, each with its comma in front.
+std::string CreatureLink(uint32 entry, CreatureTemplate const& creature, std::string const& way = {},
+    std::string const& more = {})
+{
+    std::string const link = Acore::StringFormat("[[npc:{}]]", entry);
+    std::string const mark = LevelMark(link, LevelSpan(creature));
+    bool const tip = IsTip(mark) && !LevelGapPart(ActivePlayer, creature).starts_with("[[warn:");
+    std::string words = Dim(tip ? RankWord(creature) : "level " + LevelText(creature)) + more;
+    if (words.starts_with(", "))
+        words.erase(0, 2);
+
+    return link + (tip ? mark : std::string()) + (way.empty() && words.empty() ? "" : " ") + way
+        + (words.empty() ? words : "(" + words + ")");
 }
 
 uint32 InstanceMapOf(uint32 entry);
@@ -6791,11 +6984,12 @@ std::string PricePhrase(uint32 vendor, ItemTemplate const& proto)
 }
 
 // A quest to pick up as a sentence: "[Mazen's Behest] (level 41) comes from [Mazen Mac'Nadir] in <place>, <remarks>."
-// The place also where a waypoint leads there: of a list of six only the one shown in full said where.
+// The place also where a waypoint leads there: of a list of six only the one shown in full said where. `level`: as
+// LevelMark has it, or another part that stands in its place.
 std::string OfferRow(std::string const& way, uint32 questId, bool object, uint32 giver, std::string const& where,
     std::string const& level, std::initializer_list<std::string> remarks)
 {
-    std::string rest = (level.empty() ? std::string() : "(" + level + ") ")
+    std::string rest = (level.empty() || IsTip(level) ? std::string() : "(" + level + ") ")
         + Acore::StringFormat("comes from [[{}:{}]]", object ? "object" : "npc", giver)
         + InPlace(PlaceWords(way, where));
     for (std::string const& remark : remarks)
@@ -6803,7 +6997,7 @@ std::string OfferRow(std::string const& way, uint32 questId, bool object, uint32
 
     // A giver that stands only in a quest phase is nobody to walk up to: marked, as on its own row.
     rest += AndPart(PhasePart(giver, object));
-    return SentenceRow(way, Acore::StringFormat("[[quest:{}]]", questId), rest);
+    return SentenceRow(way, Acore::StringFormat("[[quest:{}]]{}", questId, IsTip(level) ? level : std::string()), rest);
 }
 
 std::string SpellText(uint32 spellId);
@@ -8087,11 +8281,101 @@ std::string ServedBattleground(CreatureTemplate const& creature)
     return " for " + std::string(served->name[LOCALE_enUS]);
 }
 
-// What an NPC does, in brackets behind its name; nothing for one that only talks (a guard).
-std::string RolesInBrackets(CreatureTemplate const& creature)
+// What an NPC has for the asker of the quests it gives and takes.
+struct QuestsHad
 {
-    std::string const roles = NpcRoles(creature) + ServedBattleground(creature);
-    return roles.empty() ? std::string() : " (" + roles + ")";
+    std::vector<uint32> Takes; // those of its log that are ready to hand in, and are handed in there
+    std::size_t Now = 0;       // how many it can pick up there now that are not far below its level
+    uint32      First = 0;     // the one of those nearest to its level
+    bool        Later = false; // one opens to it later: a level, an earlier quest, a standing or another day
+    bool        Low = false;   // one it can pick up is far below its level
+
+    bool Gives() const { return Now || Later || Low; }
+    bool Any() const { return !Takes.empty() || Gives(); }
+};
+
+QuestsHad QuestsAt(Player* player, uint32 entry)
+{
+    QuestsHad out;
+    int32 const level = player->GetLevel();
+    int32 const gray = Acore::XP::GetGrayLevel(player->GetLevel());
+    int32 nearest = 0;
+    QuestRelationBounds const given = sObjectMgr->GetCreatureQuestRelationBounds(entry);
+    for (auto relation = given.first; relation != given.second; ++relation)
+    {
+        Quest const* const quest = sObjectMgr->GetQuestTemplate(relation->second);
+        if (!quest || !QuestIsGiven(relation->second))
+            continue;
+
+        QuestStage const stage = StageOf(player, *quest);
+        out.Later = out.Later || stage == QuestStage::NeedsLevel || stage == QuestStage::NeedsEarlier
+            || stage == QuestStage::NeedsRep || stage == QuestStage::DoneToday || stage == QuestStage::NotToday;
+        if (stage != QuestStage::Available)
+            continue;
+
+        int32 const its = player->GetQuestLevel(quest);
+        if (its > 0 && its <= gray)
+        {
+            out.Low = true;
+            continue;
+        }
+
+        ++out.Now;
+        if (int32 const off = its > 0 ? std::abs(its - level) : 0; !out.First || off < nearest)
+        {
+            out.First = relation->second;
+            nearest = off;
+        }
+    }
+
+    QuestRelationBounds const taken = sObjectMgr->GetCreatureQuestInvolvedRelationBounds(entry);
+    for (auto relation = taken.first; relation != taken.second; ++relation)
+        if (sObjectMgr->GetQuestTemplate(relation->second)
+            && player->GetQuestStatus(relation->second) == QUEST_STATUS_COMPLETE)
+            out.Takes.push_back(relation->second);
+
+    return out;
+}
+
+// That in words for the model, or as the remark of a row: "with 2 quests for you now". Empty for nothing.
+std::string QuestsHadWords(QuestsHad const& had, bool row)
+{
+    std::string const many = Acore::StringFormat("{} quest{}", had.Now, had.Now == 1 ? "" : "s");
+    Quest const* const first = had.First ? sObjectMgr->GetQuestTemplate(had.First) : nullptr;
+    if (first)
+        return row ? "with " + Good(many + " for you now") + (had.Now == 1 ? ": " : ", the first ")
+                + Acore::StringFormat("[[quest:{}]]", had.First)
+            : Acore::StringFormat("{} the character can take now, {}quest:{} {}", many,
+                  had.Now == 1 ? "" : "the first ", had.First, first->GetTitle());
+
+    return had.Later ? std::string(row ? "with quests for you later on" : "quests for the character only later on")
+        : had.Low ? std::string(row ? "with only quests far below your level"
+                                    : "only quests far below the character's level")
+        : std::string();
+}
+
+// The quests of the asker's log it takes now, in words for the model or for a row: "takes [A] and [B], which are ready
+// to hand in". Empty for none.
+std::string TakesWords(QuestsHad const& had, bool row)
+{
+    std::vector<std::string> names;
+    for (uint32 const id : had.Takes)
+        names.push_back(row ? Acore::StringFormat("[[quest:{}]]", id)
+                            : Acore::StringFormat("quest:{} {}", id, sObjectMgr->GetQuestTemplate(id)->GetTitle()));
+
+    return names.empty() ? std::string() : Acore::StringFormat("takes {}, which {} {}", Enumerated(names, " and "),
+        names.size() == 1 ? "is" : "are", row ? Good("ready to hand in") : std::string("ready to hand in"));
+}
+
+// What an NPC does, in brackets behind its name; nothing for one that only talks (a guard). `had`: judged for the
+// asker, so that one with no quest for it is called no quest giver, and with what it has for it.
+std::string RolesInBrackets(CreatureTemplate const& creature, QuestsHad const* had = nullptr)
+{
+    std::string const roles = (!had ? NpcRoles(creature) : NpcRoles((ServiceFlags(creature)
+        & ~uint32(UNIT_NPC_FLAG_QUESTGIVER)) | (had->Gives() ? uint32(UNIT_NPC_FLAG_QUESTGIVER) : 0u)))
+        + ServedBattleground(creature);
+    std::string const quests = had ? QuestsHadWords(*had, false) : std::string();
+    return roles.empty() ? std::string() : " (" + roles + (quests.empty() ? quests : "; " + quests) + ")";
 }
 
 // The services an NPC offers, each under its name in NpcRoles.
@@ -8210,7 +8494,8 @@ std::string ThingsThere(Player* player, AreaTableEntry const& zone, AreaTableEnt
 // fewest of first. One for each NPC was 33 lines that named the same town 33 times. `reasonSaid`: what keeps the
 // character from all of them stands above the list. (The text of an entry is its row in plain words: the model that
 // writes alone reads the two as one.)
-std::string PeopleByKind(AreaTableEntry const& zone,
+// What each has of quests for `player` stands behind its name (null: the question is about someone else).
+std::string PeopleByKind(Player* player, AreaTableEntry const& zone,
     std::vector<std::pair<NpcBar, CreatureData const*>> const& people, bool reasonSaid)
 {
     constexpr std::size_t MaxNames = 12;
@@ -8260,8 +8545,12 @@ std::string PeopleByKind(AreaTableEntry const& zone,
             std::string const label = title.empty() || ToLower(title) == kind ? std::string()
                 : " " + Dim("(" + title + ")");
             auto const why = alike ? reasons.end() : reasons.find(those[i]);
-            links.push_back(Acore::StringFormat("[[npc:{}]]{}{}", creature.Entry, label,
-                why == reasons.end() || why->second.empty() ? std::string() : " (" + why->second + ")"));
+            QuestsHad const had = kind.empty() || !player ? QuestsHad() : QuestsAt(player, creature.Entry);
+            std::string const quests = had.Any() ? QuestsHadWords(had, true)
+                : player && kind.starts_with("quest ") ? std::string("with none for you") : std::string();
+            links.push_back(Acore::StringFormat("[[npc:{}]]{}{}{}", creature.Entry, label,
+                why == reasons.end() || why->second.empty() ? std::string() : " (" + why->second + ")",
+                quests.empty() ? quests : " (" + quests + ")"));
         }
 
         if (those.size() > MaxNames)
@@ -8285,6 +8574,33 @@ std::string PeopleByKind(AreaTableEntry const& zone,
 
     ListTotal = kinds.size();
     return out;
+}
+
+// The NPC that takes a quest of the character's log that is ready, as the conclusion in front of the people around it
+// or in a place: that is what it has to do there first.
+std::string ReadyTaken(Player* player, CreatureData const& data, QuestsHad const& had)
+{
+    CreatureTemplate const* const creature = sObjectMgr->GetCreatureTemplate(data.id);
+    if (!creature || had.Takes.empty())
+        return {};
+
+    uint32 zoneId = 0;
+    uint32 areaId = 0;
+    sMapMgr->GetZoneAndAreaId(PHASEMASK_NORMAL, zoneId, areaId, data.mapid, data.posX, data.posY, data.posZ);
+    std::string const place = PlaceName(data.mapid, zoneId, areaId);
+    bool const near = OnPlayersLand(player, data.mapid, data.posX, data.posY);
+    float const away = near ? player->GetDistance(data.posX, data.posY, data.posZ) : 0.0f;
+    char const* const direction = CompassDirection(data.posX - player->GetPositionX(),
+        data.posY - player->GetPositionY());
+    std::string const way = near ? NearbyPlace(zoneId, areaId, data.posX, data.posY, away, direction) : std::string();
+    std::string const more = QuestsHadWords(had, true);
+    return Acore::StringFormat("{}: {}{} {}: go there first. It stands {}in {}{}.{}\n", VerdictPrefix,
+        NpcRef(data.id), RolesInBrackets(*creature, &had), TakesWords(had, false),
+        near ? FarAndWhere(away, direction) + ", " : std::string(), place,
+        ZoneCoordinates(zoneId, data.posX, data.posY),
+        VerdictRow(SentenceRow(way, Acore::StringFormat("[[npc:{}]]", data.id),
+            Acore::StringFormat("{}, in {}", TakesWords(had, true),
+                PlaceWords(way, LabelledPlace(zoneId, data.posX, data.posY, place))) + AndPart(more))));
 }
 
 // `asked` is the lookup's own arguments: a side they name (for_faction) is the one the NPCs are judged for, and
@@ -8529,6 +8845,19 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
     // innkeeper or the flight master. Counted as NpcRoles names them: by the bare flags a profession trainer (two
     // flags) and a vendor of ammunition came before the flight master.
     bool const everyone = role.empty() && name.empty() && sells.empty();
+    // What the asker has of quests there is judged for it, and those with something for it come first of the givers.
+    bool const givers = role == "quest giver" && sells.empty() && !sideStated && !OtherLevelStated;
+    bool const forSelf = givers || (everyone && !sideStated && !OtherLevelStated);
+    std::unordered_map<uint32, QuestsHad> quests;
+    for (auto const& [bar, data] : listed)
+        if (forSelf)
+            quests.try_emplace(data->id, QuestsAt(player, data->id));
+
+    auto const questRank = [&quests](CreatureData const* data)
+    {
+        QuestsHad const& had = quests[data->id];
+        return !had.Takes.empty() ? 0 : had.Now ? 1 : had.Later ? 2 : had.Low ? 3 : 4;
+    };
     auto const services = [](CreatureData const* data)
     {
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data->id);
@@ -8539,6 +8868,9 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
     {
         if (a.first.Order() != b.first.Order())
             return a.first.Order() < b.first.Order();
+
+        if (givers && questRank(a.second) != questRank(b.second))
+            return questRank(a.second) < questRank(b.second);
 
         // For a level the question states, the vendor with the best item for it opens.
         if (OtherLevelStated && !sells.empty())
@@ -8650,6 +8982,9 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
         for (auto const& [bar, data] : listed)
             for (std::string const& kind : bar.Barred() ? std::vector<std::string>() : ServicesOf(data->id))
             {
+                if (forSelf && kind.starts_with("quest ") && !quests[data->id].Any())
+                    continue;
+
                 auto const known = std::find_if(kinds.begin(), kinds.end(),
                     [&kind](auto const& one) { return one.first == kind; });
                 if (known == kinds.end())
@@ -8686,6 +9021,15 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
                       where));
     }
 
+    // Who takes a quest of the character's that is ready opens the list, and is no entry of it.
+    auto const opensList = [&](NpcBar const& bar, CreatureData const* data)
+    {
+        return forSelf && !asEntries && !bar.Barred() && !quests[data->id].Takes.empty();
+    };
+    for (auto const& [bar, data] : listed)
+        if (opensList(bar, data))
+            out += ReadyTaken(player, *data, quests[data->id]);
+
     // (Beside no service asked for, that some are left out is a fact for the model, not a row. Of everyone in a place
     // only where the most there are the other side's: it is why a whole town has one NPC for the character.)
     if (theirs && !service && !sideStated && (!everyone || theirs > listed.size()))
@@ -8699,7 +9043,8 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
     // givers were missing, and "11 in all" counted lines nobody had seen.
     if (byKind)
         return out + "An entry for each kind of service, then the other things there. These entries are the whole list: "
-            + WholeInOrder + ":\n" + PeopleByKind(zone, listed, alike) + ThingsThere(player, zone, town);
+            + WholeInOrder + ":\n" + PeopleByKind(forSelf ? player : nullptr, zone, listed, alike)
+            + ThingsThere(player, zone, town);
 
     for (std::size_t i = 0; i < std::min(listed.size(), MaxListed); ++i)
     {
@@ -8726,13 +9071,14 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
             std::string const who = Acore::StringFormat("[[npc:{}]]{}{}", data.id,
                 ToLower(label) == role || ToLower(label) == one ? std::string() : " (" + Dim(label) + ")",
                 same ? std::string() : " in " + spot);
-            out += Acore::StringFormat("Verdict (worked out by the server): {}there {} {} {} in {}{}: npc:{} {}{} "
-                "({}), {}{}{}.{}\n", underNo ? "" : "yes, ", single ? "is" : "are", listed.size(),
+            std::string const has = QuestsHadWords(quests[data.id], true);
+            out += Acore::StringFormat("Verdict (worked out by the server): {}there {} {} {} in {}{}: npc:{} {}{}{}, "
+                "{}{}{}.{}\n", underNo ? "" : "yes, ", single ? "is" : "are", listed.size(),
                 single ? one : all, zoneName,
                 serving < listed.size() ? Acore::StringFormat(", {} of them for {}", serving, they)
                     : theirs ? Acore::StringFormat(" for {}", they) : std::string(),
                 data.id, creature->Name, creature->SubName.empty() ? "" : " <" + creature->SubName + ">",
-                NpcRoles(*creature) + ServedBattleground(*creature), place,
+                RolesInBrackets(*creature, forSelf ? &quests[data.id] : nullptr), place,
                 ZoneCoordinates(zoneId, data.posX, data.posY), single ? "" : ", and those below",
                 (theirs ? theirsText + "." : std::string()) + foreign.first + TakenMark(1)
                     + VerdictRow(std::string("There ")
@@ -8743,8 +9089,14 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
                         : Acore::StringFormat("are {} {} in {}{}, {} among them", listed.size(), all, in,
                               serving < listed.size() ? Acore::StringFormat(" and {} of them serve {}", serving, you)
                                   : theirs ? Acore::StringFormat(" that serve {}", you) : std::string(), who))
-                    + AndPart(PhasePart(data.id)) + "." + foreign.second + theirsRow));
+                    + AndPart(has) + AndPart(PhasePart(data.id)) + "." + foreign.second + theirsRow));
             // It is the verdict's: the entries behind it are the others.
+            --ListTotal;
+            continue;
+        }
+
+        if (opensList(listed[i].first, listed[i].second))
+        {
             --ListTotal;
             continue;
         }
@@ -8754,8 +9106,10 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
         // A vendor's line names an item: what that item asks for itself goes with the bar (see ItemBar). Not for
         // a side the question names: no character of it is there to ask a standing of.
         NpcBar const bar = item && !sideStated ? ItemBar(listed[i].first, *item, player) : listed[i].first;
+        QuestsHad const& had = quests[data.id];
         out += Acore::StringFormat("- npc:{} {}{}{}, {}{}{}{}{}\n", data.id, creature->Name,
-            creature->SubName.empty() ? "" : " <" + creature->SubName + ">", RolesInBrackets(*creature), place,
+            creature->SubName.empty() ? "" : " <" + creature->SubName + ">",
+            RolesInBrackets(*creature, forSelf ? &had : nullptr), place,
             ZoneCoordinates(zoneId, data.posX, data.posY),
             item ? Acore::StringFormat(" - sells item:{} {} for {}{}", item->ItemId,
                        item->Name1 + (size.empty() ? std::string() : " (" + size + ")"),
@@ -8768,7 +9122,8 @@ std::string NearbyInZone(Player* player, AreaTableEntry const& zone, std::string
             item ? DisplayRow(SellerRow({}, data.id, LabelledPlace(zoneId, data.posX, data.posY, place), *item,
                        Dim(size), bar.RowPart))
                  : DisplayRow(NpcRow({}, data.id, RoleLabel(*creature, role),
-                       LabelledPlace(zoneId, data.posX, data.posY, place), { listed[i].first.RowPart })));
+                       LabelledPlace(zoneId, data.posX, data.posY, place),
+                       { listed[i].first.RowPart, QuestsHadWords(had, true) })));
     }
 
     return whole ? out + ThingsThere(player, zone, town) : out;
@@ -9652,6 +10007,19 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
     // What was asked for, whoever and wherever it is: the service, the name, a trainer of the
     // character's own class.
     bool const everyone = role.empty() && name.empty();
+    // Whom it can go to for a quest is judged for the asker: the flag of a quest giver stood on those whose quests are
+    // another class's or done.
+    bool const forSelf = (everyone || role == "quest giver") && !OtherLevelStated && !raceId
+        && NamedSide(player, arguments) == TEAM_NEUTRAL;
+    std::unordered_map<uint32, QuestsHad> judgedQuests;
+    auto const questsOf = [&](uint32 entry) -> QuestsHad const&
+    {
+        auto const [known, fresh] = judgedQuests.try_emplace(entry);
+        if (fresh && forSelf)
+            known->second = QuestsAt(player, entry);
+
+        return known->second;
+    };
     auto const suits = [&](CreatureData const& data) -> CreatureTemplate const*
     {
         CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(data.id);
@@ -9660,12 +10028,17 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
 
         // With nobody named, those with a service, as in a place (NearbyInZone): a guard that only talks stood before
         // the banker, and a spirit healer is seen by the dead alone.
-        if (everyone && !(ServiceFlags(*creature)
+        if (everyone)
+        {
+            uint32 const services = ServiceFlags(*creature)
                 & ~uint32(UNIT_NPC_FLAG_GOSSIP | UNIT_NPC_FLAG_SPELLCLICK | UNIT_NPC_FLAG_PLAYER_VEHICLE
-                    | UNIT_NPC_FLAG_SPIRITHEALER | UNIT_NPC_FLAG_SPIRITGUIDE)))
-            return nullptr;
+                    | UNIT_NPC_FLAG_SPIRITHEALER | UNIT_NPC_FLAG_SPIRITGUIDE);
+            if (!services || (services == UNIT_NPC_FLAG_QUESTGIVER && forSelf && !questsOf(data.id).Any()))
+                return nullptr;
+        }
 
-        if (!role.empty() && ToLower(NpcRoles(*creature)).find(role) == std::string::npos)
+        if (role == "quest giver" && forSelf ? !questsOf(data.id).Any()
+                : !role.empty() && ToLower(NpcRoles(*creature)).find(role) == std::string::npos)
             return nullptr;
 
         // Invisible helpers such as "[DND] TAR Pedestal" carry vendor and repair flags too.
@@ -10196,6 +10569,23 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
     if (everyone && sorted.front().first < CloseBy)
         std::erase_if(sorted, [](auto const& spawn) { return spawn.first >= CloseBy; });
 
+    // Of those, who takes a quest that is ready comes before the nearest.
+    std::string takers;
+    if (forSelf && !asEntries && behind.first.empty())
+        std::erase_if(sorted, [&](auto const& spawn)
+        {
+            CreatureData const& data = *spawn.second;
+            QuestsHad const& had = questsOf(data.id);
+            if (had.Takes.empty() || spawn.first >= CloseBy || NpcBarOf(data.id, player, "serve").Barred())
+                return false;
+
+            takers += ReadyTaken(player, data, had);
+            return true;
+        });
+
+    if (sorted.empty())
+        return takers;
+
     // One that will not deal with the character until it has a standing with its faction comes after
     // all that do.
     auto const barOf = [player, deal = DealOf(role, false)](CreatureData const* data)
@@ -10266,8 +10656,8 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
     for (auto const& [distance, data] : sorted)
         names.insert(sObjectMgr->GetCreatureTemplate(data->id)->Name);
 
-    std::string out = Acore::StringFormat("Nearest to the player's current position ({} found, closest first; one in "
-        "a zone made for far higher levels than {} comes last, though it may be nearer in a straight "
+    std::string out = takers + Acore::StringFormat("Nearest to the player's current position ({} found, closest first; "
+        "one in a zone made for far higher levels than {} comes last, though it may be nearer in a straight "
         "line):\n", names.size(), judged);
     if (ActiveRows)
         ActiveRows->NoteNearest();
@@ -10358,11 +10748,16 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
         std::pair<std::string, std::string> const ground = groundTold.insert(zoneId).second
             ? GroundAround(player->GetTeamId(), sAreaTableStore.LookupEntry(zoneId))
             : std::pair<std::string, std::string>();
+        // (One that takes a ready quest and is listed here stands too far off to open the answer, or is barred.)
+        QuestsHad const& had = questsOf(data.id);
+        std::string const gives = QuestsHadWords(had, true);
+        std::string const takes = TakesWords(had, true);
+        std::string const quests = takes.empty() ? gives : takes + AndPart(gives);
         std::string const facts = Acore::StringFormat("npc:{} {}{}{}, {}, {}{}{}", data.id,
             creature->Name, creature->SubName.empty() ? "" : " <" + creature->SubName + ">",
-            RolesInBrackets(*creature), FarAndWhere(distance, direction),
-            PlaceName(data.mapid, zoneId, areaId),
-            ZoneCoordinates(zoneId, data.posX, data.posY), ground.first + BarNote(bar));
+            RolesInBrackets(*creature, forSelf ? &had : nullptr), FarAndWhere(distance, direction),
+            PlaceName(data.mapid, zoneId, areaId), ZoneCoordinates(zoneId, data.posX, data.posY),
+            AndPart(TakesWords(had, false)) + ground.first + BarNote(bar));
         bool const far = high(data);
         auto const [off, offRow] = repairs ? PriceOffWords(player, data.id) : std::pair<std::string, std::string>();
         if (!lead || i)
@@ -10375,7 +10770,7 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
                       : riding ? std::string("; it teaches no rank the character still needs")
                       : "; it has nothing new to teach the character now" + (i ? std::string() : more.first))
                 + DisplayRow(NpcRow(way, data.id, shared.empty() ? label : std::string(), {},
-                      { ground.second, offRow, bar.RowPart, beyondRow(data),
+                      { ground.second, offRow, bar.RowPart, quests, beyondRow(data),
                           nothing + (!empty || i ? std::string() : more.second) }))
                 + "\n";
             if (noneLeft)
@@ -10407,8 +10802,8 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
         else if (repairs && !cheapest)
             others.first += ". Repairs cost the character the same at every one of them: none of its standings makes "
                             "one cheaper";
-        verdict = Acore::StringFormat("Verdict (worked out by the server): of the {} found, the nearest to the "
-            "player's current position{}{}{} is {}{}{}.{}\n", names.size(),
+        verdict = takers + Acore::StringFormat("Verdict (worked out by the server): of the {} {}found, the nearest to "
+            "the player's current position{}{}{} is {}{}{}.{}\n", names.size(), takers.empty() ? "" : "others ",
             !idle ? std::string()
                 : Acore::StringFormat(" that {} (npc:{} {} is nearer and has nothing new for it)",
                       nothingNow ? "has more for the character at a higher level"
@@ -10433,7 +10828,7 @@ std::string FindNearbyOf(Player* player, nlohmann::json const& arguments, bool a
                     + (passed ? " outside zones far above " + LevelJudged(level, true) : std::string())
                     + (where.empty() ? std::string() : ", in " + where) + AndPart(ground.second)
                     + (far ? ", " + Warn("a zone far above " + LevelJudged(level, true)) : std::string())
-                    + AndPart(bar.RowPart) + AndPart(PhasePart(data.id))
+                    + AndPart(bar.RowPart) + AndPart(quests) + AndPart(PhasePart(data.id))
                     + (!nothingNow || idle ? std::string()
                         : Acore::StringFormat(", with nothing new for you at your {}", craft ? "skill" : "level")
                               + more.second)
@@ -10626,7 +11021,8 @@ std::string ObjectQuests(Player* player, uint32 entry)
             quest->GetTitle(), levelText,
             (status.empty() ? status : "; the character's status: " + status) + onlyOne,
             DisplayRow(SentenceRow({}, Acore::StringFormat("[[object:{}]]", entry),
-                Acore::StringFormat("{} [[quest:{}]] ({})", lines[i].Role, lines[i].Quest, Dim("level " + levelText))
+                Acore::StringFormat("{} [[quest:{}]]{}", lines[i].Role, lines[i].Quest,
+                    LevelPart(Acore::StringFormat("[[quest:{}]]", lines[i].Quest), levelText))
                     + AndPart(part) + AndPart(onlyOnePart))));
     }
 
@@ -13996,6 +14392,17 @@ std::pair<uint32, std::string> MetBySide(uint32 npc)
         (meets == TEAM_ALLIANCE) == swapped ? "Alliance" : "Horde", swapped ? npc : other->second) };
 }
 
+// "[Mutanus the Devourer] is boss 8 of 8, elite": a boss as an entry of a list, `boss` the version of it that is met.
+// The rank word of a world boss stays out: "boss, level 83 boss" said it twice.
+std::string BossRow(uint32 npc, CreatureTemplate const& boss, std::string const& is, std::string const& instead)
+{
+    std::string const link = Acore::StringFormat("[[npc:{}]]", npc);
+    std::string const mark = LevelMark(link, LevelSpan(boss));
+    bool const tip = IsTip(mark);
+    return SentenceRow({}, link + (tip ? mark : std::string()),
+        is + AndPart(tip ? RankWord(boss, false) : "level " + LevelText(boss, false)) + instead);
+}
+
 std::string InstanceBosses(uint32 mapId, uint32 difficulty, bool rows = true)
 {
     DungeonEncounterList const* encounters = sObjectMgr->GetDungeonEncounterList(mapId, Difficulty(difficulty));
@@ -14010,15 +14417,17 @@ std::string InstanceBosses(uint32 mapId, uint32 difficulty, bool rows = true)
     std::size_t number = 0;
     std::string out;
     // (With a row the text is that row in plain words: the model that writes alone reads the two as one.)
-    auto const entryOf = [rows](uint32 npc, std::string const& rest)
+    auto const entryOf = [rows](uint32 npc, CreatureTemplate const& boss, std::string const& is,
+        std::string const& instead)
     {
-        std::string const row = SentenceRow({}, Acore::StringFormat("[[npc:{}]]", npc), rest);
-        return "    - " + (rows ? PlainAnswer(row) + DisplayRow(row) : NpcRef(npc) + " " + PlainAnswer(rest)) + "\n";
+        std::string const row = BossRow(npc, boss, is, instead);
+        return "    - " + (rows ? PlainAnswer(row) + DisplayRow(row) : Acore::StringFormat("{} {}, level {}{}",
+            NpcRef(npc), PlainAnswer(is), LevelText(boss, false), PlainAnswer(instead))) + "\n";
     };
     DrawnBosses const& drawn = DrawnBossesOf(mapId);
     for (uint32 const npc : drawn.Pool)
         if (CreatureTemplate const* const boss = TemplateForDifficulty(npc, difficulty))
-            out += entryOf(npc, Acore::StringFormat("is {}, level {}", drawn.InList(npc), LevelText(*boss, false)));
+            out += entryOf(npc, *boss, "is " + drawn.InList(npc), {});
 
     for (DungeonEncounter const* encounter : ordered)
     {
@@ -14039,15 +14448,13 @@ std::string InstanceBosses(uint32 mapId, uint32 difficulty, bool rows = true)
             : Acore::StringFormat("boss {} of {}{}", number, total, wings ? " over all wings" : "");
         // Which wing it stands in: from the count over all of them alone the model picks the wrong one.
         std::string const wing = boss ? WingRef(npc) : std::string();
-        // The rank word of a world boss stays out: "boss, level 83 boss" said it twice.
         // An encounter with no creature to link (a gunship battle) has a row by its name: without one the bosses
         // shown skipped a number, and what an answer leaves out of them could not be counted.
         if (boss)
         {
             auto const [met, instead] = MetBySide(npc);
-            out += entryOf(met, Acore::StringFormat("is {}{}, level {}{}", which,
-                wing.empty() ? wing : Acore::StringFormat(", in [[dungeon:{}]]", WingOf(npc)),
-                LevelText(*boss, false), instead));
+            out += entryOf(met, *boss, "is " + which
+                + (wing.empty() ? wing : Acore::StringFormat(", in [[dungeon:{}]]", WingOf(npc))), instead);
         }
         else
             out += Acore::StringFormat("    - {}, {}{}\n", encounter->dbcEntry->encounterName[LOCALE_enUS], which,
@@ -14981,11 +15388,10 @@ std::string BossesBesideList(LFGDungeonEntry const& first, LFGDungeonEntry const
     std::string out;
     for (DungeonEncounter const* encounter : BossesBeside(first, other))
     {
-        std::string const level = LevelText(*EncounterBoss(*encounter, other.Difficulty), false);
+        CreatureTemplate const& boss = *EncounterBoss(*encounter, other.Difficulty);
         auto const [met, instead] = MetBySide(encounter->creditEntry);
-        out += Acore::StringFormat("    - {}, level {}, {}{}{}\n", NpcRef(met), level, what, PlainAnswer(instead),
-            rows ? DisplayRow(SentenceRow({}, Acore::StringFormat("[[npc:{}]]", met),
-                       Acore::StringFormat("is {}, level {}{}", what, level, instead))) : std::string());
+        out += Acore::StringFormat("    - {}, level {}, {}{}{}\n", NpcRef(met), LevelText(boss, false), what,
+            PlainAnswer(instead), rows ? DisplayRow(BossRow(met, boss, "is " + what, instead)) : std::string());
     }
 
     return out;
@@ -16631,6 +17037,13 @@ std::string LookupDungeonOf(Player* player, nlohmann::json const& arguments, boo
             : dungeon->MinLevel == dungeon->MaxLevel ? Acore::StringFormat("Dungeon Finder {}", dungeon->MinLevel)
                 : Acore::StringFormat("Dungeon Finder {}-{}", dungeon->MinLevel, dungeon->MaxLevel);
     };
+    // The same behind the levels of its enemies in a row: its range is what the tooltip of its link says. In the words
+    // for a dungeon asked about by name, whose levels can be the question.
+    auto const finderPart = [&finderOf, &name](LFGDungeonEntry const* dungeon)
+    {
+        std::string const finder = "(" + finderOf(dungeon) + ")";
+        return name.empty() && finder.starts_with("(Dungeon Finder ") ? Tip(finder) : " " + finder;
+    };
     // The one a list singles out is told in full by the row that opens it: its entry adds nothing to that and stays
     // away under it. `gearTold`: the row says what item level the door asks for. `picked`: it is that opening row,
     // which no entry shown before it (by another lookup of the answer) stands for.
@@ -16651,7 +17064,7 @@ std::string LookupDungeonOf(Player* player, nlohmann::json const& arguments, boo
         return unparted(dungeon) ? Acore::StringFormat("the Dungeon Finder gives it to levels {}-{}{}", low, high,
                 mobs.empty() ? mobs : ", the enemies over all wings of the instance are " + mobs)
             : mobs.empty() ? finderOf(dungeon)
-            : Acore::StringFormat("its enemies are {} ({})", mobs, finderOf(dungeon));
+            : Acore::StringFormat("its enemies are {}{}", mobs, finderPart(dungeon));
     };
     // The way there of a row, as in the entry that stays away.
     auto const wayRow = [asker](LFGDungeonEntry const* dungeon)
@@ -17298,7 +17711,8 @@ std::string LookupDungeonOf(Player* player, nlohmann::json const& arguments, boo
                 own.empty() ? own : "enemies " + own + ", ", finderOf(&wing));
             wingsRow += (!i ? std::string() : Acore::StringFormat("{}[[dungeon:{}]] ",
                 i + 1 < wings.size() ? ", " : " and ", wing.ID))
-                + (own.empty() ? own : (i ? "of " : "has enemies of ") + own + " ") + "(" + finderOf(&wing) + ")";
+                + (own.empty() ? "(" + finderOf(&wing) + ")"
+                    : (i ? "of " : "has enemies of ") + own + finderPart(&wing));
         }
 
         if (several)
@@ -17405,7 +17819,8 @@ std::string LookupDungeonOf(Player* player, nlohmann::json const& arguments, boo
             // Nor where the row that opens the list has said it of all the plain ones.
             (several ? wingsRow : (detailed || (ofKind && enemies) ? std::string("has")
                     : "is a " + kind + (enemies ? " with" : ""))
-                + (enemies ? " enemies of " + mobs + (levelsSaid ? std::string() : " (" + finder + ")")
+                + (enemies ? " enemies of " + mobs
+                        + (levelsSaid ? std::string() : finderPart(dungeon))
                     : !detailed ? " (" + finder + ")" : " these levels: " + finder))
                 // (Asked for by name, the entry requirements under it say the item level.)
                 + (!askedItemLevel || detailed ? std::string()
@@ -21465,6 +21880,41 @@ std::string WornLimitNote(ItemTemplate const& proto)
 // (UpgradeCaveat).
 bool EasyToGet(Player* player, ItemTemplate const& proto);
 
+// How easily the character comes by a thing that is used up, 0 the easiest, 2 for not now. Defined behind VendorServes.
+uint32 GoodsReach(Player* player, ItemTemplate const& proto, bool quick);
+
+// What the character carries that heals the most at once (`kind` 0) or gives back the most mana (1) of what it can use
+// where it is, by any name; of two alike the one it has more of. Null for none.
+ItemTemplate const* StrongestCarried(Player* player, uint32 kind)
+{
+    ItemTemplate const* best = nullptr;
+    auto const rank = [&](ItemTemplate const& one)
+    {
+        Restores const gives = RestoresAtOnce(one);
+        return std::pair(kind ? gives.Mana : gives.Health, player->GetItemCount(one.ItemId));
+    };
+    auto const look = [&](Item const* item)
+    {
+        if (!item)
+            return;
+
+        ItemTemplate const& one = *item->GetTemplate();
+        if (std::get<0>(UseKindOf(one, player->getClass(), player)) == kind
+            && player->CanUseItem(&one) == EQUIP_ERR_OK && OfUse(one, player->getClass(), player)
+            && (!best || rank(one) > rank(*best)))
+            best = &one;
+    };
+    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+        look(player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+
+    for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+        if (Bag const* const bag = player->GetBagByPos(bagSlot))
+            for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
+                look(bag->GetItemByPos(static_cast<uint8>(slot)));
+
+    return best;
+}
+
 std::string FindItems(Player* player, nlohmann::json const& arguments)
 {
     if (BoolArgument(arguments, "auction"))
@@ -21478,8 +21928,14 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     if (!speed.empty() && speed != "faster" && speed != "slower")
         return Miss(Acore::StringFormat("\"{}\" is no speed. Use faster or slower.", speed));
 
+    // Things to use up by what they do, whatever they are called: a brew heals as much as the potion of its level.
+    std::string const effect = Normalize(StringArgument(arguments, "effect"));
+    if (!effect.empty() && effect != "heal" && effect != "mana" && effect != "bandage" && effect != "stats")
+        return Miss(Acore::StringFormat("\"{}\" is no effect. Use heal, mana, bandage or stats.", effect));
+
     std::string const given = Normalize(StringArgument(arguments, "category"));
-    std::string const category = given.empty() && !speed.empty() ? Normalize(CategoryName(ITEM_CLASS_WEAPON)) : given;
+    std::string const category = !given.empty() ? given : !speed.empty() ? Normalize(CategoryName(ITEM_CLASS_WEAPON))
+        : !effect.empty() ? Normalize(CategoryName(ITEM_CLASS_CONSUMABLE)) : std::string();
     std::string const slot = Normalize(StringArgument(arguments, "slot"));
     std::string const type = Normalize(StringArgument(arguments, "type"));
     std::string const stat = Normalize(StringArgument(arguments, "stat"));
@@ -21569,12 +22025,44 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     // A list of gems is of those that go into a socket: a pearl or an uncut stone is of their class too, a material
     // that gives nothing there. One asked for by its name is found all the same.
     bool const gemList = socket || category == Normalize(CategoryName(ITEM_CLASS_GEM));
-    auto const fitsCategory = [&category, &name, meals, gemList, collected](ItemTemplate const& proto)
+    auto const fitsEffect = [&effect](ItemTemplate const& proto)
+    {
+        if (effect.empty())
+            return true;
+
+        if (effect == "bandage")
+            return SoldMatches(proto, "#bandage");
+
+        // (What gives back both, a rejuvenation potion, counts as one that heals: UseKindOf.)
+        Restores const gives = RestoresAtOnce(proto);
+        if (effect != "stats")
+            return effect == "heal" ? gives.Health > 0.0f : gives.Mana > 0.0f && gives.Health <= 0.0f;
+
+        // (Food that gives stats is a list of its own: category buff_food.)
+        std::vector<SpellInfo const*> const buffs = LastingBuffs(proto);
+        return !SoldMatches(proto, "#food") && !SoldMatches(proto, "#drink")
+            && std::any_of(buffs.begin(), buffs.end(),
+                [](SpellInfo const* buff) { return !BuffStats(*buff).empty(); });
+    };
+    // A stat that an item gives when worn, or for a while when used up (an elixir).
+    auto const givesStat = [&stat](ItemTemplate const& proto)
+    {
+        if (HasStatNamed(proto, stat))
+            return true;
+
+        for (SpellInfo const* const buff : LastingBuffs(proto))
+            for (GivenStat const& gives : BuffStats(*buff))
+                if (gives.Type == ITEM_ENCHANTMENT_TYPE_STAT && Normalize(StatName(gives.Stat)) == stat)
+                    return true;
+
+        return false;
+    };
+    auto const fitsCategory = [&category, &name, &fitsEffect, meals, gemList, collected](ItemTemplate const& proto)
     {
         return (category.empty() || (collected ? CollectedSpell(proto, collected) != 0
                                            : meals ? SoldMatches(proto, "#" + category)
                                            : category == Normalize(CategoryName(proto.Class))))
-            && (!gemList || !name.empty() || GemEnchant(proto));
+            && (!gemList || !name.empty() || GemEnchant(proto)) && fitsEffect(proto);
     };
     std::string const mealNote = category == Normalize(CategoryName(ITEM_CLASS_CONSUMABLE))
         ? " For something to eat or to drink give category food or category drink, for food that gives stats "
@@ -21667,7 +22155,7 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
                                                    : proto.Class == ITEM_CLASS_ARMOR ? ArmorTypeName(proto.SubClass) : ""))
                 continue;
 
-            if ((!stat.empty() && !HasStatNamed(proto, stat)) || !fitsSocket(proto) || !fitsGlyph(proto))
+            if ((!stat.empty() && !givesStat(proto)) || !fitsSocket(proto) || !fitsGlyph(proto))
                 continue;
 
             std::string const loweredName = ToLower(proto.Name1);
@@ -22105,7 +22593,7 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
                                                : proto.Class == ITEM_CLASS_ARMOR ? ArmorTypeName(proto.SubClass) : ""))
             continue;
 
-        if ((!stat.empty() && !HasStatNamed(proto, stat)) || !fitsSocket(proto) || !fitsGlyph(proto)
+        if ((!stat.empty() && !givesStat(proto)) || !fitsSocket(proto) || !fitsGlyph(proto)
             || !fitsSpeed(proto))
             continue;
 
@@ -22244,8 +22732,8 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             ? Acore::StringFormat("{} (running now{})", holiday.Name, AndPart(EventUntil(holiday.Events.front())))
             : EventWhen(holiday.Events.front()));
 
-    for (char const* key : { "category", "slot", "type", "stat", "speed", "gem_color", "glyph_type", "min_quality",
-             "min_level", "max_level" })
+    for (char const* key : { "category", "slot", "type", "stat", "effect", "speed", "gem_color", "glyph_type",
+             "min_quality", "min_level", "max_level" })
     {
         std::string const value = StringArgument(arguments, key);
         if (!value.empty())
@@ -22692,34 +23180,38 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             found.size());
         std::string text = row;
         std::vector<std::string> links;
+        std::set<uint32> told;
         for (std::size_t i = 0; i < opening; ++i)
         {
-            ItemTemplate const& item = *found[i];
-            uint32 const kind = std::get<0>(UseKindOf(item, player->getClass(), player));
+            uint32 const kind = std::get<0>(UseKindOf(*found[i], player->getClass(), player));
             // What is in the bags helps now, the stronger one is still to be fetched: seventeen potions in the bags,
-            // and the answer was one for sale on another continent.
+            // and the answer was one for sale on another continent. Whatever it is called and whatever was filtered.
             auto const gives = [kind](ItemTemplate const& one)
                 { return kind ? RestoresAtOnce(one).Mana : RestoresAtOnce(one).Health; };
-            ItemTemplate const* carried = nullptr;
-            for (ItemTemplate const* const one : found)
-                if (kind < 2 && !player->GetItemCount(item.ItemId) && player->GetItemCount(one->ItemId)
-                    && one->RequiredLevel <= player->GetLevel() && OfUse(*one, player->getClass(), player)
-                    && std::get<0>(UseKindOf(*one, player->getClass(), player)) == kind
-                    && (!carried || gives(*one) > gives(*carried)))
-                    carried = one;
-
+            ItemTemplate const* const carried = kind < 2 ? StrongestCarried(player, kind) : nullptr;
+            auto const toGet = !carried ? found.begin() + i : std::find_if(found.begin(), found.end(),
+                [&](ItemTemplate const* one)
+                {
+                    return one->RequiredLevel <= player->GetLevel() && !player->GetItemCount(one->ItemId)
+                        && std::get<0>(UseKindOf(*one, player->getClass(), player)) == kind
+                        && GoodsReach(player, *one, false) < 2;
+                });
             if (carried)
             {
                 std::vector<std::string> const now = EffectFacts(*carried);
                 links.push_back(Acore::StringFormat("[[item:{}]]", carried->ItemId));
-                std::string const part = Acore::StringFormat(" Of what is in your bags {} {} the most: you carry {}{}. "
-                    "{}, but not in your bags:", links.back(), kind ? "gives back" : "heals",
-                    player->GetItemCount(carried->ItemId), now.empty() ? std::string() : ", and it " + now.front(),
-                    gives(item) > gives(*carried) ? "Stronger" : "As strong");
+                told.insert(carried->ItemId);
+                std::string const part = Acore::StringFormat(" Of what is in your bags {} {} the most: you carry {}{}.",
+                    links.back(), kind ? "gives back" : "heals", player->GetItemCount(carried->ItemId),
+                    now.empty() ? std::string() : ", and it " + now.front());
                 row += part;
                 text += PlainAnswer(part);
+                if (toGet == found.end())
+                    continue;
             }
 
+            ItemTemplate const& item = **toGet;
+            told.insert(item.ItemId);
             std::vector<std::string> const does = EffectFacts(item);
             uint32 const owned = player->GetItemCount(item.ItemId, true);
             // A bandage asks for no level but for First Aid.
@@ -22731,12 +23223,14 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             ItemSourceSections const sections = SourceSectionsOf(item, player);
             links.push_back(Acore::StringFormat("[[item:{}]]", item.ItemId));
             uint32 const elixir = ElixirKind(item);
-            std::string const part = Acore::StringFormat(" {}{} ({}{}): it {}{}.", carried ? ""
-                    : !kind ? "To heal take " : kind == 1 ? "For mana take "
+            std::string const part = Acore::StringFormat(" {}{} ({}{}): it {}{}.", carried
+                    ? Acore::StringFormat("The best to get is {}: ", gives(item) > gives(*carried) ? "stronger"
+                          : gives(item) < gives(*carried) ? "weaker, for when that is used up" : "as strong")
+                    : std::string(!kind ? "To heal take " : kind == 1 ? "For mana take "
                     : !serves(item) ? "Of those easiest to get, the highest is "
                     : elixir == 1 ? "The battle elixir worth the most to your spec is "
                     : elixir == 2 ? "The guardian elixir worth the most to your spec is "
-                    : "The one worth the most to your spec is ", links.back(), asks,
+                    : "The one worth the most to your spec is "), links.back(), asks,
                 owned ? Acore::StringFormat(", you have {}", owned) : std::string(),
                 does.empty() ? std::string() : does.front() + "; it ", GoodsWay(player, item, sections, true));
             row += part;
@@ -22756,12 +23250,17 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
             text += " One battle and one guardian elixir work at a time.";
         }
 
+        // (What it tells of stands in no row below.)
+        bool const byStats = serves(*found.front());
+        std::size_t const taken = std::erase_if(found,
+            [&told](ItemTemplate const* item) { return told.contains(item->ItemId); });
         out += Acore::StringFormat("{}: {} ({}){}{}\n",
-            VerdictPrefix, text, serves(*found.front())
+            VerdictPrefix, text, byStats
                 ? "Judged by what its stats are worth to the character's class and spec, among those it can get."
-                : "Each is the strongest of its kind among those the character has, can buy for gold or makes itself; "
-                  "without one, among those it can get another way.", TakenMark(opening), VerdictRow(row));
-        ListTotal -= std::min(ListTotal, opening);
+                : "Each is the strongest of its kind among those the character has, can buy for gold where its "
+                  "level can go or makes itself; without one, among those it can get another way.",
+            TakenMark(taken), VerdictRow(row));
+        ListTotal = found.size();
         if (ActiveRows)
             ActiveRows->AddNamed(ActiveRows->Size(), links);
     }
@@ -22871,7 +23370,7 @@ std::string FindItems(Player* player, nlohmann::json const& arguments)
     if (bags && !biggest)
         out += Acore::StringFormat("{}: {}{}\n", VerdictPrefix, PlainAnswer(worn), VerdictRow(std::string(Trim(worn))));
 
-    for (std::size_t i = opening; i < std::min(found.size(), MaxFoundItems); ++i)
+    for (std::size_t i = 0; i < std::min(found.size(), MaxFoundItems); ++i)
     {
         std::string row = ItemRow(*found[i], player->GetLevel());
         row.pop_back();
@@ -23946,8 +24445,9 @@ std::string AwaitedWhere(uint32 entry)
 
 // What an instance is, in brackets behind its name where something is to be had in it: " (a raid for 20 players, from
 // level 50)", " (a dungeon for levels 52-60)". A level 10 was sent to the bats of Zul'Gurub with its name alone. In a
-// row (`level`: of whoever it is told) a warning below that level. `wing`: the one dungeon of a map with several. Empty
-// for a map that is no instance.
+// row (`level`: of whoever it is told) a warning below that level, and nothing to read for the player where the link in
+// front is the dungeon's, whose tooltip says it. `wing`: the one dungeon of a map with several. Empty for a map that is
+// no instance.
 std::string InstanceNote(uint32 mapId, uint32 level, bool row, uint32 wing = 0)
 {
     static std::unordered_map<uint32, std::vector<LFGDungeonEntry const*>> const byMap = []
@@ -23994,7 +24494,12 @@ std::string InstanceNote(uint32 mapId, uint32 level, bool row, uint32 wing = 0)
             sizes.empty() ? sizes : " for " + sizes + " players", from);
     }
 
-    return " (" + (row && level && level < from ? Warn(what) : what) + ")";
+    bool const low = level && level < from;
+    if (row && !low && found->second.front()->TypeID == lfg::LFG_TYPE_DUNGEON
+        && (wing || InstanceWhere(mapId).starts_with("[[dungeon:")))
+        return Tip("(" + what + ")");
+
+    return " (" + (row && low ? Warn(what) : what) + ")";
 }
 
 constexpr float FarmedDropChance = 10.0f; // percent: a creature that yields a world drop this often is worth farming
@@ -24446,9 +24951,10 @@ std::string CreatureSources(SourceIndex const& index, LootKind kind, char const*
 
         std::string const how = ToLower(std::string(title));
         std::string const fact = SourceFact(itemId, how, creature.Entry);
-        std::string const source = Acore::StringFormat("[[npc:{}]] {}({}{}){}{}{}{}", creature.Entry, place.Way,
-            Dim("level " + level), modeParts,
-            InPlace(away && place.Way.empty() && place.Where.empty() ? AwaitedWhere(creature.Entry) : place.Where)
+        std::string const source = Acore::StringFormat("{}{}{}{}{}",
+            CreatureLink(creature.Entry, *from.Dropper, place.Way, modeParts),
+            InPlace(away && place.Way.empty() && place.Where.empty() ? AwaitedWhere(creature.Entry)
+                    : PlaceWords(place.Way, place.Where))
                 + (tells ? InstanceNote(inside, toldLevel, true, wing) : std::string()),
             AndPart(EventPart(away)) + (gone ? ", who " + Warn("stands nowhere in this world") : std::string()),
             AndPart(beyond ? Warn(need) : Dim(need)), ChancePart(drop));
@@ -25622,9 +26128,15 @@ bool VendorServes(Player* player, uint32 vendor, uint32 itemId)
     return HasSpawn(vendor) && !VendorGate(vendor, itemId).Unmet && !bar.OtherSide && !bar.Gated;
 }
 
-// How easily the character comes by a thing that is used up: 0 for what it has, can buy for gold or makes itself, 1 for
-// what it can get now another way, 2 for the rest. The second takes a look at every drop; `quick` asks only whether
-// anything gives it.
+// The lowest buyout for one piece of an item on the auction house of the character's side. Defined with the houses.
+uint32 LowestBuyout(Player* player, uint32 itemId);
+
+// Whether the character can pay for that auction, which is sold as a whole stack.
+bool AffordsAuction(Player* player, uint32 itemId);
+
+// How easily the character comes by a thing that is used up: 0 for what it has, can buy for gold (from a vendor it can
+// get to, or on the auction house) or makes itself, 1 for what it can get now another way, 2 for the rest. The second
+// takes a look at every drop; `quick` asks only whether anything gives it.
 uint32 GoodsReach(Player* player, ItemTemplate const& proto, bool quick)
 {
     auto const vendors = VendorsByItem().find(proto.ItemId);
@@ -25635,8 +26147,11 @@ uint32 GoodsReach(Player* player, ItemTemplate const& proto, bool quick)
             && std::any_of(vendors->second.begin(), vendors->second.end(), [player, &proto](uint32 vendor)
             {
                 return !SpecialCost(vendor, proto.ItemId) && VendorServes(player, vendor, proto.ItemId)
-                    && !InEnemyCapital(player, vendor);
+                    && !InEnemyCapital(player, vendor) && !NpcFarAboveLevel(vendor, player->GetLevel());
             })))
+        return 0;
+
+    if (AffordsAuction(player, proto.ItemId))
         return 0;
 
     return (quick ? HasAnySource(proto.ItemId) : ObtainableNow(player, proto)) ? 1 : 2;
@@ -25709,9 +26224,6 @@ std::size_t SortByUse(std::vector<ItemTemplate const*>& items, Player* player,
     return restoring;
 }
 
-// The lowest buyout for one piece of an item on the auction house of the character's side. Defined with the houses.
-uint32 LowestBuyout(Player* player, uint32 itemId);
-
 // The marker of what a recipe takes, with its spell behind it, where the tooltip of the link in front lists that
 // (TakesPart writes it, TipText reads it).
 constexpr std::string_view TakesTip = "tip:takes:";
@@ -25720,17 +26232,24 @@ constexpr std::string_view TakesTip = "tip:takes:";
 // first source. `full`: with the vendor's place, or what the recipe takes.
 std::string GoodsWay(Player* player, ItemTemplate const& proto, ItemSourceSections const& built, bool full)
 {
-    if (uint32 const vendor = built.FirstVendor.Entry; vendor && VendorServes(player, vendor, proto.ItemId))
+    uint32 const each = LowestBuyout(player, proto.ItemId);
+    uint32 const vendor = built.FirstVendor.Entry;
+    bool const sold = vendor && VendorServes(player, vendor, proto.ItemId);
+    bool const far = sold && NpcFarAboveLevel(vendor, player->GetLevel());
+    if (far && each)
+        return Acore::StringFormat("is on the auction house for {} each; its seller [[npc:{}]] stands in {}",
+            Coins(each), vendor, Warn("a zone far above your level"));
+
+    if (sold)
         return "is sold by " + (full ? NpcInPlace(vendor) : Acore::StringFormat("[[npc:{}]]", vendor))
-            + AndPart(full && NpcFarAboveLevel(vendor, player->GetLevel()) ? Warn("a zone far above your level")
-                                                                           : std::string())
+            + AndPart(far ? Warn(full ? "a zone far above your level" : "in a zone far above your level")
+                          : std::string())
             + AndPart(PricePhrase(vendor, proto))
             + AndPart(StockPart(vendor, proto.ItemId))
             + AndPart(SaleRemarks(vendor, ItemBar(NpcBarOf(vendor, player), proto, player).RowPart,
                   EventAwaited(true, vendor)));
 
     // (Somebody else's make is bought: what it goes for now.)
-    uint32 const each = LowestBuyout(player, proto.ItemId);
     std::string const bought = !each ? std::string() : "; on the auction house it costs " + Coins(each);
     // "is made with Alchemy (skill 215)", then what it takes: for the tooltip, or ": 1 [Goldthorn], ..."
     std::string const& made = built.FirstCraft.Clause;
@@ -27531,9 +28050,11 @@ std::string SpotClause(std::string const& verb, uint32 entry, bool object, std::
         : sObjectMgr->GetCreatureTemplate(entry);
     std::string const spot = PlaceWords(place.Way, place.Where);
     std::string const link = Acore::StringFormat("{} [[{}:{}]]", verb, object ? "object" : "npc", entry);
-    std::string out = SentenceRow(place.Way, link,
-        (creature ? "(" + Dim("level " + LevelText(*creature)) + ")" + (spot.empty() ? "" : " ") : std::string())
-            + (spot.empty() ? std::string() : "in " + spot) + AndPart(PhasePart(entry, object)) + more);
+    std::string out = creature
+        ? Acore::StringFormat("{} {}{}{}{}", verb, CreatureLink(entry, *creature, place.Way), InPlace(spot),
+              AndPart(PhasePart(entry, object)), more)
+        : SentenceRow(place.Way, link,
+              (spot.empty() ? std::string() : "in " + spot) + AndPart(PhasePart(entry, object)) + more);
     if (out.ends_with('.'))
         out.pop_back();
 
@@ -30308,8 +30829,9 @@ std::string QuestDropVerdict(Player* asker, TeamId side, SourceIndex const& inde
             quest->GetTitle(), level,
             asker ? "; the character's status: " + StageStatus(asker, *quest, done, open)
                 : !otherSide(*quest) ? std::string() : std::string("; ") + theirs);
-        links += Acore::StringFormat("{}[[quest:{}]] ({}){}", links.empty() ? "" : "; ", quests[i],
-            Dim("level " + level), asker ? AndPart(StagePart(StageOf(asker, *quest), *quest))
+        links += Acore::StringFormat("{}[[quest:{}]]{}{}", links.empty() ? "" : "; ", quests[i],
+            LevelPart(Acore::StringFormat("[[quest:{}]]", quests[i]), level),
+            asker ? AndPart(StagePart(StageOf(asker, *quest), *quest))
                 : !otherSide(*quest) ? std::string() : AndPart(Bad(theirs)));
     }
 
@@ -35589,7 +36111,8 @@ std::string BegunQuest(Quest const& quest, bool row)
 {
     Player* const player = ActivePlayer;
     std::string const level = QuestLevelText(player, quest);
-    std::string out = level == "scales" ? std::string() : " (" + (row ? Dim("level " + level) : "level " + level) + ")";
+    std::string out = level == "scales" ? std::string()
+        : row ? LevelPart(Acore::StringFormat("[[quest:{}]]", quest.GetQuestId()), level) : " (level " + level + ")";
     // (One that waits for nothing but this item is not told to start from it.)
     if (player && (StageOf(player, quest) != QuestStage::Available || !LacksStartItem(player, quest.GetQuestId())))
     {
@@ -35681,8 +36204,12 @@ std::string QuestForSideLine(Player* player, Quest const& quest, bool alliance, 
     bool const placed = places != spawns.end() && !places->second.empty();
     std::string const where = placed ? PlaceLink(places->second.front())
         : giver && !object ? InstanceWhere(InstanceMapOf(giver)) : std::string();
-    std::string const level = Dim(quest.GetQuestLevel() > 0 ? Acore::StringFormat("level {}", quest.GetQuestLevel())
-        : Acore::StringFormat("from level {}", quest.GetMinLevel()));
+    // (In the words of a list for a level the question names.)
+    std::string const link = Acore::StringFormat("[[quest:{}]]", id);
+    std::string const level = quest.GetQuestLevel() <= 0
+        ? Dim(Acore::StringFormat("from level {}", quest.GetMinLevel()))
+        : asker ? LevelMark(link, std::to_string(quest.GetQuestLevel()))
+                : Dim(Acore::StringFormat("level {}", quest.GetQuestLevel()));
     // What the quest asks for besides the class: a skill (a druid's flight form quests want Riding), a standing.
     auto [needed, neededPart] = AskedBesideLevel(quest, nullptr);
     Quest const* const before = QuestBeforeOf(quest, nullptr, alliance).First;
@@ -35730,7 +36257,8 @@ std::string QuestForSideLine(Player* player, Quest const& quest, bool alliance, 
         QuestLevelText(nullptr, quest), quest.GetMinLevel(), needed.empty() ? needed : " and " + needed, status, from,
         onlyOne.empty() ? onlyOne : "; " + onlyOne,
         DisplayRow(giver ? OfferRow({}, id, object, giver, where, level, { limit, after, asks, onlyOnePart })
-            : SentenceRow({}, Acore::StringFormat("[[quest:{}]]", id), Acore::StringFormat("({}) {}", level,
+            : SentenceRow({}, link + (IsTip(level) ? level : std::string()), Acore::StringFormat("{}{}",
+                  IsTip(level) ? std::string() : "(" + level + ") ",
                   item ? "starts from " + StartItemFrom(id, player).second : "is " + Warn("not on offer now"))
                   + AndPart(limit) + AndPart(after) + AndPart(asks) + AndPart(onlyOnePart))));
 }
@@ -37005,7 +37533,7 @@ std::string FindQuestsOf(Player* player, nlohmann::json const& arguments, Offers
                     yield.Text.empty() ? yield.Text : "; " + yield.Text, turnText + onlyOne,
                     standing.empty() ? standing : "; " + standing),
                 OfferRow(Waypoint(player, offer.Where), questId, offer.Object, offer.Giver, Where(player, offer.Where),
-                    Dim("level " + QuestLevelText(player, *quest)),
+                    LevelMark(Acore::StringFormat("[[quest:{}]]", questId), QuestLevelText(player, *quest)),
                     { yield.Row, why, QuestTypePart(*quest, repeat, type, true), standing, turnPart, onlyOnePart }));
         }
 
@@ -37431,7 +37959,10 @@ std::string FindQuestsOf(Player* player, nlohmann::json const& arguments, Offers
                 : handedIn(questId) ? HandInPart(*quest)
                 : questLevel > ownLevel + 2
                     ? Warn(Acore::StringFormat("level {}, {} above you", questLevel, questLevel - ownLevel))
-                    : questLevel > 0 ? Dim(Acore::StringFormat("level {}", questLevel)) : std::string(),
+                    // (A list of some levels, or in the order of them, says the level.)
+                    : questLevel <= 0 ? std::string() : byLevel || minLevel || maxLevel
+                        ? Dim(Acore::StringFormat("level {}", questLevel))
+                        : LevelMark(Acore::StringFormat("[[quest:{}]]", questId), std::to_string(questLevel)),
             { tooLow ? Warn("no experience") : std::string(), byYield ? yields[questId].Row : std::string(),
               QuestTypePart(*quest, {}, type, true),
               onlyOne });
@@ -37605,8 +38136,16 @@ std::string FindQuestsOf(Player* player, nlohmann::json const& arguments, Offers
                 ++readyCount;
                 if (readyCount <= 4)
                 {
-                    ready += Acore::StringFormat("{}quest:{} {}", ready.empty() ? "" : ", ", questId, quest->GetTitle());
-                    links += Acore::StringFormat("{}[[quest:{}]]", links.empty() ? "" : ", ", questId);
+                    QuestRelations const* const takers = sObjectMgr->GetCreatureQuestInvolvedRelationMap();
+                    std::string const taker = JoinSources(QuestNpcs(takers, questId, player, true),
+                        QuestObjects(sObjectMgr->GetGOQuestInvolvedRelationMap(), questId));
+                    uint32 const npc = NearestQuestNpc(takers, questId, player);
+                    ready += Acore::StringFormat("{}quest:{} {}{}", ready.empty() ? "" : "; ", questId,
+                        quest->GetTitle(), taker.empty() ? taker : ", taken by " + taker);
+                    uint32 const object = npc ? 0 : FirstQuestNpc(sObjectMgr->GetGOQuestInvolvedRelationMap(), questId);
+                    links += Acore::StringFormat("{}[[quest:{}]]{}", links.empty() ? "" : ", ", questId,
+                        npc ? " to " + NpcInPlace(npc)
+                            : object ? Acore::StringFormat(" at [[object:{}]]", object) : std::string());
                 }
             }
 
@@ -37619,8 +38158,8 @@ std::string FindQuestsOf(Player* player, nlohmann::json const& arguments, Offers
     if (readyCount)
     {
         std::string const said = Acore::StringFormat("{} (worked out by the server): {} quest{} in the character's log "
-            "{} ready to hand in ({}{}). For \"what should I do now\" those come first: find_quests with in_log gives "
-            "where.{}\n", lead ? "Verdict" : "Facts", readyCount, readyCount == 1 ? "" : "s",
+            "{} ready to hand in ({}{}). For \"what should I do now\" those come first.{}\n",
+            lead ? "Verdict" : "Facts", readyCount, readyCount == 1 ? "" : "s",
             readyCount == 1 ? "is" : "are", ready, readyCount > 4 ? ", and more" : "",
             // (Dailies and a profession's quests are not done for their level: `suits` holds for no daily.)
             lead ? VerdictRow(capRow + Acore::StringFormat("You can pick up {} now{}; {} {} ready to hand in: {}{}.",
@@ -38817,8 +39356,9 @@ std::string DungeonsForGear(Player* player, std::string const& only, bool* none)
         std::string const finder = !entered ? std::string() : level < dungeon.MinLevel
             ? Acore::StringFormat(" (the door opens at level {}, Dungeon Finder from {})", OpenFrom(dungeon),
                   dungeon.MinLevel)
-            : dungeon.MinLevel == dungeon.MaxLevel ? Acore::StringFormat(" (Dungeon Finder {})", dungeon.MinLevel)
-            : Acore::StringFormat(" (Dungeon Finder {}-{})", dungeon.MinLevel, dungeon.MaxLevel);
+            // (Which the tooltip of its link says.)
+            : Tip(dungeon.MinLevel == dungeon.MaxLevel ? Acore::StringFormat("(Dungeon Finder {})", dungeon.MinLevel)
+                : Acore::StringFormat("(Dungeon Finder {}-{})", dungeon.MinLevel, dungeon.MaxLevel));
         std::vector<std::string> facts{ DungeonFact(dungeon, "the most gear to gain") };
         if (entered)
             facts.insert(facts.end(), { DungeonFact(dungeon, "levels"), DungeonFact(dungeon, "entrance") });
@@ -38840,6 +39380,72 @@ std::string DungeonsForGear(Player* player, std::string const& only, bool* none)
         NoteWholeLists(out, *ActiveRows);
 
     return out;
+}
+
+// The gear below a loot list's quality that is a gain for the character all the same: it fills an empty slot or beats
+// what is worn there. For one of the first levels that is most of what a beast drops to wear, and "nothing of it is an
+// upgrade" was said of a list that had left it out. Of each slot the best piece, those for an empty one first, as words
+// behind "drops"; both empty where there is none.
+std::pair<std::string, std::string> PlainGains(Player* player, ItemScorer& scorer, std::map<uint32, Drop> const& drops,
+    uint32 minQuality)
+{
+    struct Piece
+    {
+        ItemTemplate const* Proto = nullptr;
+        bool                Fills = false;
+    };
+    std::map<uint8, Piece> best; // by the slot it goes in
+    std::size_t pieces = 0;
+    float chance = 0.0f; // of any one of them, for a kill
+    for (auto const& [itemId, drop] : drops)
+    {
+        ItemTemplate const* const proto = sObjectMgr->GetItemTemplate(itemId);
+        if (!proto || proto->Quality >= minQuality || drop.Quest || drop.Unmet || drop.ModeOnly())
+            continue;
+
+        ItemVerdict judged = ItemVerdict::None;
+        UpgradeNote(player, scorer, *proto, &judged);
+        if (judged != ItemVerdict::EmptySlot && judged != ItemVerdict::Upgrade)
+            continue;
+
+        ++pieces;
+        chance += drop.Own();
+        // (Of two rings or two hands the one that is empty.)
+        bool const fills = judged == ItemVerdict::EmptySlot;
+        std::vector<uint8> const slots = EquipSlotsFor(proto->InventoryType, player, proto->SubClass);
+        auto const empty = std::find_if(slots.begin(), slots.end(),
+            [player](uint8 slot) { return !player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot); });
+        Piece& known = best[fills && empty != slots.end() ? *empty : slots.front()];
+        if (!known.Proto || proto->ItemLevel > known.Proto->ItemLevel)
+            known = { proto, fills };
+    }
+
+    if (best.empty())
+        return {};
+
+    constexpr std::size_t MaxNamed = 5;
+    std::vector<std::string> texts;
+    std::vector<std::string> rows;
+    for (bool const fills : { true, false })
+        for (auto const& [slot, piece] : best)
+            if (piece.Fills == fills && rows.size() < MaxNamed)
+            {
+                std::string const use = Acore::StringFormat(" ({}{})", ToLower(EquipmentSlotName(slot)),
+                    fills ? ", empty now" : "");
+                texts.push_back(ItemRef(piece.Proto->ItemId) + use);
+                rows.push_back(Acore::StringFormat("[[item:{}]]", piece.Proto->ItemId) + use);
+            }
+
+    std::string const more = pieces > rows.size() ? Acore::StringFormat(" and {} more", pieces - rows.size())
+                                                  : std::string();
+    char const* const last = more.empty() ? " and " : ", ";
+    long const kills = chance < RareFindChance ? 0 : std::lround(100.0f / chance);
+    std::string const often = !kills ? std::string(", but less than once in a hundred kills")
+        : kills == 1 ? std::string(", with nearly every kill")
+        : Acore::StringFormat(", {} in about {} kills", pieces > 1 ? "one of them" : "once", kills);
+    return { Acore::StringFormat("plainer gear that is a gain for the character: {}{}{}", Enumerated(texts, last), more,
+                 often),
+             Acore::StringFormat("plainer gear that helps you: {}{}{}", Enumerated(rows, last), more, often) };
 }
 
 std::string LootTable(Player* player, nlohmann::json const& arguments)
@@ -39133,9 +39739,13 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
             std::string const drop = several ? "each drop" : "drops";
             std::string const subject = several ? Enumerated(kinLinks, " and ")
                 : !event ? Acore::StringFormat("[[npc:{}]]", npc) : title;
-            std::string const about = !event ? Acore::StringFormat("(level {}{})", levels, AndPart(which))
-                : chests.empty() ? Acore::StringFormat("({}: {})", which, Enumerated(members, " and "))
-                : Acore::StringFormat("({})", which);
+            std::string const mark = event ? std::string()
+                : LevelMark(Acore::StringFormat("[[npc:{}]]", npc), LevelSpan(*boss));
+            std::string const is = event ? which : (IsTip(mark) ? RankWord(*boss, false) : "level " + levels)
+                + AndPart(which);
+            std::string const about = (IsTip(mark) ? mark : std::string())
+                + (event && chests.empty() ? Acore::StringFormat(" ({}: {})", which, Enumerated(members, " and "))
+                    : is.empty() ? is : " (" + is.substr(is.starts_with(", ") ? 2 : 0) + ")");
             std::string const way = event || several ? std::string() : CreaturePlace(npc).Way;
             std::pair<std::string, std::string> const from = event
                 ? std::pair(title, title + (caches.empty() ? std::string() : " (" + Enumerated(caches, " or ") + ")"))
@@ -39161,19 +39771,18 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
 
             anyListed = anyListed || !lines.empty();
             std::string const whose = lines.empty() ? std::string()
-                : bossRow(SentenceRow(way, subject, Acore::StringFormat("{} {} {}", about,
+                : bossRow(SentenceRow(way, subject + about, Acore::StringFormat("{} {}",
                       event && !chests.empty() ? "leaves " + Enumerated(caches, " or ") + " with"
                                                : drop, brief.Row)));
             // A boss with nothing to list has a row that says so: in the text alone the answer had no word of it. Of
             // loot below the quality asked for, the line no longer says there is none.
             bool const unusable = usableOnly && !drops.empty();
             std::string const nothing = !lines.empty() ? std::string()
-                : bossRow(SentenceRow(way, subject,
-                      Acore::StringFormat("{} {}", about,
+                : bossRow(SentenceRow(way, subject + about,
                           unusable ? Acore::StringFormat("{} nothing {} can use", drop,
                               whom.Stated() ? whom.Text() : std::string("you"))
                           : drops.empty() ? std::string("has no loot of its own listed")
-                          : Acore::StringFormat("{} nothing of {} quality or better", drop, QualityName(minQuality)))));
+                          : Acore::StringFormat("{} nothing of {} quality or better", drop, QualityName(minQuality))));
             // (All on the boss's own line: a line that ends in a colon would begin a list of its own.)
             out += Acore::StringFormat("- {}{}{}{}:{}\n{}", event ? title
                     : (several ? Enumerated(kin, " and ") : NpcRef(npc)) + ", level " + levels,
@@ -39284,6 +39893,13 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
     LootBrief brief;
     std::string const lines = LootLines(player, scorer, drops, minQuality, usableOnly, MaxLootListed, &anyUpgrade,
         creature->minlevel > level + 5, &anyLater, whom, "raise min_quality to narrow", nullptr, &best, &brief);
+    // Only where the question names no quality does the list leave out plainer gear of its own accord.
+    bool const plainJudged = qualityText.empty() && !whom.Stated() && ItemScorer::Available()
+        && creature->minlevel <= level + 5;
+    std::pair<std::string, std::string> const gains = plainJudged
+        ? PlainGains(player, scorer, drops, minQuality) : std::pair<std::string, std::string>();
+    std::string const& plain = gains.first;
+    std::string const& plainRow = gains.second;
     // What is skinned off it and picked from its pocket, under the drops. No quality is asked of those unless the
     // question names one: leather and what a pocket holds are common or poor, and the default of the drops would
     // leave both lists empty.
@@ -39298,9 +39914,18 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
         RowPlace const lair = CreaturePlace(creature->Entry);
         return Acore::StringFormat("Verdict (worked out by the server): the entries are the loot of {}, "
             "level {}; {}.{}\n", creature->Name, LevelText(*creature), HeadMark,
-            VerdictRow(SentenceRow(lair.Way, Acore::StringFormat("[[npc:{}]]", creature->Entry),
-                Acore::StringFormat("(level {}){} drops these", LevelText(*creature), InPlace(lair.Where))),
+            VerdictRow(CreatureLink(creature->Entry, *creature, lair.Way) + InPlace(lair.Where) + " drops these.",
                 LeadPlace::Heads));
+    };
+    // That gear as a conclusion of its own, where no list of better things has a verdict to say it in.
+    auto const plainSaid = [&]
+    {
+        RowPlace const lair = CreaturePlace(creature->Entry);
+        return plain.empty() ? std::string()
+            : Acore::StringFormat("{}: {}, level {}, drops {}.{}\n", VerdictPrefix, creature->Name,
+                  LevelText(*creature), plain,
+                  VerdictRow(CreatureLink(creature->Entry, *creature, lair.Way) + InPlace(lair.Where) + " drops "
+                      + plainRow + "."));
     };
     if (lines.empty() && usableOnly)
     {
@@ -39326,7 +39951,7 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
                   Acore::StringFormat("{} can use none of the {}loot [[npc:{}]] drops.",
                       whom.Stated() ? Capitalized(whom.Text()) : std::string("You"),
                       lowest.empty() ? std::string() : lowest + " or better ", creature->Entry))
-                + whoseLoot() + all + taken();
+                + plainSaid() + whoseLoot() + all + taken();
         }
     }
 
@@ -39372,10 +39997,19 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
             add(ItemRef(best.first) + " is the biggest upgrade for the character among them",
                 Acore::StringFormat("[[item:{}]] is the biggest upgrade for you", best.first));
         else if (!whom.Stated() && !anyUpgrade && ItemScorer::Available())
-            add(anyLater ? "nothing listed is an upgrade the character can wear now; an entry marked \"level too low\" "
-                           "would be one at that level"
-                         : "nothing listed is an upgrade for the character",
-                Warn("nothing") + " of it is an upgrade " + (anyLater ? "you can wear now" : "for you"));
+        {
+            // (Said of what was judged: plainer gear too, or the quality of the list alone.)
+            std::string const judged = plainJudged && plain.empty() ? std::string()
+                : Acore::StringFormat(" of {} quality or better", QualityName(minQuality));
+            add("nothing" + judged + " that it drops is an upgrade " + (anyLater
+                    ? "the character can wear now; an entry marked \"level too low\" would be one at that level"
+                    : "for the character"),
+                Warn("nothing") + (judged.empty() ? " of it" : judged) + " is an upgrade "
+                    + (anyLater ? "you can wear now" : "for you"));
+        }
+
+        if (!plain.empty())
+            add("it also drops " + plain, "it also drops " + plainRow);
 
         if (whom.Stated())
             add("judged for " + whom.Text() + ", the one asked about, not for the asker: "
@@ -39393,9 +40027,8 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
         RowPlace const lair = CreaturePlace(creature->Entry);
         verdict = Acore::StringFormat("Verdict (worked out by the server): {}, level {}, drops {}{}.{}\n",
             creature->Name, LevelText(*creature), brief.Text, text,
-            VerdictRow(SentenceRow(lair.Way, Acore::StringFormat("[[npc:{}]]", creature->Entry),
-                Acore::StringFormat("(level {}){} drops {}{}", LevelText(*creature), InPlace(lair.Where), brief.Row,
-                    row))));
+            VerdictRow(SentenceRow({}, CreatureLink(creature->Entry, *creature, lair.Way) + InPlace(lair.Where),
+                Acore::StringFormat("drops {}{}", brief.Row, row))));
         if (ActiveRows)
             ActiveRows->AddNamed(ActiveRows->Size(), brief.Links);
 
@@ -39412,9 +40045,10 @@ std::string LootTable(Player* player, nlohmann::json const& arguments)
 
     return Acore::StringFormat("Loot of {}{}", NpcDetails(*creature), header)
         + (chest.empty() ? std::string() : "Its loot is not on the creature:" + chest + ".\n")
-        + verdict
+        + (lines.empty() ? plainSaid() : verdict)
         + (!lines.empty() ? lines : drops.empty() ? "  - no item drops from it when it is killed\n"
-                                                  : "  - nothing of that quality\n")
+            : Acore::StringFormat("  - nothing of that quality{}\n", !plain.empty() || !plainJudged ? ""
+                  : ", and no plainer gear that is a gain for the character"))
         + taken();
 }
 
@@ -44158,7 +44792,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
     {
         std::string const name = CleanName(target->name[LOCALE_enUS], 50);
         return NoVerdict(Acore::StringFormat("{}{} lies high above the ground: it cannot be walked to from below. A "
-            "flight to its flight point is the only way up the lookups know (the character knows no mount that flies "
+            "flight to its flight point is the only way up that is known (the character knows no mount that flies "
             "there), and the character has not discovered that flight point, so no flight lands there. Say that; "
             "describe no way from memory.",
             askedPlace ? "The flight point nearest to " + walkName + " is " + name + ". " : std::string(), name),
@@ -44245,7 +44879,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             WalkLine const line = walkLine(origin, *nearest);
             return Acore::StringFormat("Verdict (worked out by the server): {} begins {} of where the {}, and no "
                 "flight or boat gets it there much sooner: it is reached on foot from there, and this way ends at the "
-                "nearest edge of the zone, not at a town in it. The lookups cannot route over the ground.{}{}\n", name,
+                "nearest edge of the zone, not at a town in it. The path over the ground is not known.{}{}\n", name,
                 FarAndWhere(away, direction), other ? "journey starts" : "character stands", line.Text,
                 Concluded(leg(OnFoot(origin, *nearest) + " the nearest edge of", *nearest, name,
                     WalkNote(WalkedYards(origin, *nearest)) + line.Row,
@@ -44273,8 +44907,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             WalkLine const line = walkLine(origin, walkTo);
             return Acore::StringFormat("Verdict (worked out by the server): {} is {} of where the "
                 "character stands, and a flight to the flight point nearest to it ({}) would leave about as much to "
-                "walk or more: no flight helps, it is reached on foot from here. The lookups cannot route over the "
-                "ground.{}{}\n",
+                "walk or more: no flight helps, it is reached on foot from here. The path over the ground is "
+                "not known.{}{}\n",
                 walkName, FarAndWhere(own, CompassDirection(walkTo.X - origin.X, walkTo.Y - origin.Y)),
                 target->name[LOCALE_enUS], line.Text,
                 Concluded(leg(OnFoot(origin, walkTo), walkTo, walkName,
@@ -44292,7 +44926,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         // (The walk as the server's verdict, as every way that is one row: its row then opens the answer.)
         return Acore::StringFormat("Verdict (worked out by the server): {} flight "
             "point on this continent, so it cannot fly anywhere here. {} is {} of it in a straight line, "
-            "on foot; the lookups cannot route over the ground.{}{}\n",
+            "on foot; the path over the ground is not known.{}{}\n",
             theirs || AllFlightsOpen(player) ? "the character's side has no" : "the character has not discovered any",
             askedPlace ? walkName.c_str() : target->name[LOCALE_enUS],
             FarAndWhere(fromOrigin(goal.X, goal.Y, goal.Z), CompassDirection(goal.X - origin.X, goal.Y - origin.Y)),
@@ -44370,7 +45004,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                     : "Verdict (worked out by the server): " + out
                     + Acore::StringFormat("{} itself begins {} of where the character "
                     "stands, nearer than any discovered flight point would bring it: it is reached on foot from "
-                    "here. The tools cannot plan a route over the ground.{}{}\n", zone->area_name[LOCALE_enUS],
+                    "here. The path over the ground is not known.{}{}\n", zone->area_name[LOCALE_enUS],
                     FarAndWhere(edge, CompassDirection(nearest->X - origin.X, nearest->Y - origin.Y)), line.Text,
                     Concluded(leg(OnFoot(origin, *nearest), *nearest,
                         CleanName(zone->area_name[LOCALE_enUS], MaxPlaceLabelBytes),
@@ -44389,8 +45023,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 return landBoat.Line ? out + "\n" + boatWay()
                     : "Verdict (worked out by the server): " + out
                     + Acore::StringFormat("A flight would leave about as much to walk or more than going on foot "
-                    "from here: {}. No flight helps; it is reached on foot, and the tools "
-                    "cannot plan a route over the ground.{}{}\n",
+                    "from here: {}. No flight helps; it is reached on foot, and the path "
+                    "over the ground is not known.{}{}\n",
                     FarAndWhere(own, CompassDirection(walkTo.X - origin.X, walkTo.Y - origin.Y)), line.Text,
                     Concluded(leg(OnFoot(origin, walkTo), walkTo, walkName,
                         WalkNote(WalkedYards(origin, walkTo), askedPlace ? "The nearest flight point is not discovered"
@@ -44675,7 +45309,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         WalkLine const line = walkLine(origin, walkTo);
         return Acore::StringFormat("Verdict (worked out by the server): {} is {} of where the {}, and the flights get "
             "it there no sooner, with the walk to the first flight master counted in: it is reached on foot from "
-            "there. The lookups cannot route over the ground.{}{}\n", walkName,
+            "there. The path over the ground is not known.{}{}\n", walkName,
             FarAndWhere(own, CompassDirection(walkTo.X - origin.X, walkTo.Y - origin.Y)),
             other ? "journey starts" : "character stands", line.Text,
             Concluded(leg(OnFoot(origin, walkTo), walkTo, walkName,
@@ -44856,9 +45490,9 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         if (lackingRow.empty())
             Concluded(walkRow);
 
-        return out + verdict + (aloft ? ", and it lies high above the ground, where no walk leads: the lookups know no "
-                                        "way there from here."
-                                      : ", so the way is on foot (the lookups cannot route over the ground).")
+        return out + verdict + (aloft ? ", and it lies high above the ground, where no walk leads: no way there "
+                                        "from here is known."
+                                      : ", so the way is on foot (the path over the ground is not known).")
             + line.Text + lacking + (lackingRow.empty() ? std::string() : lackingRow + "\n- until then:") + walkRow
             + "\n"
             + (lackingRow.empty() ? "" : "These entries are the whole answer: show both, in this order.\n")
@@ -45168,7 +45802,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             std::erase_if(ways, [](Way const& way) { return way.Total >= 1.0e6f; });
 
         if (cut && ways.empty())
-            return out + "\n" + NoVerdict(Acore::StringFormat("the lookups know no way to {}: no flight, boat, "
+            return out + "\n" + NoVerdict(Acore::StringFormat("no way to {} is known: no flight, boat, "
                 "zeppelin or portal the character can take crosses the deep sea in front of it. Say that. Do not "
                 "describe a route from memory.", walkName),
                 LabelledPlace(sMapMgr->GetZoneId(PHASEMASK_NORMAL, walkTo.Map, walkTo.X, walkTo.Y, walkTo.Z), walkTo.X,
@@ -45176,7 +45810,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                     + " you can take leads there.");
 
         if (ways.empty())
-            return out + "The lookups know no boat, zeppelin or portal of the character's faction that leads there in "
+            return out + "No boat, zeppelin or portal of the character's faction is known that leads there in "
                          "three crossings or fewer. Say that. Do not describe a route from memory.";
 
         // The least ground to cover, a crossing counted as a stretch of ground: one portal and 7000 yards
@@ -45445,7 +46079,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             // either (nothing it can fly to lies nearer): "discover the flight point here first" on such a
             // walk promised a flight that does not exist.
             Hop walk{ Acore::StringFormat("on foot, {} in a straight line; no flight the character knows covers "
-                                "it, and the lookups cannot route over the ground.", FarAndWhere(straight, direction)),
+                                "it, and the path over the ground is not known.", FarAndWhere(straight, direction)),
                 std::string(), OnFoot(from, to), WalkNote(afoot, "No flight is known"), {}, {}, from };
             // A place high above the ground (Dalaran, over Crystalsong Forest) is not walked to from below: with
             // no flight that lands up there the part cannot be travelled, and its row says that, not "on foot".
@@ -45460,12 +46094,12 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
                 walk = Hop{ std::string("it cannot be walked: the place lies high above the ground and only a flight "
                                 "leads up; no flight the character knows lands there from here")
                                 + (theirs ? "" : ", and it knows no mount that flies there")
-                                + ", so the lookups know no way up.",
+                                + ", so no way up is known.",
                     std::string(), "only a flight leads up to",
                     Warn("It lies high above the ground and no flight is known") };
             else if (sea)
                 walk = Hop{ std::string("it cannot be walked: the deep sea lies between, too wide to swim, and no "
-                                "flight the character knows crosses it from here, so the lookups know no way over."),
+                                "flight the character knows crosses it from here, so no way over is known."),
                     std::string(), "only a flight leads over the sea to",
                     Warn("The deep sea lies between and no flight is known") };
 
@@ -45670,8 +46304,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             if (!own && !afloat && !noWalk && (bestAway < 700.0f || bestAway < direct * 0.8f))
             {
                 walk.Text = Acore::StringFormat("on foot, {} in a straight line; a flight from {} would "
-                    "leave as much to walk or more, to its flight master and on from where it lands, and the lookups "
-                    "cannot route over the ground.", FarAndWhere(straight, direction), from1);
+                    "leave as much to walk or more, to its flight master and on from where it lands, and the path "
+                    "over the ground is not known.", FarAndWhere(straight, direction), from1);
                 walk.Note = WalkNote(afoot, "No flight shortens the way");
             }
 
@@ -46010,8 +46644,8 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
             return out + boatWay();
 
         WalkLine const line = walkLine(origin, goal);
-        return out + head + Acore::StringFormat("No flight shortens the way: it is {}, on foot (the lookups "
-            "cannot route over the ground).{}{}\n",
+        return out + head + Acore::StringFormat("No flight shortens the way: it is {}, on foot (the path "
+            "over the ground is not known).{}{}\n",
             FarAndWhere(direct, CompassDirection(goal.X - origin.X, goal.Y - origin.Y)), line.Text,
             Concluded(leg(OnFoot(origin, goal), goal, walkName,
                 WalkNote(WalkedYards(origin, goal), "No flight shortens the way") + line.Row)))
@@ -46086,7 +46720,7 @@ std::string FlightRoute(Player* player, std::string const& to, bool* crossing = 
         {
             WalkLine const afoot = walkLine(origin, from);
             firstLeg = Acore::StringFormat("- first, to get to that flight point: on foot, {} in a "
-                "straight line (the lookups cannot route over the ground){}{}\n",
+                "straight line (the path over the ground is not known){}{}\n",
                 FarAndWhere(startDistance, CompassDirection(from.X - origin.X, from.Y - origin.Y)), afoot.Text,
                 leg(OnFoot(origin, from) + " the flight master at", from, CleanName(start->name[LOCALE_enUS], 50),
                     WalkNote(WalkedYards(origin, from)) + afoot.Row, WalkedTo(place, origin, from)));
@@ -46401,7 +47035,7 @@ std::string DungeonWay(Player* player, std::string const& to)
 
     if (afoot)
         return Acore::StringFormat("Verdict (worked out by the server): the way to {}{} is {} from where the "
-            "character stands: {}, so no flight master helps. The lookups cannot route over the ground.{}{} This entry "
+            "character stands: {}, so no flight master helps. The path over the ground is not known.{}{} This entry "
             "is the whole way: show it.{}\n", doorText, DistanceText(player, door),
             byAir ? "by flying mount only (the door hangs high above the ground)" : "on foot",
             nearest ? Acore::StringFormat("the flight point of its side nearest to that door ({}) lies about as far "
@@ -46694,6 +47328,192 @@ std::string TransportsNear(Player* player, std::string const& place, std::string
     return leads + TransportsAt(names[0], names[1]);
 }
 
+// A mage's own portals: those its class opens (a spell that puts a portal object down which casts a teleport), the ones
+// it knows and the next its trainers teach, and its teleports for itself alone, as a row. Empty for a class without any.
+std::string OwnPortals(Player* player)
+{
+    bool const alliance = player->GetTeamId() == TEAM_ALLIANCE;
+    std::map<uint32, uint32> portals; // spell -> the level it is taught at
+    for (Trainer::Trainer const* const trainer : sObjectMgr->GetClassTrainers(player->getClass()))
+        for (Trainer::Spell const& taught : trainer ? trainer->GetSpells() : std::vector<Trainer::Spell>())
+        {
+            SpellInfo const* const spell = sSpellMgr->GetSpellInfo(taught.SpellId);
+            if (!spell || portals.count(taught.SpellId))
+                continue;
+
+            for (SpellEffectInfo const& effect : spell->Effects)
+            {
+                GameObjectTemplate const* const object = effect.Effect == SPELL_EFFECT_TRANS_DOOR
+                    ? sObjectMgr->GetGameObjectTemplate(static_cast<uint32>(effect.MiscValue)) : nullptr;
+                SpellTargetPosition const* const target = object && object->type == GAMEOBJECT_TYPE_SPELLCASTER
+                    ? sSpellMgr->GetSpellTargetPosition(object->spellcaster.spellId, EFFECT_0) : nullptr;
+                AreaTableEntry const* const city = !target ? nullptr : sAreaTableStore.LookupEntry(
+                    sMapMgr->GetZoneId(PHASEMASK_NORMAL, target->target_mapId, target->target_X, target->target_Y,
+                        target->target_Z));
+                if (city && city->team != (alliance ? AREATEAM_HORDE : AREATEAM_ALLY))
+                    portals.emplace(taught.SpellId, taught.ReqLevel);
+            }
+        }
+
+    if (portals.empty())
+        return {};
+
+    std::vector<std::string> known;
+    std::pair<uint32, uint32> next; // level, spell
+    for (auto const& [spell, level] : portals)
+        if (player->HasSpell(spell))
+            known.push_back(Acore::StringFormat("[[spell:{}]]", spell));
+        else if (!next.second || level < next.first)
+            next = { level, spell };
+
+    std::vector<std::string> alone;
+    for (OwnTeleport const& teleport : OwnTeleportsOf(player))
+        alone.push_back(Acore::StringFormat("[[spell:{}]]", teleport.Spell->Id));
+
+    std::string const taught = !next.second ? std::string() : Acore::StringFormat("[[spell:{}]], from level {}",
+        next.second, next.first);
+    return (known.empty() ? Acore::StringFormat("You can learn to open portals yourself: the first is {}", taught)
+            : "You open portals yourself: " + Enumerated(known, " and ")
+                + (taught.empty() ? taught : "; the next to learn is " + taught))
+        + (alone.empty() ? std::string() : "; for yourself alone you have " + Enumerated(alone, " and ")) + ".";
+}
+
+// The portals and orbs of the open world the asker can use, for a question that names no goal ("where do I find a
+// portal"): an entry for each place they stand in, those on its own land first and the nearest of them in front, with
+// where each leads and the level it asks for. `at`: the place the question names, whose own come first. `other`: for a
+// side the question names, as in PortalsTo.
+std::string PortalsAround(Player* player, std::string const& at, bool alliance, bool other)
+{
+    struct Door
+    {
+        PortalSpot const* Spot = nullptr;
+        uint32            Level = 0;
+        bool              TooLow = false;
+    };
+
+    struct Stand
+    {
+        uint32            Zone = 0;
+        float             Away = 1.0e9f; // from the asker; stays so on another land
+        bool              Open = false;  // one of them can be used now
+        std::vector<Door> Doors;
+    };
+
+    AreaTableEntry const* const asked = at.empty() ? nullptr : FindZone(at);
+    std::vector<Stand> stands;
+    for (PortalSpot const& spot : PortalSpots())
+    {
+        Door door{ &spot };
+        if (!PortalOpenTo(spot, other ? nullptr : player, alliance, door.Level, door.TooLow))
+            continue;
+
+        // (Asked twice: the first look at a grid misses the areas of its buildings. One that joins two parts of a zone
+        // is no way to go anywhere.)
+        spot.From.Zone();
+        AreaTableEntry const* const zone = sAreaTableStore.LookupEntry(spot.From.Zone());
+        if (!zone || zone->ID == spot.Zone || AreaName(spot.Zone).empty()
+            || zone->team == (alliance ? AREATEAM_HORDE : AREATEAM_ALLY))
+            continue;
+
+        auto stand = std::find_if(stands.begin(), stands.end(),
+            [zone](Stand const& one) { return one.Zone == zone->ID; });
+        if (stand == stands.end())
+        {
+            stand = stands.emplace(stand);
+            stand->Zone = zone->ID;
+        }
+
+        if (!other && OnPlayersLand(player, spot.From.Map, spot.From.X, spot.From.Y))
+            stand->Away = std::min(stand->Away, player->GetDistance(spot.From.X, spot.From.Y, spot.From.Z));
+
+        stand->Open = stand->Open || !door.TooLow;
+        if (std::none_of(stand->Doors.begin(), stand->Doors.end(),
+                [&spot](Door const& one) { return one.Spot->Zone == spot.Zone; }))
+            stand->Doors.push_back(door);
+    }
+
+    std::string const own = other ? std::string() : OwnPortals(player);
+    std::string const ownLine = own.empty() ? own
+        : Acore::StringFormat("- {}{}\n", PlainAnswer(own), DisplayRow(own));
+    if (stands.empty())
+        return NoVerdict(Acore::StringFormat("no portal object in the open world is for {} now.",
+            other ? "that side" : "the character"), "No portal in the open world is for you now.") + ownLine;
+
+    // On other land a city of the asker's side comes first: it gets there without a portal.
+    auto const rank = [asked, alliance](Stand const& stand)
+    {
+        AreaTableEntry const* const zone = sAreaTableStore.LookupEntry(stand.Zone);
+        return std::make_tuple(!(asked && asked->ID == stand.Zone), stand.Away,
+            zone->team != (alliance ? AREATEAM_ALLY : AREATEAM_HORDE), stand.Zone);
+    };
+    std::sort(stands.begin(), stands.end(),
+        [&rank](Stand const& a, Stand const& b) { return rank(a) < rank(b); });
+
+    // Where the portals of one place lead, each with the level it asks for; of several each with its own link.
+    auto const leads = [](Stand const& stand)
+    {
+        std::vector<std::string> out;
+        for (Door const& door : stand.Doors)
+        {
+            std::string const asks = !door.Level ? std::string()
+                : Acore::StringFormat("{} level {}", door.TooLow ? "asks for" : "from", door.Level);
+            out.push_back((stand.Doors.size() == 1 ? std::string()
+                    : Acore::StringFormat("[[object:{}]] to ", door.Spot->Entry)) + AreaName(door.Spot->Zone)
+                + (asks.empty() ? asks : " (" + (door.TooLow ? Bad(asks) : asks) + ")"));
+        }
+
+        return Enumerated(out, " and ");
+    };
+    // "stands in [Orgrimmar] and leads to Blasted Lands", behind the link of the one there, or of all of a place.
+    auto const sentence = [&](Stand const& stand, std::string const& lead)
+    {
+        PortalSpot const& spot = *stand.Doors.front().Spot;
+        std::string const place = PlaceTextLink(PlaceText(spot.From));
+        std::string const way = other ? std::string() : Waypoint(player, spot.From);
+        return stand.Doors.size() == 1
+            ? SentenceRow(way, Acore::StringFormat("{}[[object:{}]]", lead, spot.Entry),
+                  "stands in " + place + " and leads to " + leads(stand))
+            : Acore::StringFormat("{}{} portals stand in {}: {}.", lead, stand.Doors.size(), place, leads(stand));
+    };
+
+    // The first that can be used now opens the answer; one in front of it that asks for more levels keeps its entry.
+    auto const first = std::find_if(stands.begin(), stands.end(), [](Stand const& stand) { return stand.Open; });
+    std::string out;
+    if (first == stands.end())
+        out = NoVerdict("none of the portals in the open world is open to the character at its level; the entries say "
+            "which level each asks for.", "No portal is open to you at your level yet.");
+    else
+    {
+        bool const here = first->Away < 1.0e9f;
+        // (The place the question names has none for it: said in front of the nearest.)
+        std::string const none = asked && std::none_of(stands.begin(), stands.end(),
+            [asked](Stand const& stand) { return stand.Zone == asked->ID; })
+            ? Acore::StringFormat("No portal for {} stands in {}. ", other ? "that side" : "you", AreaName(asked->ID))
+            : std::string();
+        std::string const which = other ? Acore::StringFormat("For the {}: ", alliance ? "Alliance" : "Horde")
+            : asked && asked->ID == first->Zone ? std::string()
+            : here ? std::string("The nearest you can use: ")
+            : std::string("No portal you can use now is on this continent. The first elsewhere: ");
+        std::string const row = sentence(*first, none + which);
+        out = Acore::StringFormat("{}: {} For the way to the place it stands in call flight_paths with that place as "
+            "to.{}\n", VerdictPrefix, PlainAnswer(row), VerdictRow(row));
+    }
+
+    out += ownLine;
+    if (stands.size() > (first == stands.end() ? 0u : 1u))
+        out += Acore::StringFormat("The other places with portals for {}, {}:\n", other ? "that side" : "the character",
+            other ? "one after another" : "those on its own continent first, the nearest in front");
+
+    for (auto stand = stands.begin(); stand != stands.end(); ++stand)
+        if (stand != first)
+        {
+            std::string const row = sentence(*stand, {});
+            out += Acore::StringFormat("- {}{}\n", PlainAnswer(row), DisplayRow(row));
+        }
+
+    return out;
+}
+
 // The way to a place. A goal that is no flight point, city or zone but a named part of a zone (the Caverns
 // of Time in Tanaris) is answered with the way to its zone and the place itself as the last entry, so the
 // answer has something to click: left as a miss, the model described the way from memory, with no link.
@@ -46710,6 +47530,16 @@ std::string FlightPaths(Player* player, nlohmann::json const& arguments)
             return LinesToContinent(player, arguments, *land, second);
 
         return TransportsNear(player, port, second);
+    }
+
+    // A portal with no goal named: the list of flight points was the answer to "where do I find a portal".
+    if (BoolArgument(arguments, "portals") && Trim(StringArgument(arguments, "to")).empty())
+    {
+        bool sideStated = false;
+        bool const forAlliance = SideArgument(player, arguments, sideStated);
+        std::string const from(Trim(StringArgument(arguments, "from")));
+        return PortalsAround(player, from.empty() ? std::string(Trim(StringArgument(arguments, "zone"))) : from,
+            forAlliance, sideStated);
     }
 
     // A dungeon asked for by name, for the asker's own way: the route ends at its door (see DungeonWay). A way
@@ -48253,6 +49083,87 @@ float QuestStanding(Player* player, Quest const& quest, uint32 factionId)
     return known->second && HostileToSide(known->second, player->GetTeamId() == TEAM_ALLIANCE) ? 0.0f : total;
 }
 
+// What a quest pays the character in standing, as words behind its link: "350 standing with Ironforge". Empty for one
+// that pays none.
+std::string StandingGiven(Player* player, Quest const& quest)
+{
+    std::vector<std::string> gains;
+    std::set<uint32> named;
+    for (uint32 const factionId : quest.RewardFactionId)
+        if (FactionEntry const* faction = factionId ? sFactionStore.LookupEntry(factionId) : nullptr;
+            faction && faction->CanHaveReputation() && faction->name[LOCALE_enUS] && named.insert(factionId).second)
+            if (float const gain = QuestStanding(player, quest, factionId); gain > 0.0f)
+                gains.push_back(Acore::StringFormat("{:.6g} standing with {}", gain,
+                    CleanName(faction->name[LOCALE_enUS], 50)));
+
+    return Enumerated(gains, " and ");
+}
+
+// What a quest takes that asks for nothing but things handed in, as words behind "takes": "60 [Wool Cloth] (you have
+// 12), as often as you like". Empty for a quest that asks for anything else.
+std::string HandInTakes(Player* player, Quest const& quest)
+{
+    if (quest.GetPlayersSlain() || quest.HasSpecialFlag(QUEST_SPECIAL_FLAGS_EXPLORATION_OR_EVENT)
+        || std::any_of(std::begin(quest.RequiredNpcOrGo), std::end(quest.RequiredNpcOrGo),
+               [](int32 target) { return target != 0; }))
+        return {};
+
+    std::vector<std::string> things;
+    for (uint32 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+        if (uint32 const item = quest.RequiredItemId[i]; item && item != quest.GetSrcItemId())
+        {
+            uint32 const held = player->GetItemCount(item, true);
+            std::string const have = Acore::StringFormat("you have {}", held);
+            things.push_back(Acore::StringFormat("{} [[item:{}]] ({})", quest.RequiredItemCount[i], item,
+                held >= quest.RequiredItemCount[i] ? Good(have) : Warn(have)));
+        }
+
+    return things.empty() ? std::string()
+        : Enumerated(things, " and ") + (quest.IsRepeatable() && !quest.IsDailyOrWeekly() ? ", as often as you like"
+                                                                                         : "");
+}
+
+// The quests open to the character now that take an item and pay standing, the most first, as the sentences of a row:
+// "[A Donation of Wool] takes 60 [Wool Cloth] (you have 12) for 350 standing with Ironforge, given
+// by [Mistina Steelshield] in Ironforge." Empty where there is none.
+std::string HandInsOpen(Player* player, ItemTemplate const& proto)
+{
+    constexpr std::size_t MaxHandIns = 3;
+    auto const asking = UsedFor().Quests.find(proto.ItemId);
+    if (!player || asking == UsedFor().Quests.end())
+        return {};
+
+    std::vector<std::pair<float, std::string>> open;
+    for (uint32 const questId : asking->second)
+    {
+        Quest const* const quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!quest || !QuestForRace(player, *quest) || StageOf(player, *quest) != QuestStage::Available
+            || !QuestGiverDeals(player, questId))
+            continue;
+
+        std::string const takes = HandInTakes(player, *quest);
+        std::string const pays = takes.empty() ? takes : StandingGiven(player, *quest);
+        if (pays.empty())
+            continue;
+
+        uint32 const giver = NearestQuestNpc(sObjectMgr->GetCreatureQuestRelationMap(), questId, player);
+        float best = 0.0f;
+        for (uint32 const factionId : quest->RewardFactionId)
+            best = std::max(best, factionId ? QuestStanding(player, *quest, factionId) : 0.0f);
+
+        open.emplace_back(-best, Acore::StringFormat("[[quest:{}]] takes {} for {}{}.", questId, takes, pays,
+            giver ? ", given by " + NpcInPlace(giver) : std::string()));
+    }
+
+    std::stable_sort(open.begin(), open.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+    std::string out;
+    for (std::size_t i = 0; i < std::min(open.size(), MaxHandIns); ++i)
+        out += (i ? " " : "") + open[i].second;
+
+    return out + (open.size() <= MaxHandIns ? std::string()
+        : Acore::StringFormat(" {} more like these are open to you.", open.size() - MaxHandIns));
+}
+
 // The quests of the character's race and class that ask for a standing with a faction: the ones a standing opens,
 // the lowest first, then the ones offered only below a standing, and what is already done last. What the quest
 // data asks of a taker, as the core tests it (see QuestNeeds). `only`: the name of the one rank asked about. Which
@@ -48904,9 +49815,11 @@ std::string OwnRaceMounts(Player* player, uint32 skill)
     return seller ? row + ", sold by " + NpcInPlace(seller) : row;
 }
 
-// What to do for a standing now, as a sentence of a row without its end: the quest open now that pays it best with who
-// gives it, or the creature within reach whose death does, else what gives it later.
+// What to do for a standing now, as sentences of a row without the last one's end: the quests open now that pay it best
+// with what they take and who gives them, the creature within reach whose death does, the tabard; else what gives it
+// later.
 std::string StandingStart(Player* player, FactionEntry const& faction);
+std::optional<std::string> StandingWait(Player* player, FactionEntry const* faction, uint32 rank);
 
 // The standings that unlock goods of one kind for the character (`unlocks`, a value of that argument), those it has
 // first, then by the points still missing: "which reputations unlock a mount" had no lookup and was told from memory.
@@ -48998,7 +49911,19 @@ std::string StandingUnlocks(Player* player, std::string const& unlocks)
             next += Acore::StringFormat(", for a {} you cannot use yet. The nearest for one you can use now is {}",
                 unlocks, shortOf(*now));
 
-        next += ". " + StandingStart(player, *(now != all.end() ? now : first)->Faction);
+        FactionEntry const& aim = *(now != all.end() ? now : first)->Faction;
+        next += ". " + StandingStart(player, aim);
+        // Where nothing gives that one now, the nearest that the character can work on: "how do I get enough" ended at
+        // a faction whose quests begin thirty levels on, with sixty cloth to hand in around the corner.
+        auto const waits = [&](Unlock const& one)
+        {
+            return StandingWait(player, one.Faction, reputation.GetRank(one.Faction)).has_value();
+        };
+        if (waits(now != all.end() ? *now : *first))
+            if (auto const open = std::find_if(first, all.end(),
+                    [&](Unlock const& one) { return usable(one) && !waits(one); }); open != all.end())
+                next += Acore::StringFormat(". The nearest you can work on now is {}. {}", shortOf(*open),
+                    StandingStart(player, *open->Faction));
     }
 
     // What its own race buys without a standing answers before any standing does.
@@ -49954,7 +50879,7 @@ std::string StandingKills(Player* player, FactionEntry const* faction, uint32 ra
     auto const named = [&levelOf](StandingKill const& kill, bool row)
     {
         std::string const level = levelOf(kill);
-        return row ? Acore::StringFormat("[[npc:{}]] ({})", kill.Entry, Dim(level))
+        return row ? CreatureLink(kill.Entry, *sObjectMgr->GetCreatureTemplate(kill.Entry))
                    : Acore::StringFormat("{} ({})", NpcRef(kill.Entry), level);
     };
     std::string const costs = KillCosts(kills);
@@ -50071,9 +50996,9 @@ std::string StandingKills(Player* player, FactionEntry const* faction, uint32 ra
             location.empty() ? ", no spawn in the open world" : ", " + location,
             // A sentence, with the rank at which the kills stop counting: "[Scarlet Trainee] (level 28-29) gives 5
             // standing a kill up to the end of Honored, in <place>." As bare parts the number stood for anything.
-            DisplayRow(SentenceRow(place.Way, Acore::StringFormat("[[npc:{}]]", kill.Entry),
-                Acore::StringFormat("({}) gives {} standing a kill{}{}", Dim(levelOf(kill)), amount, through(kill.Cap),
-                    cost)
+            DisplayRow(SentenceRow({},
+                CreatureLink(kill.Entry, *sObjectMgr->GetCreatureTemplate(kill.Entry), place.Way),
+                Acore::StringFormat("gives {} standing a kill{}{}", amount, through(kill.Cap), cost)
                     + (where.empty() ? std::string() : ", in " + where)
                     + AndPart(beyond ? Warn("too high for you yet") : std::string()))));
     }
@@ -50368,19 +51293,34 @@ std::string StandingStart(Player* player, FactionEntry const& faction)
     StandingOffers const offers = StandingOffersOf(player, &faction);
     std::vector<uint32> quests = offers.Logged;
     quests.insert(quests.end(), offers.Open.begin(), offers.Open.end());
+    std::stable_sort(quests.begin(), quests.end(),
+        [&offers](uint32 a, uint32 b) { return offers.Gains.at(a) > offers.Gains.at(b); });
+    // Every way that is open: the quests that pay the most, one that can be handed in again and again, kills, a tabard.
+    std::vector<std::string> ways;
     if (!quests.empty())
     {
-        uint32 const best = *std::max_element(quests.begin(), quests.end(),
-            [&offers](uint32 a, uint32 b) { return offers.Gains.at(a) < offers.Gains.at(b); });
-        bool const logged = std::find(offers.Logged.begin(), offers.Logged.end(), best) != offers.Logged.end();
-        uint32 const giver = logged ? 0 : NearestQuestNpc(sObjectMgr->GetCreatureQuestRelationMap(), best, player);
-        std::string const from = logged ? ", already in your quest log"
-            : giver ? ", given by " + NpcInPlace(giver) : std::string();
-        return quests.size() == 1
-            ? Acore::StringFormat("The one quest open to you that gives standing with {} is [[quest:{}]] with {:.6g} "
-                  "points{}", name, best, offers.Gains.at(best), from)
-            : Acore::StringFormat("{} quests open to you give standing with {}, most of all [[quest:{}]] with {:.6g} "
-                  "points{}", quests.size(), name, best, offers.Gains.at(best), from);
+        constexpr std::size_t MaxNamed = 3;
+        std::vector<uint32> named(quests.begin(), quests.begin() + std::min(quests.size(), MaxNamed));
+        auto const again = std::find_if(quests.begin(), quests.end(),
+            [](uint32 id) { return sObjectMgr->GetQuestTemplate(id)->IsRepeatable(); });
+        if (again != quests.end() && std::find(named.begin(), named.end(), *again) == named.end())
+            named.push_back(*again);
+
+        std::string told;
+        for (uint32 const id : named)
+        {
+            bool const logged = std::find(offers.Logged.begin(), offers.Logged.end(), id) != offers.Logged.end();
+            uint32 const giver = logged ? 0 : NearestQuestNpc(sObjectMgr->GetCreatureQuestRelationMap(), id, player);
+            std::string const takes = HandInTakes(player, *sObjectMgr->GetQuestTemplate(id));
+            told += Acore::StringFormat("{}[[quest:{}]] with {:.6g} points{}{}", told.empty() ? "" : "; ", id,
+                offers.Gains.at(id), takes.empty() ? takes : " for " + takes, logged ? ", already in your quest log"
+                    : giver ? ", given by " + NpcInPlace(giver) : std::string());
+        }
+
+        ways.push_back(quests.size() == 1
+            ? Acore::StringFormat("The one quest open to you that gives standing with {} is {}", name, told)
+            : Acore::StringFormat("{} quests open to you give standing with {}{}: {}", quests.size(), name,
+                  quests.size() > named.size() ? ", most of all" : "", told));
     }
 
     std::size_t otherSide = 0;
@@ -50388,14 +51328,23 @@ std::string StandingStart(Player* player, FactionEntry const& faction)
     auto const kill = std::find_if(kills.begin(), kills.end(),
         [player, rank](StandingKill const& one) { return !one.Beyond(player) && one.Cap >= rank; });
     if (kill != kills.end())
-        return Acore::StringFormat("No quest for {} is open to you now; killing {}{} gives {:.6g} points each time",
-            name, NpcInPlace(kill->Entry), kill->Version.empty() ? std::string() : " (" + kill->Version + ")",
-            kill->Value);
+        ways.push_back(Acore::StringFormat("{}illing {}{} gives {:.6g} points each time", !quests.empty() ? "K"
+                : Acore::StringFormat("No quest for {} is open to you now; k", name), NpcInPlace(kill->Entry),
+            kill->Version.empty() ? std::string() : " (" + kill->Version + ")", kill->Value));
 
     if (ChampionTabard const tabard = ChampionTabardOf(faction.ID);
         tabard.Item && rank >= tabard.Rank && player->GetLevel() >= tabard.Level)
-        return Acore::StringFormat("What you kill in the dungeons for level 80 gives standing with {} while you wear "
-            "[[item:{}]]", name, tabard.Item);
+        ways.push_back(Acore::StringFormat("What you kill in the dungeons for level 80 gives standing with {} while "
+            "you wear [[item:{}]]", name, tabard.Item));
+
+    if (!ways.empty())
+    {
+        std::string out;
+        for (std::string const& way : ways)
+            out += (out.empty() ? "" : ". ") + way;
+
+        return out;
+    }
 
     return !offers.Blocked.empty() ? Acore::StringFormat("{} quest{} for {} wait{} for others that come before",
             offers.Blocked.size(), offers.Blocked.size() == 1 ? "" : "s", name, offers.Blocked.size() == 1 ? "s" : "")
@@ -50473,16 +51422,17 @@ std::string SpillSources(Player* player, FactionEntry const& faction)
             StandingKill const& best = kills.front();
             RowPlace const place = CreaturePlace(best.Entry);
             // (A harder version is not of the level that the creature itself has.)
-            std::string const pays = Acore::StringFormat("{} brings {} a kill", !best.Version.empty() ? std::string()
-                : Acore::StringFormat(" (level {})", LevelText(*sObjectMgr->GetCreatureTemplate(best.Entry))),
-                share(best.Value));
+            CreatureTemplate const& killed = *sObjectMgr->GetCreatureTemplate(best.Entry);
+            std::string const level = !best.Version.empty() ? std::string() : " (level " + LevelText(killed) + ")";
+            std::string const pays = Acore::StringFormat(" brings {} a kill", share(best.Value));
             std::string const where = !best.Version.empty()
                 ? Acore::StringFormat("the {} of {}", best.Version, InstanceWhere(best.Map))
                 : PlaceWords(place.Way, place.Where);
-            add(NpcRef(best.Entry) + pays + AndPart(best.Version.empty() ? NpcLocation(best.Entry)
+            add(NpcRef(best.Entry) + level + pays + AndPart(best.Version.empty() ? NpcLocation(best.Entry)
                     : Acore::StringFormat("in the {} of {}", best.Version,
                           sMapStore.LookupEntry(best.Map)->name[LOCALE_enUS])),
-                Acore::StringFormat("[[npc:{}]]{}{}", best.Entry, pays, InPlace(where)));
+                (best.Version.empty() ? CreatureLink(best.Entry, killed)
+                                      : Acore::StringFormat("[[npc:{}]]", best.Entry)) + pays + InPlace(where));
         }
         else if (lowest)
         {
@@ -50738,11 +51688,13 @@ std::string StandingQuestGains(Player* player, FactionEntry const* faction, uint
         {
             Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
             Whom const giver = whom(questId, false);
+            std::string const hands = HandInTakes(player, *quest);
+            std::string const takes = hands.empty() ? hands : " for " + hands;
             out += Acore::StringFormat("- quest:{} {} (gives {} standing){}{}\n", questId, quest->GetTitle(),
                 amount(questId), giver.Text,
                 // The giver bare behind the quest ("[quest]  [npc]") did not say what it is to it.
                 DisplayRow(SentenceRow(giver.Place.Way, Acore::StringFormat("[[quest:{}]]", questId),
-                    Acore::StringFormat("gives {} standing", amount(questId))
+                    Acore::StringFormat("gives {} standing", amount(questId)) + takes
                         + (giver.Row.empty() ? std::string() : "; it " + giver.Row))));
         }
 
@@ -51531,6 +52483,14 @@ uint32 LowestBuyout(Player* player, uint32 itemId)
         player->GetTeamId() == TEAM_ALLIANCE ? AuctionHouseId::Alliance : AuctionHouseId::Horde);
     AuctionLots const lots = house ? AuctionsOf(house, itemId) : AuctionLots();
     return lots.Buyout ? lots.Each() : 0;
+}
+
+bool AffordsAuction(Player* player, uint32 itemId)
+{
+    AuctionHouseObject* const house = sAuctionMgr->GetAuctionsMapByHouseId(
+        player->GetTeamId() == TEAM_ALLIANCE ? AuctionHouseId::Alliance : AuctionHouseId::Horde);
+    uint32 const buyout = house ? AuctionsOf(house, itemId).Buyout : 0;
+    return buyout && player->HasEnoughMoney(buyout);
 }
 
 // Of the nodes the character can gather, what is worth the most on its auction house now, as a sentence with a space
@@ -52580,16 +53540,19 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
             : Acore::StringFormat(" ({} possible spawn points{})", count, upAtOnce && upAtOnce < count
                   ? Acore::StringFormat(", no more than {} of them up at a time", upAtOnce) : std::string());
         std::string const respawn = RareRespawn(entry);
+        std::string const link = Acore::StringFormat("[[npc:{}]]", entry);
+        // In the words too where it is too strong, or where the question names a level.
+        bool const told = tooHigh || !ownLevel || minLevel || maxLevel;
+        std::string const mark = told ? std::string() : LevelMark(link, LevelSpan(*creature));
         rares.push_back({ (tooHigh ? 1000000u : 0u) + (nearHere ? static_cast<uint32>(nearest) : fit), Acore::StringFormat("- {} - level {}, {}{}{}{}{}{}\n", NpcRef(entry),
             LevelText(*creature) + versus, PlaceText(*first),
             DistanceText(player, *first),
             spots,
             respawn.empty() ? std::string() : "; it comes back " + respawn + " after a kill",
             dropText.empty() ? std::string("; no uncommon or better drop of its own") : dropText,
-            DisplayRow(SentenceRow(Waypoint(player, *first), Acore::StringFormat("[[npc:{}]]", entry),
-                // The level and kind in every row, the danger as its own tag ("! level 31, 5 above you" lost
-                // "rare elite").
-                "is a " + Dim("level " + LevelText(*creature))
+            DisplayRow(SentenceRow(Waypoint(player, *first), link + mark,
+                // The kind in every row, the danger as its own tag ("! level 31, 5 above you" lost "rare elite").
+                "is a " + Dim(told ? "level " + LevelText(*creature) : RankWord(*creature))
                 + AndPart(tooHigh ? Warn(Acore::StringFormat("{} above {}", creature->minlevel - level, whom))
                         : std::string())
                 // An elite near the character's level or above it is not one to fight alone: said on its own
@@ -52701,10 +53664,11 @@ std::string RareSpawns(Player* player, nlohmann::json const& arguments)
                 tooHighCount == 1 ? "is" : "are", whom)));
 
     if (!anyUpgradeDrop && ItemScorer::Available() && !forOther)
-        verdicts += "Verdict (worked out by the server): none of these rares has a drop of its own that is an upgrade for the "
-               "character. (A rare also rolls on the shared table of greens for its level, which is not listed"
+        verdicts += "Verdict (worked out by the server): none of these rares has a drop of its own of uncommon quality "
+               "or better that is an upgrade for the character. (A rare also rolls on the shared table of greens for "
+               "its level, which is not listed"
             + std::string(tooHighCount ? ": that is no reason to send the character at one above its level" : "") + ".)"
-            + VerdictRow(Warn("None of them") + " drops an upgrade for you.") + "\n";
+            + VerdictRow(Warn("None of them") + " drops an upgrade of uncommon quality or better for you.") + "\n";
 
     out.insert(listAt, verdicts);
     return out;
@@ -53879,6 +54843,7 @@ std::string FamilyElsewhere(Player* player, std::string const& family, uint32 le
         std::string const place = LabelledPlace(zoneId, home.Point.X, home.Point.Y, AreaName(zoneId));
         std::string const land = home.Overseas ? "on " + home.Land + " " : std::string();
         std::size_t const others = home.Kinds.size() - 1;
+        // (In the words: the zones are chosen and ordered by that level.)
         std::string const its = ", level " + LevelText(*home.Named) + (!others ? std::string()
             : Acore::StringFormat(" ({} more kind{} there)", others, others == 1 ? "" : "s"));
         std::string const named = NpcRef(home.Named->Entry) + its;
@@ -54194,7 +55159,8 @@ std::string ZonesThatFit(Player* player, uint32 level, bool tameable, std::strin
         out += Acore::StringFormat("- {}{} {}has {} {} (level {}){}\n", AreaName(zoneId), land, nearest,
             kinds, NpcRef(home->Named->Entry), levels,
             DisplayRow(SentenceRow({}, LabelledPlace(zoneId, home->Point.X, home->Point.Y, AreaName(zoneId)) + land,
-                Acore::StringFormat("{}has {} [[npc:{}]] (level {})", nearest, kinds, home->Named->Entry, levels))));
+                Acore::StringFormat("{}has {} {}", nearest, kinds,
+                    CreatureLink(home->Named->Entry, *home->Named, {}, AndPart(pet.substr(0, pet.find(','))))))));
     }
 
     if (out.empty())
@@ -54465,11 +55431,15 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
                     + (nearestPoint ? Acore::StringFormat(", the nearest in {}{}", placeName,
                                           ZoneCoordinates(zone->ID, place.X, place.Y))
                                     : ", " + SpreadWords(*zone, areas, places, true));
-                best.Row = pets ? Acore::StringFormat("[[npc:{}]]{}, level {} ({}), {}{}", entry, pointer,
-                        LevelText(*creature), kind, nearestPoint ? "the nearest " : "", stands)
-                    : SentenceRow(pointer, Acore::StringFormat("[[npc:{}]]", entry),
-                          Good(Acore::StringFormat("fits level {} best here", level))
-                              + Acore::StringFormat(": it is level {}, found {}", LevelText(*creature), stands));
+                // (Its level in the words for another one than the asker's own.)
+                std::string const link = Acore::StringFormat("[[npc:{}]]", entry);
+                std::string const mark = forOther ? std::string() : LevelMark(link, LevelSpan(*creature));
+                best.Row = pets ? Acore::StringFormat("{}{} {}({}{}), {}{}", link, mark, pointer,
+                        forOther ? "level " + LevelText(*creature) + ", " : std::string(), kind,
+                        nearestPoint ? "the nearest " : "", stands)
+                    : SentenceRow(pointer, link + mark, Good(Acore::StringFormat("fits level {} best here", level))
+                          + (forOther ? Acore::StringFormat(": it is level {}", LevelText(*creature)) : std::string())
+                          + ", found " + stands);
             }
         }
 
@@ -54496,6 +55466,17 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
                 ? Warn(Acore::StringFormat("level {}, {} above {}", LevelText(*creature), creature->minlevel - level,
                       whom))
                 : Dim("level " + LevelText(*creature));
+        // In the words where it is too high, or where the question names a level; else what it is stands there alone.
+        bool const told = forOther || minLevel || maxLevel || creature->minlevel > level + (pets ? 0u : 3u);
+        std::string const link = Acore::StringFormat("[[npc:{}]]", entry);
+        std::string const mark = told ? std::string() : LevelMark(link, LevelSpan(*creature));
+        // (Of an elite the warning behind its place says it.)
+        bool const warned = creature->rank == CREATURE_ELITE_ELITE && creature->maxlevel + 5u >= level;
+        std::string const rank = pets || warned ? std::string() : RankWord(*creature);
+        std::string const is = told ? "is " + levelPart + ", found "
+            : (!pets || sort.empty() ? std::string() : "(" + (canTame ? Dim(sort) : Warn(sort)) + ") ")
+                + (rank.empty() ? "is found " : "is " + std::string(rank == "elite" ? "an " : "a ") + Dim(rank)
+                      + ", found ");
         // Asked what there is to fight, a hunter is told on a beast's row what pet it would make.
         std::string const tamePart = pets || pet.empty() ? std::string()
             : Dim((creature->minlevel > level ? "too high to tame (" : canTame ? "tameable (" : "an exotic pet (")
@@ -54526,10 +55507,9 @@ std::string ZoneCreatures(Player* player, nlohmann::json const& arguments)
             enemy ? Acore::StringFormat(", one of the {}'s own people", enemyName) : std::string(),
             count, SpreadWords(*zone, areas, places, true),
             nearestPoint ? "; the nearest one" + DistanceText(player, *nearestPoint) : std::string())
-            // "[Blisterpaw Hyena] is level 40-41, found in Waterspring Field, tameable (hyena)." A question about pets
-            // needs the creature, its level and where it is: the elite mark is left out.
-            + DisplayRow(SentenceRow(way, Acore::StringFormat("[[npc:{}]]", entry), "is " + levelPart
-                  + ", found " + where
+            // "[Blisterpaw Hyena] is found in Waterspring Field, tameable (hyena)." A question about pets needs the
+            // creature and where it is: the elite mark is left out.
+            + DisplayRow(SentenceRow(way, link + mark, is + where
                   + AndPart(!pets && creature->maxlevel + 5u >= level
                             && (creature->rank == CREATURE_ELITE_ELITE || creature->rank == CREATURE_ELITE_RAREELITE
                                 || creature->rank == CREATURE_ELITE_WORLDBOSS)
@@ -55370,6 +56350,14 @@ std::string ZoneThreats(Player* player, nlohmann::json const& arguments)
         return names.empty() ? std::string() : Acore::StringFormat("; {} need{} it killed",
             Enumerated(names, " and "), names.size() == 1 ? "s" : "");
     };
+    // The level of one in its row: in the words where the question names a level or that one is too high, else for
+    // the tooltip.
+    auto const markOf = [&](Threat const& threat)
+    {
+        CreatureTemplate const& creature = *threat.Creature;
+        return stated || LevelGapPart(player, creature).starts_with("[[warn:") ? std::string()
+            : LevelMark(Acore::StringFormat("[[npc:{}]]", creature.Entry), LevelSpan(creature));
+    };
     // "is level 55 elite, 22 above you, one of the Horde's own people, and stands in <Splintertree Post>"
     auto const words = [&](Threat const& threat, bool row)
     {
@@ -55377,12 +56365,16 @@ std::string ZoneThreats(Player* player, nlohmann::json const& arguments)
         SpawnPoint const& point = threat.Where;
         // (The line over the list names the zone: the text has the part of it alone.)
         uint32 const areaId = row ? 0 : sMapMgr->GetAreaId(PHASEMASK_NORMAL, point.Map, point.X, point.Y, point.Z);
-        return Acore::StringFormat("is level {}", LevelText(creature))
-            + (row ? AndPart(stated ? std::string() : LevelGapPart(player, creature))
+        std::string const rank = RankWord(creature);
+        std::string is = !row || markOf(threat).empty() ? "level " + LevelText(creature)
+            : rank.empty() ? rank : (rank == "elite" ? "an " : "a ") + rank;
+        is += (row ? AndPart(stated ? std::string() : LevelGapPart(player, creature))
                 : stated ? LevelVersusNamed(level, creature.minlevel, creature.maxlevel)
                          : LevelVersus(player, creature.minlevel, creature.maxlevel))
-            + AndPart(threat.Theirs ? std::string("one of ") + theirs : std::string())
-            + AndPart(onSight || !threat.Asked ? std::string() : threat.OnSight
+            + AndPart(threat.Theirs ? std::string("one of ") + theirs : std::string());
+        // (The rank, the gap and the side can all be missing but for the level, never the level in the text.)
+        is = is.starts_with(", ") ? "is " + is.substr(2) : "is " + is;
+        return is + AndPart(onSight || !threat.Asked ? std::string() : threat.OnSight
                 ? row ? Warn("attacks you on sight") : std::string("attacks the character on sight")
                 : std::string(row ? "leaves you alone until you attack" : "leaves the character alone until attacked"))
             + (row ? ", and stands in " + PlaceWords(Waypoint(player, point), Where(player, point))
@@ -55405,7 +56397,8 @@ std::string ZoneThreats(Player* player, nlohmann::json const& arguments)
         VerdictRow(Acore::StringFormat("{} in {} {}, {}. {} of {}: ", count, place,
             onSight ? Warn(does + " you on sight") : std::string("can be fought"),
             strong ? Warn(alone) : Good(alone), which, strong ? "those" : "all")
-            + SentenceRow(Waypoint(player, first.Where), Acore::StringFormat("[[npc:{}]]", first.Creature->Entry),
+            + SentenceRow(Waypoint(player, first.Where),
+                  Acore::StringFormat("[[npc:{}]]{}", first.Creature->Entry, markOf(first)),
                   words(first, true))),
         threats.size() < 2 ? std::string() : Acore::StringFormat("The others, {}{} nearest first:\n",
             asked > 1 ? "those of that rank first, then who else attacks on sight; " : asked
@@ -55413,10 +56406,23 @@ std::string ZoneThreats(Player* player, nlohmann::json const& arguments)
             strong > 1 || asked ? "those that are too much for it alone first, each group the" : "the"));
     constexpr std::size_t MaxThreats = 10;
     ListTotal = threats.size() - 1;
+    // (Those of the rank asked for and the others apart: 252 of both were no number of elites.)
+    std::size_t const same = counted - 1;
+    std::size_t const rest = threats.size() - counted;
+    std::string more = !same ? std::string() : Acore::StringFormat("{} more {}kind{} of creature", same,
+        asked ? rank + " " : "", same == 1 ? "" : "s");
+    if (rest)
+        more += Acore::StringFormat("{}{} of other ranks that attack{} on sight", more.empty() ? "" : " and ", rest,
+            rest == 1 ? "s" : "");
+
+    if (ActiveRows && ListTotal)
+        ActiveRows->NoteCountOf(ListTotal, more);
+
     for (std::size_t i = 1; i < std::min(threats.size(), MaxThreats + 1); ++i)
         out += Acore::StringFormat("- {} {}{}\n", NpcRef(threats[i].Creature->Entry), words(threats[i], false),
             DisplayRow(SentenceRow(Waypoint(player, threats[i].Where),
-                Acore::StringFormat("[[npc:{}]]", threats[i].Creature->Entry), words(threats[i], true))));
+                Acore::StringFormat("[[npc:{}]]{}", threats[i].Creature->Entry, markOf(threats[i])),
+                words(threats[i], true))));
 
     if (threats.size() > MaxThreats + 1)
         out += Acore::StringFormat("- ({} more)\n", threats.size() - MaxThreats - 1);
@@ -56610,6 +57616,7 @@ struct ZoneWork
     std::size_t Left = 0;  // quests at its level it has not done, those that wait for an earlier one with them
     std::string LogRow;    // which quests of its log those are, as a row; empty for none
     OffersOpening Offers;  // what opens the list of those to pick up
+    std::map<uint32, std::size_t> Standing; // faction -> how many of the quests left give standing with it
 
     bool Any() const { return InLog || Open; }
 };
@@ -56650,8 +57657,9 @@ ZoneWork WorkIn(Player* player, uint32 zoneId)
             if (Quest const* const data = quest.OpensAt <= player->GetLevel() && (quest.Level < 1 || quest.Level > gray)
                     ? sObjectMgr->GetQuestTemplate(quest.Id) : nullptr;
                 data && !data->IsRepeatable() && !data->IsDailyOrWeekly() && QuestForRace(player, *data)
-                && !player->GetQuestRewardStatus(quest.Id))
-                left.insert(quest.Id);
+                && !player->GetQuestRewardStatus(quest.Id) && left.insert(quest.Id).second)
+                for (uint32 const faction : FactionsPaid(*data))
+                    ++out.Standing[faction];
 
     out.Left = left.size();
     return out;
@@ -56706,7 +57714,7 @@ bool BattlesOff(AreaTableEntry const& zone)
 }
 
 // What a zone has for the gathering skills the character has, as rows: of each how many kinds of herb, ore or beast it
-// is enough for and the two there are the most of.
+// is enough for and the two there are the most of. What there is for the skills it lacks is one row behind them.
 std::vector<std::string> GatheredThere(Player* player, AreaTableEntry const& zone)
 {
     struct Kind
@@ -56716,11 +57724,23 @@ std::vector<std::string> GatheredThere(Player* player, AreaTableEntry const& zon
     };
 
     std::vector<std::string> out;
+    std::vector<std::string> lacking;
     auto const tell = [&](uint32 skill, char const* what, char const* link, std::map<uint32, Kind> const& kinds)
     {
         SkillLineEntry const* const line = sSkillLineStore.LookupEntry(skill);
         if (kinds.empty() || !line || !line->name[LOCALE_enUS])
             return;
+
+        if (!player->HasSkill(skill))
+        {
+            auto const [low, high] = std::minmax_element(kinds.begin(), kinds.end(),
+                [](auto const& a, auto const& b) { return a.second.Needs < b.second.Needs; });
+            lacking.push_back(Acore::StringFormat("{} ([[skill:{}]] {}{})", skill == SKILL_HERBALISM ? "herbs"
+                : skill == SKILL_MINING ? "ore" : "beasts to skin", line->name[LOCALE_enUS], low->second.Needs,
+                low->second.Needs == high->second.Needs ? std::string()
+                                                        : Acore::StringFormat(" to {}", high->second.Needs)));
+            return;
+        }
 
         uint32 const value = player->GetSkillValue(skill);
         std::vector<std::pair<uint32, Kind>> reach;
@@ -56752,36 +57772,41 @@ std::vector<std::string> GatheredThere(Player* player, AreaTableEntry const& zon
              "ore") })
     {
         std::map<uint32, Kind> kinds;
-        if (player->HasSkill(skill))
-            for (auto const& [entry, node] : GatherNodes())
-                if (auto const spawns = node.Skill == skill ? NodeSpawns().find(entry) : NodeSpawns().end();
-                    spawns != NodeSpawns().end())
-                    for (NodeSpawn const& spawn : spawns->second)
-                        if (IsInZone(zone, spawn.Point))
-                        {
-                            Kind& kind = kinds[NodeKin(entry).front()];
-                            kind.Needs = std::max<uint32>(node.Level, 1);
-                            kind.Up += spawn.Share;
-                        }
+        for (auto const& [entry, node] : GatherNodes())
+            if (auto const spawns = node.Skill == skill ? NodeSpawns().find(entry) : NodeSpawns().end();
+                spawns != NodeSpawns().end())
+                for (NodeSpawn const& spawn : spawns->second)
+                    if (IsInZone(zone, spawn.Point))
+                    {
+                        Kind& kind = kinds[NodeKin(entry).front()];
+                        kind.Needs = std::max<uint32>(node.Level, 1);
+                        kind.Up += spawn.Share;
+                    }
 
         tell(skill, what, "object", kinds);
     }
 
     std::map<uint32, Kind> beasts;
-    if (player->HasSkill(SKILL_SKINNING))
-        for (auto const& [entry, points] : CreatureSpawns())
-        {
-            CreatureTemplate const* const creature = sObjectMgr->GetCreatureTemplate(entry);
-            if (!creature || !creature->SkinLootId || creature->GetRequiredLootSkill() != SKILL_SKINNING
-                || IsPlaceholderNpc(*creature) || HiddenFromPlayers(entry) || !CanAttackKind(player, *creature))
-                continue;
+    for (auto const& [entry, points] : CreatureSpawns())
+    {
+        CreatureTemplate const* const creature = sObjectMgr->GetCreatureTemplate(entry);
+        if (!creature || !creature->SkinLootId || creature->GetRequiredLootSkill() != SKILL_SKINNING
+            || IsPlaceholderNpc(*creature) || HiddenFromPlayers(entry) || !CanAttackKind(player, *creature))
+            continue;
 
-            if (auto const count = std::count_if(points.begin(), points.end(),
-                    [&zone](SpawnPoint const& point) { return IsInZone(zone, point); }))
-                beasts[entry] = { LootSkillNeeded(creature->maxlevel), static_cast<float>(count) };
-        }
+        // (By the zone each point keeps: without the skill it is asked of every zone card too.)
+        if (auto const count = std::count_if(points.begin(), points.end(), [&zone](SpawnPoint const& point)
+                { return point.Map == zone.mapid && MayBeInZone(zone.ID, point.X, point.Y)
+                    && point.Zone() == zone.ID; }))
+            beasts[entry] = { LootSkillNeeded(creature->maxlevel), static_cast<float>(count) };
+    }
 
     tell(SKILL_SKINNING, "beast to skin", "npc", beasts);
+    if (!lacking.empty())
+        out.push_back(Acore::StringFormat("There {} {} there, and you have {} the skill for {}.",
+            lacking.front().starts_with("ore") ? "is" : "are", Enumerated(lacking, " and "), Warn("not learned"),
+            lacking.size() == 1 ? "it" : "any of it"));
+
     return out;
 }
 
@@ -56983,7 +58008,11 @@ std::pair<std::string, std::string> DoorsThere(AreaTableEntry const& zone, AreaT
             ? Acore::StringFormat("raid, from level {}", RaidDoorLevel(*dungeon))
             : Acore::StringFormat("levels {}-{}", dungeon->MinLevel, dungeon->MaxLevel);
         texts.push_back(Acore::StringFormat("dungeon:{} {} ({})", dungeon->ID, dungeon->Name[LOCALE_enUS], levels));
-        links.push_back(Acore::StringFormat("[[dungeon:{}]] ({})", dungeon->ID, levels));
+        // (In the words for a raid, whose tooltip has no level, and for a dungeon the asker is too low for.)
+        bool const told = dungeon->TypeID == lfg::LFG_TYPE_RAID
+            || (ActivePlayer && ActivePlayer->GetLevel() < dungeon->MinLevel);
+        links.push_back(Acore::StringFormat("[[dungeon:{}]]{}", dungeon->ID,
+            told ? " (" + levels + ")" : Tip("(" + levels + ")")));
     }
 
     std::size_t const raids = static_cast<std::size_t>(std::count_if(there.begin(), there.end(),
@@ -56994,6 +58023,148 @@ std::pair<std::string, std::string> DoorsThere(AreaTableEntry const& zone, AreaT
               raids == there.size() ? "raids" : raids ? "dungeons and raids" : "dungeons");
     return { Acore::StringFormat("{} in {}: {}.", lead, name, Enumerated(texts, " and ")),
         Acore::StringFormat("{} in {}: {}.", lead, place, Enumerated(links, " and ")) };
+}
+
+// Behind a zone's levels that are above a character's: open ground turns nobody away, and the levels are those of what
+// lives and is asked there.
+constexpr char const* MayGoThere = "; no level is asked to go there (to \"can I go there\" the answer is yes, with "
+    "the level it is of use from)";
+
+// The rares of a zone that are worth the character's while, as a row: those it still gets experience for and can face,
+// the ones that drop something better than it wears first. Empty where there is none.
+// (The zone is named over the list these rows stand in.)
+std::string RaresWorth(Player* player, AreaTableEntry const& zone)
+{
+    constexpr std::size_t MaxNamed = 3;
+    struct Rare
+    {
+        CreatureTemplate const* Creature = nullptr;
+        uint32                  Gain = 0; // a drop of its own that is an upgrade
+    };
+
+    uint32 const level = player->GetLevel();
+    uint32 const gray = Acore::XP::GetGrayLevel(player->GetLevel());
+    ItemScorer scorer(player);
+    auto const& tables = Sources().Contents[LOOT_KIND_CREATURE];
+    std::vector<Rare> rares;
+    for (auto const& [entry, points] : CreatureSpawns())
+    {
+        CreatureTemplate const* const creature = sObjectMgr->GetCreatureTemplate(entry);
+        if (!creature || (creature->rank != CREATURE_ELITE_RARE && creature->rank != CREATURE_ELITE_RAREELITE)
+            || creature->minlevel > level + 3 || !CanAttackKind(player, *creature)
+            || std::none_of(points.begin(), points.end(), [&zone](SpawnPoint const& point)
+                   { return point.Map == zone.mapid && MayBeInZone(zone.ID, point.X, point.Y)
+                       && point.Zone() == zone.ID; }))
+            continue;
+
+        Rare rare{ creature };
+        if (auto const table = tables.find(creature->lootid); table != tables.end())
+            for (LootContent const& row : table->second)
+            {
+                // (Nothing half the zone drops as well, as in the list of the rares.)
+                ItemTemplate const* const proto = row.Item && !row.Quest && !rare.Gain
+                    ? sObjectMgr->GetItemTemplate(row.Item) : nullptr;
+                if (!proto || proto->Quality < ITEM_QUALITY_UNCOMMON
+                    || CreaturesDropping(row.Item) > MaxDroppersOfOwnLoot)
+                    continue;
+
+                ItemVerdict judged = ItemVerdict::None;
+                UpgradeNote(player, scorer, *proto, &judged);
+                if (judged == ItemVerdict::Upgrade || judged == ItemVerdict::EmptySlot)
+                    rare.Gain = row.Item;
+            }
+
+        if (rare.Gain || creature->maxlevel > gray)
+            rares.push_back(rare);
+    }
+
+    if (rares.empty())
+        return {};
+
+    std::sort(rares.begin(), rares.end(), [](Rare const& a, Rare const& b)
+    {
+        return std::make_tuple(!a.Gain, -int32(a.Creature->maxlevel), a.Creature->Entry)
+             < std::make_tuple(!b.Gain, -int32(b.Creature->maxlevel), b.Creature->Entry);
+    });
+    std::vector<std::string> links;
+    for (std::size_t i = 0; i < std::min(rares.size(), MaxNamed); ++i)
+    {
+        CreatureTemplate const& creature = *rares[i].Creature;
+        bool const group = creature.rank == CREATURE_ELITE_RAREELITE && creature.maxlevel + 5u >= level;
+        std::string const drop = !rares[i].Gain ? std::string()
+            : Acore::StringFormat("{}drops [[item:{}]], {}", group ? "; " : "", rares[i].Gain, Good("upgrade"));
+        std::string const note = (group ? Warn("elite: needs a group") : std::string()) + drop;
+        links.push_back(Acore::StringFormat("[[npc:{}]]{}{}", creature.Entry,
+            Tip("(level " + LevelText(creature) + ")"), note.empty() ? note : " (" + note + ")"));
+    }
+
+    if (rares.size() > MaxNamed)
+        links.push_back(Acore::StringFormat("{} more", rares.size() - MaxNamed));
+
+    return Acore::StringFormat("{} worth hunting at your level {} there: {}; {} not always up.",
+        rares.size() == 1 ? std::string("One rare") : Acore::StringFormat("{} rares", rares.size()),
+        rares.size() == 1 ? "has its spot" : "have their spots", Enumerated(links, " and "),
+        rares.size() == 1 ? "it is" : "they are");
+}
+
+// The factions the quests left in a zone give standing with, those of the most quests first, as a row with where the
+// character stands with each. One it is exalted with has nothing left to give. Empty where no quest does.
+std::string StandingThere(Player* player, ZoneWork const& work)
+{
+    constexpr std::size_t MaxNamed = 2;
+    std::vector<std::pair<std::size_t, FactionEntry const*>> factions;
+    for (auto const& [id, quests] : work.Standing)
+        if (FactionEntry const* const faction = sFactionStore.LookupEntry(id); faction && faction->name[LOCALE_enUS]
+            && faction->CanHaveReputation() && !FactionClosedTo(player, *faction)
+            && player->GetReputationMgr().GetRank(faction) < REP_EXALTED)
+            factions.emplace_back(quests, faction);
+
+    if (factions.empty())
+        return {};
+
+    std::sort(factions.begin(), factions.end(), [](auto const& a, auto const& b)
+    {
+        return a.first != b.first ? a.first > b.first : a.second->ID < b.second->ID;
+    });
+    std::vector<std::string> names;
+    for (std::size_t i = 0; i < std::min(factions.size(), MaxNamed); ++i)
+        names.push_back(Acore::StringFormat("{} ({} quest{}; you are {})", factions[i].second->name[LOCALE_enUS],
+            factions[i].first, factions[i].first == 1 ? "" : "s", StandingText(player, factions[i].second)));
+
+    return Acore::StringFormat("The quests left for you there give standing with {}.", Enumerated(names, " and "));
+}
+
+// The holidays that run now and have someone who serves the character standing in a zone, as a row; empty for none.
+std::string HolidaysThere(Player* player, AreaTableEntry const& zone)
+{
+    GameEventMgr::GameEventDataMap const& events = sGameEventMgr->GetEventMap();
+    std::map<uint16, uint32> running; // the holiday -> one of its people there
+    for (auto const& [spawnId, event] : CreatureEventSpawns())
+    {
+        if (event <= 0 || !sGameEventMgr->IsActiveEvent(static_cast<uint16>(event)))
+            continue;
+
+        uint16 const holiday = LargerEvent(static_cast<uint16>(event));
+        CreatureData const* const data = holiday < events.size() && events[holiday].HolidayId
+            && !running.count(holiday) ? sObjectMgr->GetCreatureData(spawnId) : nullptr;
+        CreatureTemplate const* const creature = data ? sObjectMgr->GetCreatureTemplate(data->id) : nullptr;
+        if (creature && !NpcRoles(*creature).empty() && !IsPlaceholderNpc(*creature) && !HiddenFromPlayers(data->id)
+            && !NpcBarOf(data->id, player, "serve").Barred()
+            && IsInZone(zone, { data->mapid, data->posX, data->posY, data->posZ }))
+            running.emplace(holiday, data->id);
+    }
+
+    std::vector<std::string> names;
+    for (auto const& [holiday, npc] : running)
+    {
+        std::string const until = EventUntil(holiday, false);
+        names.push_back(Acore::StringFormat("{} ({}[[npc:{}]] is there for it)", EventName(holiday),
+            until.empty() ? until : until + "; ", npc));
+    }
+
+    return names.empty() ? std::string()
+        : Acore::StringFormat("{} there now: {}.", names.size() == 1 ? "A holiday runs" : "Holidays run",
+              Enumerated(names, " and "));
 }
 
 std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
@@ -57407,8 +58578,16 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
             std::string fit;
             std::string const low = judged >= from ? std::string()
                 : Acore::StringFormat("{} level{} too low", from - judged, from - judged == 1 ? "" : "s");
+            // The core lets anyone onto open land whose account has the expansion (Player::TeleportTo): what is too
+            // low is the level for its quests. "Can I go to Northrend" was answered with a no.
+            bool const enters = otherSide || player->GetSession()->Expansion() >= land->Expansion();
+            std::string const whose = !own ? "such a character" : linked ? "you" : "the character";
             if (judged < from)
-                fit = Acore::StringFormat("; {}{}{}", who, own ? ", " : " is ", linked ? Warn(low) : low);
+                fit = Acore::StringFormat("; {}; {}{}{} for its quests", enters
+                        ? Acore::StringFormat("{} can {}, at any level", whose, onIt ? "be there" : "already go there")
+                        : Acore::StringFormat("the account of {} {} for it", whose, linked
+                              ? Bad("lacks the expansion") : std::string("lacks the expansion, so it cannot go there")),
+                    who, own ? ", " : " is ", linked ? Warn(low) : low);
             else if (best)
                 fit = Acore::StringFormat("; at level {} go to {}{}", judged, inWords(best, middleOf(best), linked),
                     own ? ", where " + WorkWords(bestWork, linked, "") : std::string());
@@ -57783,7 +58962,8 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
             bool const no = off > 2 || (!later.empty() && questsOpenAt(zone->ID, of).front() > wantedLevel);
             char const* const which = !off || no ? "" : early ? ", for its first quests" : ", for its last quests";
             answer = Acore::StringFormat("Verdict (worked out by the server) for level {}: {}{}: it is {} this zone's "
-                "level range {}-{}{}.{}\n", wantedLevel, no ? "no" : "yes", which, apart, of.Min, of.Max, later,
+                "level range {}-{}{}{}.{}\n", wantedLevel, no ? "no" : "yes", which, apart, of.Min, of.Max, later,
+                off && early ? MayGoThere : "",
                 VerdictRow(Acore::StringFormat("{}{}: level {} is {} the level range of {} ({}-{}){}{}{}.",
                     no ? Bad("No") : Good("Yes"), which, wantedLevel, off ? Warn(apart) : Good(apart), zoneLink,
                     of.Min, of.Max, TerritoryPart(*zone), stands, later)));
@@ -57856,7 +59036,8 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
         out += Acore::StringFormat("{} (worked out by the server) for level {}: it is {} this zone's level range "
             "{}-{}.{}\n", zoneRows && !opens ? "Verdict" : "Facts", judged,
             judged < range->second.Min ? "BELOW" : judged > range->second.Max ? "ABOVE" : "inside",
-            range->second.Min, range->second.Max,
+            range->second.Min, std::to_string(range->second.Max)
+                + (judged < range->second.Min ? std::string(MayGoThere) : std::string()),
             !zoneRows || opens ? std::string()
             : VerdictRow(Acore::StringFormat("Level {} is {} the level range of {} ({}-{}).", judged, against,
                 zone->area_name[LOCALE_enUS], range->second.Min, range->second.Max)));
@@ -57968,6 +59149,9 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
     if (!water || water->zone != zone->ID || !sObjectMgr->GetFishingBaseSkillLevel(water->ID))
         water = zone;
 
+    // (On the card of a zone for the asker it is one of the entries of what the zone has.)
+    bool const card = part.empty() && !wantedLevel && !otherSide;
+    std::string fishes;
     if (int32 const fishing = sObjectMgr->GetFishingBaseSkillLevel(water->ID))
     {
         // By the bobber's rule (GatheringSpots): from the level plus 95 on no cast fails. A beginner zone is stored
@@ -57977,30 +59161,36 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
         bool const own = !otherSide && (!wantedLevel || wantedLevel == player->GetLevel());
         bool const entry = bare && flights.empty();
         std::string const place = WaterPlace(*zone, *water);
-        // Under a heading of its own, or its row joins what stands above it.
-        out += Acore::StringFormat("Fishing (only for a question about it):{}Fishing level{}: {}{}; no cast fails from "
-            "Fishing {} on{}{}\n", entry ? "\n- " : " ",
-            water == zone ? "" : " of " + std::string(water->area_name[LOCALE_enUS]),
-            fishing > 0 ? std::to_string(fishing) : std::string("a beginner one"),
-            water == zone || sObjectMgr->GetFishingBaseSkillLevel(zone->ID) <= 0 ? std::string()
-                : Acore::StringFormat(" (the zone as a whole: {})", sObjectMgr->GetFishingBaseSkillLevel(zone->ID)),
-            noMiss, !own ? std::string() : has ? Acore::StringFormat("; the character has {}", has)
-                                               : std::string("; the character has not learned Fishing"),
-            !entry ? std::string() : DisplayRow((fishing > 0
-                    ? Acore::StringFormat("The fishing level of {} is {}", place, fishing)
-                    : place + " is a beginner zone for fishing")
-                + Acore::StringFormat("; from Fishing {} every cast catches a fish", noMiss)
-                + AndPart(!own ? std::string() : !has ? Warn("you have not learned Fishing")
-                    : has >= noMiss ? Good(Acore::StringFormat("yours is {}", has))
-                                    : Warn(Acore::StringFormat("yours is {}", has))) + "."));
+        std::string const common = card ? CommonCatches(water->ID) : std::string();
+        std::string const row = (fishing > 0 ? Acore::StringFormat("The fishing level of {} is {}", place, fishing)
+                                             : place + " is a beginner zone for fishing")
+            + Acore::StringFormat("; from Fishing {} every cast catches a fish", noMiss)
+            + AndPart(!own ? std::string() : !has ? Warn("you have not learned Fishing")
+                : has >= noMiss ? Good(Acore::StringFormat("yours is {}", has))
+                                : Warn(Acore::StringFormat("yours is {}", has)))
+            + (common.empty() ? common : "; it gives most of all " + common) + ".";
+        if (card && !entry)
+            fishes = row;
+        else
+            // Under a heading of its own, or its row joins what stands above it.
+            out += Acore::StringFormat("Fishing (only for a question about it):{}Fishing level{}: {}{}; no cast fails "
+                "from Fishing {} on{}{}\n", entry ? "\n- " : " ",
+                water == zone ? "" : " of " + std::string(water->area_name[LOCALE_enUS]),
+                fishing > 0 ? std::to_string(fishing) : std::string("a beginner one"),
+                water == zone || sObjectMgr->GetFishingBaseSkillLevel(zone->ID) <= 0 ? std::string()
+                    : Acore::StringFormat(" (the zone as a whole: {})",
+                          sObjectMgr->GetFishingBaseSkillLevel(zone->ID)),
+                noMiss, !own ? std::string() : has ? Acore::StringFormat("; the character has {}", has)
+                                                   : std::string("; the character has not learned Fishing"),
+                !entry ? std::string() : DisplayRow(row));
     }
 
     // What it is good for: its levels and its dungeons were the whole answer, and the character had three quests there.
-    // (What there is to do where the character stands its first row has said.)
-    if (part.empty() && !wantedLevel && !otherSide)
+    // (Where the character stands its first row has said how many quests there are; which they are is said here.)
+    if (card)
     {
         std::string has;
-        ZoneWork const work = asksHere ? ZoneWork() : WorkIn(player, zone->ID);
+        ZoneWork const work = asksHere ? hereWork : WorkIn(player, zone->ID);
         auto const add = [&has](std::string const& text, std::string const& row, std::vector<std::string> const& facts)
         {
             has += Stating(Acore::StringFormat("- {}{}\n", text, DisplayRow(row)), facts);
@@ -58011,8 +59201,14 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
         if (!work.Offers.Row.empty())
             add(work.Offers.Text, work.Offers.Row + " The first: " + work.Offers.First, work.Offers.Facts);
 
-        for (std::string const& row : GatheredThere(player, *zone))
-            add(PlainAnswer(row), row, {});
+        std::vector<std::string> rows = GatheredThere(player, *zone);
+        rows.insert(rows.begin(), RaresWorth(player, *zone));
+        rows.push_back(fishes);
+        rows.push_back(StandingThere(player, work));
+        rows.push_back(HolidaysThere(player, *zone));
+        for (std::string const& row : rows)
+            if (!row.empty())
+                add(PlainAnswer(row), row, {});
 
         if (!flownFrom.empty())
             add("the flight points named above", Acore::StringFormat("The flight point{} there {} {}{}.",
@@ -58026,7 +59222,7 @@ std::string ZoneInfoOf(Player* player, nlohmann::json const& arguments)
     }
 
     // Of a whole zone they are an aside: most questions are on its level or on where it lies.
-    if (part.empty() && !wantedLevel && !StringArgument(arguments, "zone").empty())
+    if (part.empty() && !wantedLevel)
         if (auto const [doors, doorsRow] = DoorsThere(*zone, nullptr, zoneLink); !doors.empty())
             out += Acore::StringFormat("Dungeons and raids there ({}):\n- {}{}\n", AsideMark, doors,
                 DisplayRow(doorsRow));
@@ -60669,6 +61865,88 @@ std::pair<std::string, std::string> MadeKindOf(ItemTemplate const& proto)
     }
 }
 
+// What opens a list of bags to make (`best` is the biggest of them): the bags worn and whether any made one is bigger,
+// then the biggest the character can make now or, where it can make none, the first it could, with what that takes and
+// who teaches it, and the biggest it can afford on the auction house where that is a gain. The bags by what they are:
+// "bag" is not in the name of a Small Silk Pack.
+std::string BagsMade(Player* player, ItemTemplate const& best)
+{
+    bool gain = false;
+    std::string row = BagsCompared(player, best, true, gain);
+    MadeThing const* own = nullptr;   // the biggest it can make or learn now
+    MadeThing const* first = nullptr; // of the others the first a trainer of its side teaches, a gain before any other
+    bool ownGain = false;
+    bool firstGain = false;
+    ItemTemplate const* bought = nullptr;
+    auto const slots = [](MadeThing const& thing)
+        { return sObjectMgr->GetItemTemplate(thing.Item)->ContainerSlots; };
+    auto const sooner = [player](MadeThing const& thing, bool bigger)
+        { return std::tuple(!bigger, !player->HasSkill(thing.Skill), thing.Needs, thing.Spell); };
+    for (MadeThing const& thing : MadeThings())
+    {
+        ItemTemplate const* const proto = thing.Item ? sObjectMgr->GetItemTemplate(thing.Item) : nullptr;
+        if (!proto || proto->Class != best.Class || proto->SubClass != best.SubClass
+            || !(proto->AllowableRace & player->getRaceMask()))
+            continue;
+
+        bool bigger = false;
+        BagsCompared(player, *proto, false, bigger);
+        if (bigger && AffordsAuction(player, proto->ItemId) && player->CanUseItem(proto) == EQUIP_ERR_OK
+            && (!bought || proto->ContainerSlots > bought->ContainerSlots))
+            bought = proto;
+
+        if (KnowsRecipe(player, thing) || LessonNow(player, thing) != Lesson::None)
+        {
+            if (!own || slots(thing) > slots(*own))
+            {
+                own = &thing;
+                ownGain = bigger;
+            }
+
+            continue;
+        }
+
+        uint32 const npc = player->HasSkill(thing.Skill) && player->GetBaseSkillValue(thing.Skill) >= thing.Needs ? 0
+            : RecipeTrainer(thing.Spell);
+        if (npc && !NpcBarOf(npc, player, "teach").OtherSide && !LacksSpecialisation(player, thing.Spell)
+            && (!first || sooner(thing, bigger) < sooner(*first, firstGain)))
+        {
+            first = &thing;
+            firstGain = bigger;
+        }
+    }
+
+    auto const tell = [&](MadeThing const& thing, char const* lead, bool now)
+    {
+        SkillLineEntry const* const skill = sSkillLineStore.LookupEntry(thing.Skill);
+        std::string const trade = skill && skill->name[LOCALE_enUS] ? skill->name[LOCALE_enUS] : "the profession";
+        bool const known = KnowsRecipe(player, thing);
+        uint32 const npc = known ? 0 : RecipeTrainer(thing.Spell);
+        std::string const teacher = known ? std::string()
+            : npc ? NpcInPlace(npc) + " teaches it" : TeacherPart(thing.Spell);
+        std::string const needs = now ? std::string()
+            : Acore::StringFormat(" needs {} {} ({}) and", trade, thing.Needs, player->HasSkill(thing.Skill)
+                ? Warn(Acore::StringFormat("yours is {}", player->GetBaseSkillValue(thing.Skill)))
+                : Warn("not learned yet") + (IsPrimaryProfessionSkill(thing.Skill) && !FreeProfessionPlaces(player)
+                      ? ", and you have no main profession free" : ""));
+        row += Acore::StringFormat(" The {} is [[item:{}]] ({}): it{} takes {}{}.", lead, thing.Item,
+            BagSlotsText(*sObjectMgr->GetItemTemplate(thing.Item)), needs,
+            ReagentLinks(*sSpellMgr->GetSpellInfo(thing.Spell)), teacher.empty() ? teacher : "; " + teacher);
+    };
+    if (own)
+        tell(*own, "biggest you can make now", true);
+
+    // (Behind one it can make that is no gain the first that is.)
+    if (first && (!own || (!ownGain && firstGain)))
+        tell(*first, firstGain ? "first that is a gain for you" : "first you could make", false);
+
+    if (bought)
+        row += Acore::StringFormat(" The biggest you can buy on the auction house now is [[item:{}]] ({}), for {}.",
+            bought->ItemId, BagSlotsText(*bought), Coins(LowestBuyout(player, bought->ItemId)));
+
+    return Acore::StringFormat("{}: {}{}\n", VerdictPrefix, PlainAnswer(row), VerdictRow(row));
+}
+
 // A kind of thing in general ("healing potion", "bag", "armor kit"): the made things that carry the words, as
 // the list the question is about. What the character can make: the recipes it knows or can learn at its skill,
 // highest first; what it could use is added when that stands far above them (two or more usable things rank
@@ -60800,6 +62078,18 @@ std::string RecipeFamily(Player* player, std::vector<MadeThing const*> const& ma
     bool const ownFirst = useAsked && byProfession && usedOwn;
     if (ownFirst)
         std::stable_partition(uses.begin(), uses.end(), isMade);
+
+    // What asks no level of its user but more skill than the character's level allows comes behind the rest: a level 14
+    // was told what a bag of skill 445 takes.
+    auto const inReach = [player, &isMade](Member const* member)
+    {
+        uint32 const skill = member->Thing->Skill;
+        return isMade(member) || member->Proto->RequiredLevel > 1
+            || member->Thing->Needs <= std::max<uint32>(SkillAtLevel(skill, player->GetLevel()),
+                player->GetPureMaxSkillValue(skill));
+    };
+    if (!ownFirst)
+        std::stable_partition(uses.begin(), uses.end(), inReach);
 
     // The game's sentence on what using a consumable does, for its row: the link alone said nothing of it.
     auto const useText = [](Member const& member)
@@ -60985,6 +62275,7 @@ std::string RecipeFamily(Player* player, std::vector<MadeThing const*> const& ma
         return link(member) + about(member, !member.Known) + (makes.empty() ? makes : " " + makes + " at a time")
             + (tag.empty() ? std::string() : ", " + tag) + ".";
     };
+    bool reachFirst = false; // the list of what can be used holds some behind, out of reach of its level (inReach)
     // The entry that answers the question, in full: how the character stands to making it and what it takes.
     auto const highest = [&](Member const& member, bool makeList, bool sayOwn)
     {
@@ -61006,7 +62297,8 @@ std::string RecipeFamily(Player* player, std::vector<MadeThing const*> const& ma
             : Acore::StringFormat("needs {} {}{}{} and {}", skill, member.Thing->Needs,
                   sayOwn ? Acore::StringFormat(" (yours is {})", player->GetBaseSkillValue(member.Thing->Skill))
                          : std::string(), SpecialisationPart(member.Thing->Spell, " with ", true), takes);
-        return Acore::StringFormat("The highest{}, {}{}, {}.", !makeList && ownFirst ? " of those" : "", link(member),
+        return Acore::StringFormat("The highest{}, {}{}, {}.", !makeList && (ownFirst || reachFirst) ? " of those" : "",
+            link(member),
             about(member, makeList && bySkill), clause);
     };
 
@@ -61016,6 +62308,12 @@ std::string RecipeFamily(Player* player, std::vector<MadeThing const*> const& ma
         "{}. {}.\n", members.size(),
         byProfession ? std::string("of this profession") : Acore::StringFormat("with \"{}\" in the name", words),
         madeWith, level, own);
+    // (Of bags those worn say whether any of them is of use.)
+    if (std::all_of(members.begin(), members.end(), [](Member const& member)
+            { return member.Proto && member.Proto->Class == ITEM_CLASS_CONTAINER; }))
+        out += BagsMade(player, *std::max_element(members.begin(), members.end(),
+            [](Member const& a, Member const& b) { return BagRank(*a.Proto) < BagRank(*b.Proto); })->Proto);
+
     // The use list counts what can be used at all: an enchant is cast, not used.
     std::size_t const itemCount = static_cast<std::size_t>(std::count_if(members.begin(), members.end(),
         [](Member const& member) { return member.Proto != nullptr; }));
@@ -61185,6 +62483,11 @@ std::string RecipeFamily(Player* player, std::vector<MadeThing const*> const& ma
         {
             Member const& top = *of.front();
             bool const beside = !useList && !makes.empty();
+            std::size_t const near = static_cast<std::size_t>(std::count_if(of.begin(), of.end(), inReach));
+            reachFirst = !ownFirst && near && near < of.size();
+            std::string const reached = !reachFirst ? std::string()
+                : Acore::StringFormat("; {} of those take{} no more skill than your level allows", near,
+                      near == 1 ? "s" : "");
             // The list shown opens with the highest of each thing a use does when it holds more than one of them
             // (the added list too): "the highest" alone then named a healing potion over a higher elixir.
             bool const grouped = !ownFirst && std::count_if(lead.begin(), lead.end(), [&of](Member const* member)
@@ -61200,12 +62503,15 @@ std::string RecipeFamily(Player* player, std::vector<MadeThing const*> const& ma
                     grouped ? "; they do different things (restore health, restore the class's own power, "
                               "last a while), so the highest of each comes first, then the rest by level"
                             : "",
-                    ownFirst ? "those it can make now, which come first" : "them", entry(top)),
-                (useList ? Acore::StringFormat("At level {} you can use {} of the {} \"{}\" items{}{}. ", level,
-                               uses.size(), itemCount, words, ownMade, groupedText)
+                    ownFirst ? std::string("those it can make now, which come first")
+                        : reachFirst ? Acore::StringFormat("the {} that take no more skill than its level allows, "
+                              "which come first", near) : std::string("them"), entry(top)),
+                (useList ? Acore::StringFormat("At level {} you can use {} of the {} \"{}\" items{}{}{}. ", level,
+                               uses.size(), itemCount, words, ownMade, groupedText, reached)
                     : beside ? Acore::StringFormat("At level {} you could use {} higher ones that you cannot make "
-                                   "yet{}. ", level, of.size(), groupedText)
-                    : Acore::StringFormat("At level {} you could use {} of them{}. ", level, of.size(), groupedText))
+                                   "yet{}{}. ", level, of.size(), groupedText, reached)
+                    : Acore::StringFormat("At level {} you could use {} of them{}{}. ", level, of.size(), groupedText,
+                          reached))
                     + highest(top, false, useList));
             rest(of, useList ? MaxFamilyRows : MaxAddedRows, false);
         }
@@ -61888,15 +63194,19 @@ std::string GatheredPoints(Player* player, SkillLineEntry const& skill, uint32 a
         GameObjectTemplate const* const object = skins ? nullptr : sObjectMgr->GetGameObjectTemplate(kind.Entry);
         std::string const asks = Acore::StringFormat("{} {}", name, std::max<uint32>(1, kind.Needs));
         std::string const of = !creature ? std::string() : "level " + LevelText(*creature);
+        std::string const rank = !creature ? std::string() : RankWord(*creature);
+        bool const high = creature && creature->minlevel > level + 3;
+        std::string const link = Acore::StringFormat("[[{}:{}]]", skins ? "npc" : "object", kind.Entry);
+        std::string const mark = creature && !high ? LevelMark(link, LevelSpan(*creature)) : std::string();
         std::string const often = chances[kind.Colour] >= 100.0f ? std::string("always a point")
             : Acore::StringFormat("a point {:.3g}% of the time", chances[kind.Colour]);
         out += Acore::StringFormat("- {} - needs {} ({}, {}){}; most in {}{}\n", // the zones said above once
             creature ? NpcRef(kind.Entry) : Acore::StringFormat("object:{} {}", kind.Entry, object ? object->name : ""),
             asks, sure[kind.Colour], often, of.empty() ? of : ", " + of,
             kind.Zones == bestZones ? std::string("the best zones above") : PlainAnswer(kind.Where),
-            DisplayRow(SentenceRow({}, Acore::StringFormat("[[{}:{}]]", skins ? "npc" : "object", kind.Entry),
-                Acore::StringFormat("({}{}, {}) is found most often in {}{}", of.empty() ? of
-                        : (creature->minlevel > level + 3 ? Warn(of) : of) + ", ", Dim(sure[kind.Colour]), Dim(asks),
+            DisplayRow(SentenceRow({}, link + mark,
+                Acore::StringFormat("({}{}, {}) is found most often in {}{}", high ? Warn(of) + ", "
+                        : rank.empty() ? rank : rank + ", ", Dim(sure[kind.Colour]), Dim(asks),
                     kind.Where, !kind.Above || creature ? std::string() : ", " + Warn("far above your level")))));
     }
 
@@ -62121,6 +63431,188 @@ std::string PointOdds(uint32 chance, bool row = false)
 
     return chance >= 100 ? std::string("always a skill point") : !chance ? std::string("no skill point")
         : Acore::StringFormat("a skill point {}% of the time", chance);
+}
+
+// What gives the character a point in a profession now, as the end of a sentence about it: the surest of its own
+// recipes, one the bags hold the reagents for first, else one that a trainer teaches it. Empty for a skill without
+// recipes (see GatheredPoints).
+std::string PointPart(Player* player, uint32 skill)
+{
+    uint32 const value = player->GetPureSkillValue(skill);
+    MadeThing const* own = nullptr;
+    MadeThing const* lesson = nullptr;
+    constexpr uint32 Likely = 50; // in 100 tries: reagents at hand are no reason to make what hardly gives a point
+    std::tuple<bool, uint32, uint32> ownOrder, lessonOrder; // the reagents are there, the chance, the skill it takes
+    bool any = false;
+    for (MadeThing const& made : MadeThings())
+    {
+        SpellInfo const* const info = made.Skill == skill ? sSpellMgr->GetSpellInfo(made.Spell) : nullptr;
+        if (!info)
+            continue;
+
+        any = true;
+        uint32 odds = 0;
+        SkillLineAbilityMapBounds const abilities = sSpellMgr->GetSkillLineAbilityMapBounds(made.Spell);
+        for (auto ability = abilities.first; ability != abilities.second; ++ability)
+            if (ability->second->SkillLine == skill)
+                odds = std::max(odds, CraftPointChance(value, ability->second->TrivialSkillLineRankLow,
+                    ability->second->TrivialSkillLineRankHigh));
+
+        bool const known = player->HasSpell(made.Spell);
+        if (!odds || (!known && made.Needs > value))
+            continue;
+
+        bool held = known && odds >= Likely && HasCraftTools(player, *info);
+        for (uint32 i = 0; i < MAX_SPELL_REAGENTS && held; ++i)
+            held = info->Reagent[i] <= 0 || player->GetItemCount(info->Reagent[i], false) >= info->ReagentCount[i];
+
+        std::tuple<bool, uint32, uint32> const order(held, odds, made.Needs);
+        if (known ? !own || order > ownOrder
+                  : (!lesson || order > lessonOrder) && LessonNow(player, made) == Lesson::Trainer)
+        {
+            (known ? own : lesson) = &made;
+            (known ? ownOrder : lessonOrder) = order;
+        }
+    }
+
+    // (A lesson that always gives a point beats an own recipe that hardly does.)
+    bool const learn = lesson && (!own || (!std::get<0>(ownOrder) && std::get<1>(lessonOrder) > std::get<1>(ownOrder)));
+    MadeThing const* const best = learn ? lesson : own;
+    if (!best)
+        return any ? "; no recipe that you know or a trainer teaches you now gives a point" : std::string();
+
+    std::string const link = best->Item ? Acore::StringFormat("[[item:{}]]", best->Item)
+                                        : Acore::StringFormat("[[spell:{}]]", best->Spell);
+    uint32 const odds = std::get<1>(learn ? lessonOrder : ownOrder);
+    return Acore::StringFormat("; a point comes best from {}{} ({}), {}", link,
+        TakesPart(link, *sSpellMgr->GetSpellInfo(best->Spell), " made of "), PointOdds(odds),
+        learn ? "which " + NpcInPlace(RecipeTrainer(best->Spell)) + " teaches"
+            : std::get<0>(ownOrder) ? "which you " + Good("can make now") : "which you know");
+}
+
+// How the character's skills stand against what its level allows: which profession is the furthest below it, then each
+// with what is open, what gives a point now and what the next rank asks; the weapon skills and Defense below five
+// points a level. The cap of a rank alone read as "none is too low" at 240 of 300.
+std::string SkillsAgainstLevel(Player* player)
+{
+    uint32 const level = player->GetLevel();
+    uint32 const full = player->GetMaxSkillValueForLevel();
+    std::set<uint32> wielded;
+    for (uint8 const slot : { EQUIPMENT_SLOT_MAINHAND, EQUIPMENT_SLOT_OFFHAND, EQUIPMENT_SLOT_RANGED })
+        if (Item const* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            wielded.insert(item->GetTemplate()->GetSkill());
+
+    struct Trade
+    {
+        SkillLineEntry const* Line = nullptr;
+        uint32                Value = 0;
+        uint32                Cap = 0;  // of the rank trained
+        uint32                Most = 0; // at this level
+    };
+    std::vector<Trade> trades;
+    std::vector<std::tuple<bool, uint32, std::string>> low; // not wielded, its value, its name
+    for (auto const& [id, status] : player->GetSkillStatusMap())
+    {
+        SkillLineEntry const* line = status.uState == SKILL_DELETED ? nullptr : sSkillLineStore.LookupEntry(id);
+        if (!line || !line->name[LOCALE_enUS])
+            continue;
+
+        uint32 const value = player->GetPureSkillValue(id);
+        uint32 const cap = player->GetPureMaxSkillValue(id);
+        if (IsProfessionSkill(id))
+            // (Runeforging has no ranks to train.)
+            trades.push_back({ line, value, cap,
+                ProfessionRanks().contains(id) ? std::max(cap, SkillAtLevel(id, level)) : cap });
+        // (A cap of 1 is a skill one has or has not.)
+        else if (line->categoryId == SKILL_CATEGORY_WEAPON && cap > 1 && value < full)
+            low.emplace_back(!wielded.contains(id), value, line->name[LOCALE_enUS]);
+    }
+
+    std::stable_sort(trades.begin(), trades.end(),
+        [](Trade const& a, Trade const& b) { return a.Most - a.Value > b.Most - b.Value; });
+    std::sort(low.begin(), low.end());
+    std::string row;
+    if (!trades.empty() && trades.front().Most > trades.front().Value)
+    {
+        Trade const& first = trades.front();
+        std::vector<std::string> links;
+        for (Trade const& one : trades)
+            if (std::tie(one.Value, one.Most) == std::tie(first.Value, first.Most))
+                links.push_back("[[skill:" + std::string(one.Line->name[LOCALE_enUS]) + "]]");
+
+        row = Acore::StringFormat("Furthest below what level {} allows {} {}: {} of {}.", level,
+            links.size() == 1 ? "is" : "are", Enumerated(links, " and "),
+            Warn(Acore::StringFormat("{}", first.Value)), first.Most);
+    }
+    else if (!trades.empty())
+        row = Acore::StringFormat("All your professions are {} for level {}.", Good("as high as they can be"), level);
+
+    if (low.empty())
+        row += Acore::StringFormat("{}Your weapon skills and Defense are {} at {}.", row.empty() ? "" : " ",
+            Good("full"), full);
+    else
+    {
+        constexpr std::size_t MaxNamed = 8;
+        std::vector<std::string> names;
+        for (std::size_t i = 0; i < std::min(low.size(), MaxNamed); ++i)
+            names.push_back(Acore::StringFormat("{} {}{}", std::get<2>(low[i]), std::get<1>(low[i]),
+                std::get<0>(low[i]) ? "" : " (the weapon you hold)"));
+
+        if (low.size() > names.size())
+            names.push_back(Acore::StringFormat("{} more", low.size() - names.size()));
+
+        row += Acore::StringFormat("{}Below the {} that level {} allows in a fight: {}; a weapon's skill goes up as "
+            "you hit with it, Defense as you are hit.", row.empty() ? "" : " ", full, level,
+            Enumerated(names, " and "));
+    }
+
+    std::string out = Acore::StringFormat("{}: {}{}\n", VerdictPrefix, PlainAnswer(row), VerdictRow(row));
+    if (!trades.empty())
+        out += "The character's professions, the furthest below its level first (call again with one of them for its "
+               "recipes):\n";
+
+    for (Trade const& one : trades)
+    {
+        uint32 const id = one.Line->id;
+        bool const open = one.Value < one.Cap;
+        std::string said = Acore::StringFormat("[[skill:{}]] is at {} of {}", one.Line->name[LOCALE_enUS], one.Value,
+            one.Cap) + (open ? Acore::StringFormat(": {} points are open{}", one.Cap - one.Value,
+                           PointPart(player, id)) : std::string());
+        auto const ranks = ProfessionRanks().find(id);
+        auto const next = ranks == ProfessionRanks().end() ? std::map<uint32, ProfessionRank>::const_iterator()
+            : ranks->second.upper_bound(one.Cap / 75);
+        if (ranks != ProfessionRanks().end() && next != ranks->second.end())
+        {
+            ProfessionRank const& rank = next->second;
+            uint32 const npc = RecipeTrainer(rank.Spell);
+            bool const ready = rank.Skill <= player->GetBaseSkillValue(id) && rank.Level <= level;
+            std::string const asks = Acore::StringFormat("skill {}", rank.Skill)
+                + (rank.Level ? Acore::StringFormat(" and level {}", rank.Level) : std::string());
+            said += Acore::StringFormat("; the next rank, [[spell:{}]], goes to {} and {}", rank.Spell,
+                next->first * 75, ready && npc ? "is taught now by " + NpcInPlace(npc)
+                    + (rank.Cost ? " for " + Coins(rank.Cost) : std::string()) : "asks for " + Warn(asks));
+        }
+        else if (!open)
+            said += ", as high as it goes";
+
+        said += ".";
+        // Of a skill that goes up by gathering or fishing also where that is: the conclusion of its own list, which is
+        // the first row written. In a book apart, so that none of that list's rows belongs to this answer.
+        if (open)
+        {
+            RowBook apart;
+            RowBook* const book = ActiveRows;
+            ActiveRows = &apart;
+            GatheredPoints(player, *one.Line, one.Value);
+            ActiveRows = book;
+            if (std::string const* where = apart.Find(1))
+                said += " " + *where;
+        }
+
+        out += "- " + PlainAnswer(said) + DisplayRow(said) + "\n";
+    }
+
+    return out;
 }
 
 std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
@@ -62546,10 +64038,11 @@ std::string ProfessionInfo(Player* player, nlohmann::json const& arguments)
         sWorld->getIntConfig(CONFIG_MAX_PRIMARY_TRADE_SKILL));
     if (!chosen)
         return (overview.empty() ? std::string("The character has no professions.\n")
-                : wanted.empty() ? std::string("The character's professions (call again with one of them for its "
-                                             "recipes):\n")
-                               : Acore::StringFormat("The character does not have \"{}\". Professions:\n", wanted))
-            + overview + Acore::StringFormat("Room for more (show for 'can I learn another profession'):\n- {}{}\n",
+                : wanted.empty() ? std::string()
+                                 : Acore::StringFormat("The character does not have \"{}\". Professions:\n", wanted)
+                                       + overview)
+            + (wanted.empty() ? SkillsAgainstLevel(player) : std::string())
+            + Acore::StringFormat("Room for more (show for 'can I learn another profession'):\n- {}{}\n",
                   PlainAnswer(room), DisplayRow(room));
 
     uint32 const value = player->GetPureSkillValue(chosen->id);
@@ -64086,9 +65579,33 @@ std::string EnchantsForOther(Player* player, AskedFor whom, std::vector<uint8> c
     return out;
 }
 
+// What an enchant does to its weapon, to tell one kind of coating from another, whatever its rank: the kind of its
+// first effect with the stat it gives, or with what its spell does (a poison that deals damage at once, one that
+// slows).
+std::vector<uint32> CoatingKind(uint32 enchantId)
+{
+    SpellItemEnchantmentEntry const* const enchant = sSpellItemEnchantmentStore.LookupEntry(enchantId);
+    if (!enchant)
+        return {};
+
+    std::vector<uint32> kind{ enchant->type[0] };
+    if (enchant->type[0] == ITEM_ENCHANTMENT_TYPE_STAT)
+        kind.push_back(enchant->spellid[0]);
+
+    SpellInfo const* const spell = enchant->type[0] == ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL
+            || enchant->type[0] == ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL
+        ? sSpellMgr->GetSpellInfo(enchant->spellid[0]) : nullptr;
+    if (spell)
+        for (SpellEffectInfo const& effect : spell->Effects)
+            kind.insert(kind.end(), { effect.Effect, static_cast<uint32>(effect.ApplyAuraName) });
+
+    return kind;
+}
+
 // What the character can rub on a weapon it holds for a while (a sharpening stone, a weightstone, an oil, a poison),
-// the highest score first, with the way to each: a question about a "stone" got permanent enchants alone. Empty when
-// nothing that can be had now fits.
+// with the way to each: of each kind the best it carries and the best it can get, those made for its class first. By
+// the score alone a rogue got three stones, and the poison in its bags was not among them: no score reads damage that
+// comes by chance. Empty when nothing that can be had now fits.
 std::string WeaponCoatings(Player* player, Item const& weapon, ItemScorer& scorer)
 {
     struct Coating
@@ -64096,6 +65613,8 @@ std::string WeaponCoatings(Player* player, Item const& weapon, ItemScorer& score
         ItemTemplate const* Item = nullptr;
         uint32              Enchant = 0;
         float               Score = 0.0f;
+        bool                Own = false; // for some classes only, this one among them: a poison
+        uint32              Carried = 0;
     };
     ItemTemplate const& on = *weapon.GetTemplate();
     uint32 const onLevel = on.RequiredLevel ? on.RequiredLevel : on.ItemLevel; // as the core holds it against a spell
@@ -64120,38 +65639,70 @@ std::string WeaponCoatings(Player* player, Item const& weapon, ItemScorer& score
                 if (effect.Effect == SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY && effect.MiscValue > 0
                     && !EnchantText(static_cast<uint32>(effect.MiscValue)).empty())
                     fits.push_back({ &proto, static_cast<uint32>(effect.MiscValue),
-                        std::max(0.0f, scorer.ScoreEnchant(static_cast<uint32>(effect.MiscValue), on)) });
+                        std::max(0.0f, scorer.ScoreEnchant(static_cast<uint32>(effect.MiscValue), on)),
+                        (proto.AllowableClass & CLASSMASK_ALL_PLAYABLE) != CLASSMASK_ALL_PLAYABLE,
+                        player->GetItemCount(entry) });
         }
     }
 
     std::sort(fits.begin(), fits.end(), [](Coating const& a, Coating const& b)
     {
-        return std::tuple(-a.Score, -int64(a.Item->RequiredLevel), a.Item->ItemId)
-            < std::tuple(-b.Score, -int64(b.Item->RequiredLevel), b.Item->ItemId);
+        auto const order = [](Coating const& one)
+        {
+            return std::tuple(!one.Own, !one.Carried, -one.Score, -int64(one.Item->RequiredLevel), one.Item->ItemId);
+        };
+        return order(a) < order(b);
     });
-    constexpr std::size_t MaxCoatings = 3;
+    bool const counted = std::any_of(fits.begin(), fits.end(),
+        [](Coating const& one) { return one.Own || one.Score > 0.0f; });
+    constexpr std::size_t MaxCoatings = 3; // beside those for the class
+    std::size_t others = 0;
     std::string out;
-    std::set<uint32> seen; // by what they put on
+    std::map<std::vector<uint32>, Coating> told; // by kind the last one named
+    std::set<std::string> opened;                // the sentences the words of a poison open with
     for (Coating const& one : fits)
     {
-        if (seen.size() >= MaxCoatings)
-            break;
-
-        if (seen.contains(one.Enchant) || !ObtainableNow(player, *one.Item))
+        if (!one.Own && (others >= MaxCoatings || (counted && !one.Carried && one.Score <= 0.0f)))
             continue;
 
-        seen.insert(one.Enchant);
-        uint32 const owned = player->GetItemCount(one.Item->ItemId);
-        std::string const row = Acore::StringFormat("[[item:{}]] gives your [[item:{}]] {} for a while{}; it {}.",
-            one.Item->ItemId, on.ItemId, EnchantText(one.Enchant),
-            owned ? Acore::StringFormat(", and you carry {}", owned) : std::string(),
-            GoodsWay(player, *one.Item, SourceSectionsOf(*one.Item, player), true));
+        // (Behind one that it carries only what is better.)
+        std::vector<uint32> const kind = CoatingKind(one.Enchant);
+        auto const known = told.find(kind);
+        if (known != told.end() && (one.Carried || !known->second.Carried
+            || std::pair(one.Score, one.Item->RequiredLevel)
+                <= std::pair(known->second.Score, known->second.Item->RequiredLevel)))
+            continue;
+
+        if (!one.Carried && !ObtainableNow(player, *one.Item))
+            continue;
+
+        told[kind] = one;
+        others += one.Own ? 0 : 1;
+        // (A poison's enchant is named like the poison: what it does stands in the item's own words.)
+        std::vector<std::string> const facts = one.Own ? EffectFacts(*one.Item) : std::vector<std::string>();
+        std::string does = facts.empty() ? std::string() : facts.front();
+        // (All of them open with how long a poison stays on the weapon: the first one tells it.)
+        if (std::size_t const end = does.find(". "); end != std::string::npos && end + 2 < does.size()
+            && !opened.insert(does.substr(0, end)).second)
+        {
+            does.erase(0, end + 2);
+            does[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(does[0])));
+        }
+
+        std::string const carried = one.Carried ? Acore::StringFormat(", and you carry {}", one.Carried)
+                                                : std::string();
+        std::string const row = (does.empty()
+            ? Acore::StringFormat("[[item:{}]] gives your [[item:{}]] {} for a while{}; it", one.Item->ItemId,
+                  on.ItemId, EnchantText(one.Enchant), carried)
+            : Acore::StringFormat("[[item:{}]] fits your [[item:{}]]{}: it {}. It", one.Item->ItemId, on.ItemId,
+                  carried, does))
+            + " " + GoodsWay(player, *one.Item, SourceSectionsOf(*one.Item, player), true) + ".";
         out += "- " + PlainAnswer(row) + DisplayRow(row) + "\n";
     }
 
     return out.empty() ? out : Acore::StringFormat("Beside an enchant, which stays, {} takes one of these, used up by "
-        "its wearer and gone after a while (stones, oils and poisons; highest score first):\n", ItemRef(on.ItemId))
-        + out;
+        "its wearer and gone after a while (stones, oils and poisons, of each kind the best: those only some classes "
+        "can use first, and what the character carries before what it has to get):\n", ItemRef(on.ItemId)) + out;
 }
 
 std::string FindEnchants(Player* player, nlohmann::json const& arguments)
@@ -68095,9 +69646,9 @@ std::string QuestTurnIn(Player* player, uint32_t questId)
 std::string const& ToolDefinitionsJson()
 {
     static std::string const definitions = R"JSON([
-{"type":"function","function":{"name":"list_inventory","description":"Items in the player's bags and/or bank, with counts; with sell true, what in the bags is not needed and can go to a vendor. Equipped gear is already in the character state. Use sell for 'what should I sell', 'what can I throw away', 'what do I not need'.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all"],"description":"Which storage to list."},"name":{"type":"string","description":"Optional: only items whose name contains this text."},"sell":{"type":"boolean","description":"List only what is safe to sell, judged by the server: junk, gear the character cannot use, gear worse than what it wears. Never judge this yourself from prices."}},"required":[]}}},
+{"type":"function","function":{"name":"list_inventory","description":"Items in the player's bags and/or bank, with counts; with sell true, what in the bags is not needed and can go to a vendor. Equipped gear is already in the character state. Use sell for 'what should I sell', 'what can I throw away', 'what do I not need'.","parameters":{"type":"object","properties":{"location":{"type":"string","enum":["bags","bank","all","guild_bank"],"description":"Which storage to list. guild_bank: the bank of its guild, whether there is one, what lies in it and where such things come from; for 'what is in my guild bank'."},"name":{"type":"string","description":"Optional: only items whose name contains this text."},"sell":{"type":"boolean","description":"List only what is safe to sell, judged by the server: junk, gear the character cannot use, gear worse than what it wears. Never judge this yourself from prices."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_item","description":"One item by name or id: what it is, where a usable item has to be used and what it does, what it is used for (the recipes it is a reagent of, the quests that ask for it, what it buys when it is a token), what disenchanting, prospecting or milling it gives, and for gear whether it is an upgrade over what the character wears, scored by the server. Use it for 'what does X do', 'what is X used for', 'what does X disenchant into', 'where do I use X', 'is X better than what I wear'; never judge stats yourself. With fact usable for 'can I wear X', 'can I use X', 'who can use X'. With auction: what it costs on the auction house now.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Item name as the player wrote it, never corrected, part of a name, or numeric item id. An id that the question gives behind a name ('Dirk (item:2139)', a pasted link) is the one meant: give item:2139, not the name. For several items at once separate them with a semicolon, at most 6."},"auction":{"type":"boolean","description":"true for 'what does X cost on the auction house', 'is X on the auction house': only how many are listed now, the lowest buyout and the nearest auctioneer; with for_faction, that side's auction house."},"for_class":{"type":"string","description":"When the question names a class that is not necessarily the asker's ('is X good for a warrior', 'can a rogue use X'): that class, so the server says whether it can use the item."},"for_level":{"type":"integer","description":"A level the question states ('can a level 20 hunter wear X'): the server then says whether a character of that level can use the item."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"A side the question names ('can a horde player use X'): an item made for one side alone says so."},"fact":{"type":"string","enum":["stats","usable","sell_price","seller","afford","source","made_from","used_in","disenchant"],"description":"When the question asks one thing about the item, that fact opens the answer and the rest follows: stats for 'is X any good', 'what stats does X have', 'what item level is X', usable for 'can I wear X', 'can a paladin use X', 'who can use X', sell_price for 'what does X sell for', seller for 'who sells X', 'how much is X', 'what does X cost', afford for 'can I afford X', 'do I have enough money for X', 'how much am I short of for X', source for 'where does X come from', 'who drops X', 'what is the drop chance of X', made_from for 'how is X made', 'which profession makes X', 'what skill do I need to make X', used_in for 'what can I make with X', 'what can I buy with X', 'what is X used for', disenchant for 'what do I get if I disenchant X' (or prospect or mill it). Leave it out for 'what is X' and anything else."}},"required":["query"]}}},
-{"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot, type or holiday. With upgrades true and nothing else: the best upgrade for every gear slot at once; use that for 'what should I upgrade', 'is my gear ok', 'best upgrade for each slot', never one search per slot. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","food","drink","buff_food","companion","mount","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category. food, drink: what vendors sell to eat or to drink for mana, the best for the character's level or for_level first ('what food should a level 16 buy', 'best water for my level'); give nothing else but for_level or for_faction. buff_food: food that makes its eater well fed, stats for some minutes, what is worth the most to the class and spec first ('which food gives me a buff', 'best buff food for my class'); nothing else but for_class or for_level. companion, mount: the companion pets or the mounts the character can get and does not have, with who sells them near it ('what pet should I get', 'which companion can I buy'); only name beside it."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat (a gem: what it gives in a socket)."},"speed":{"type":"string","enum":["faster","slower"],"description":"Weapons by attack speed, with type when the question names a kind ('a faster dagger': type dagger). With usable_by_player: only those faster or slower than the one the character holds, the best for it first ('i want a faster weapon'). Without: all there are, the fastest or the slowest first ('what is the fastest dagger'). Needs no category; not with for_class or for_level."},"gem_color":{"type":"string","enum":["meta","red","yellow","blue"],"description":"Gems that fit a socket of this colour ('best red gem for me', 'which blue gems are there'): an orange gem fits red and yellow sockets, a prismatic one every colour but meta. Needs no category."},"glyph_type":{"type":"string","enum":["major","minor"],"description":"Only glyphs of this kind ('which minor glyphs can my priest get', 'major glyphs for a level 80 mage'); each glyph says its kind. Needs no category."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"holiday":{"type":"string","description":"Only the items of a holiday or world event: what its vendors sell, its quests give and its gifts hold. The holiday's name alone: 'Winter Veil' for 'winter veil toys' (and name 'toy'), 'Hallow's End' for 'hallows end masks'. Needs no category."},"set":{"type":"string","description":"The name of an item set, without the words 'the' or 'set': its pieces and where each comes from. For 'what pieces are in the set X'. Nothing else is needed with it."},"currency":{"type":"string","enum":["honor points","arena points"],"description":"What honor points or arena points buy for the character. Nothing else is needed with it; add for_class, for_level or for_faction only when the question names someone else ('what can a level 70 rogue buy with honor', 'arena gear for a horde warrior'): it is then judged for that character."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."},"upgrades":{"type":"boolean","description":"The character's gear as a whole: for each slot the best obtainable item that beats what is worn, biggest gain first. No other argument is needed; with slot, that one slot alone, with the piece worn there ('is my chest ok')."},"auction":{"type":"boolean","description":"With upgrades, true when the auction house is named ('what is worth buying at the auction house', 'any upgrades on the AH'): only what is for sale there now, the best piece for each slot within half of its money, with the buyout. What one named item costs there: lookup_item with auction."},"for_class":{"type":"string","description":"Only when the question is about someone else's class ('best cloth chest for a level 60 mage', 'mail shoulders a shaman can wear'): the class it is for. Never combine with usable_by_player."},"for_level":{"type":"integer","description":"A level the question names that is not the character's present one ('for a level 60 mage', 'a staff for level 30', 'what glyphs can I use at 25'): the level it is for. Never combine with usable_by_player."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only with for_class, for_level or currency, when the question states a side ('for a horde mage', 'what does honor buy for the horde')."}},"required":[]}}},
+{"type":"function","function":{"name":"find_items","description":"List items of a kind, best first, for questions such as 'which cloth chest pieces can I wear' or 'what wands have spell power'. Filters combine; give at least one of category, slot, type or holiday. With upgrades true and nothing else: the best upgrade for every gear slot at once; use that for 'what should I upgrade', 'is my gear ok', 'best upgrade for each slot', never one search per slot. Use lookup_item instead when you already know the item's name.","parameters":{"type":"object","properties":{"category":{"type":"string","enum":["weapon","armor","consumable","food","drink","buff_food","companion","mount","container","gem","reagent","projectile","trade_goods","recipe","quiver","quest_item","key","glyph","miscellaneous"],"description":"Broad item category. food, drink: what vendors sell to eat or to drink for mana, the best for the character's level or for_level first ('what food should a level 16 buy', 'best water for my level'); give nothing else but for_level or for_faction. buff_food: food that makes its eater well fed, stats for some minutes, what is worth the most to the class and spec first ('which food gives me a buff', 'best buff food for my class'); nothing else but for_class or for_level. companion, mount: the companion pets or the mounts the character can get and does not have, with who sells them near it ('what pet should I get', 'which companion can I buy'); only name beside it."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","shirt","tabard","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic","ammo","bag","quiver"],"description":"Equipment slot. Shields are slot off_hand with type shield. one_hand, main_hand and off_hand weapons are separate values."},"type":{"type":"string","enum":["cloth","leather","mail","plate","shield","libram","idol","totem","sigil","axe","mace","sword","dagger","fist_weapon","polearm","staff","bow","gun","crossbow","wand","thrown","fishing_pole"],"description":"Armor material or weapon type."},"stat":{"type":"string","enum":["strength","agility","stamina","intellect","spirit","spell_power","attack_power","ranged_attack_power","hit_rating","critical_strike_rating","haste_rating","expertise_rating","armor_penetration_rating","spell_penetration","defense_rating","dodge_rating","parry_rating","block_rating","block_value","resilience_rating","mana_per_5_sec","health_per_5_sec"],"description":"Only items that give this stat (a gem: what it gives in a socket; with category consumable: what gives it for some minutes, an elixir or a scroll)."},"effect":{"type":"string","enum":["heal","mana","bandage","stats"],"description":"Things to use up by what they do, whatever they are called: heal and mana restore at once, also in a fight ('which potion heals me the most right now', 'what can I drink for mana in a fight'): the strongest the character carries first, then the best it can get. bandage: bandages. stats: elixirs, flasks and scrolls that give stats for some minutes, what is worth the most to the class and spec first. Needs no category and no name; with usable_by_player for the character. To eat or drink between fights: category food or drink."},"speed":{"type":"string","enum":["faster","slower"],"description":"Weapons by attack speed, with type when the question names a kind ('a faster dagger': type dagger). With usable_by_player: only those faster or slower than the one the character holds, the best for it first ('i want a faster weapon'). Without: all there are, the fastest or the slowest first ('what is the fastest dagger'). Needs no category; not with for_class or for_level."},"gem_color":{"type":"string","enum":["meta","red","yellow","blue"],"description":"Gems that fit a socket of this colour ('best red gem for me', 'which blue gems are there'): an orange gem fits red and yellow sockets, a prismatic one every colour but meta. Needs no category."},"glyph_type":{"type":"string","enum":["major","minor"],"description":"Only glyphs of this kind ('which minor glyphs can my priest get', 'major glyphs for a level 80 mage'); each glyph says its kind. Needs no category."},"name":{"type":"string","description":"Only items whose name contains all of these words."},"holiday":{"type":"string","description":"Only the items of a holiday or world event: what its vendors sell, its quests give and its gifts hold. The holiday's name alone: 'Winter Veil' for 'winter veil toys' (and name 'toy'), 'Hallow's End' for 'hallows end masks'. Needs no category."},"set":{"type":"string","description":"The name of an item set, without the words 'the' or 'set': its pieces and where each comes from. For 'what pieces are in the set X'. Nothing else is needed with it."},"currency":{"type":"string","enum":["honor points","arena points"],"description":"What honor points or arena points buy for the character. Nothing else is needed with it; add for_class, for_level or for_faction only when the question names someone else ('what can a level 70 rogue buy with honor', 'arena gear for a horde warrior'): it is then judged for that character."},"min_quality":{"type":"string","enum":["poor","common","uncommon","rare","epic","legendary","heirloom"],"description":"Lowest quality to include."},"min_level":{"type":"integer","description":"Lowest level requirement to include."},"max_level":{"type":"integer","description":"Highest level requirement to include. Defaults to the player's level when usable_by_player is true."},"usable_by_player":{"type":"boolean","description":"Only items this character's class, race and proficiencies allow."},"upgrades":{"type":"boolean","description":"The character's gear as a whole: for each slot the best obtainable item that beats what is worn, biggest gain first. No other argument is needed; with slot, that one slot alone, with the piece worn there ('is my chest ok')."},"auction":{"type":"boolean","description":"With upgrades, true when the auction house is named ('what is worth buying at the auction house', 'any upgrades on the AH'): only what is for sale there now, the best piece for each slot within half of its money, with the buyout. What one named item costs there: lookup_item with auction."},"for_class":{"type":"string","description":"Only when the question is about someone else's class ('best cloth chest for a level 60 mage', 'mail shoulders a shaman can wear'): the class it is for. Never combine with usable_by_player."},"for_level":{"type":"integer","description":"A level the question names that is not the character's present one ('for a level 60 mage', 'a staff for level 30', 'what glyphs can I use at 25'): the level it is for. Never combine with usable_by_player."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only with for_class, for_level or currency, when the question states a side ('for a horde mage', 'what does honor buy for the horde')."}},"required":[]}}},
 {"type":"function","function":{"name":"item_sources","description":"Where an item comes from: vendors, quest rewards, drops, containers, gathering and crafting. Use it for any 'where do I get' or 'how do I obtain' question.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Numeric item id (preferred, as in item:123) or the item's name as the player wrote it, never corrected. An id that the question gives behind a name ('Dirk (item:2139)', a pasted link) is the one meant: give item:2139, not the name. For several items at once separate them with a semicolon, at most 6: \"item:2756; item:2757\"."},"for_level":{"type":"integer","description":"Only for someone else than the asker ('where can a level 20 horde rogue get X'): that level. The sources are then judged for that character, with no distance from the asker."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question names a side ('where does a horde player get X'): vendors and quests are judged for that side."},"for_class":{"type":"string","description":"Only when the question names a class that is not the asker's ('a level 20 horde rogue'): quests for one class are judged for that class."},"fact":{"type":"string","enum":["best_zone"],"description":"best_zone for 'what zone has the most X', 'which zone is best for X' of a herb or an ore: the answer is the zones with the most of it and the skill it needs, without the other ways to get it. Leave it out for 'where do I get X'."}},"required":["query"]}}},
 {"type":"function","function":{"name":"find_nearby","description":"NPCs, and mailboxes, forges, anvils and cooking fires, closest to where the player stands right now. Without role, name, sells and teaches: the people around the player ('show me the npcs around me'), or with zone the people with a service in that place ('what friendly npcs are in Gadgetzan'), all services in one call. Use it for every 'nearest', 'nearby' or 'around here' question (vendor, repair, trainer, innkeeper, flight master, bank, mailbox, forge), one call for each kind asked about, with sells for 'where can I buy X' and 'who sells X', and with teaches for 'who teaches X' and 'where can I learn X'; never answer those from an earlier message or from memory.","parameters":{"type":"object","properties":{"role":{"type":"string","enum":["vendor","repairs","class trainer","profession trainer","riding trainer","weapon master","flight master","innkeeper","banker","auctioneer","stable master","battlemaster","guild master","arena organizer","tabard designer","poison vendor","reagent vendor","trade supplies","spirit healer","quest giver","mailbox","forge","anvil","cooking fire","graveyard","neutral town"],"description":"Service the NPC must offer; 'trade supplies': the vendors of what a profession uses (vials, thread, spices, lures, its tools), for the profession in name or, without a name, for each the player has ('which vendors sell things for my profession'); 'reagent vendor' is for what spells use. 'mailbox', 'forge', 'anvil' and 'cooking fire' find the nearest of those objects instead of an NPC ('where is a forge': role forge, not a vendor). 'weapon master': the trainers of weapon skills, each with the weapons it teaches. 'graveyard': where the character is sent when it dies and releases its spirit, the way the game picks it; with zone, every graveyard that takes the dead of that zone ('where will I respawn in Duskwood'). 'neutral town': the nearest towns that serve both the Alliance and the Horde, with what each has."},"race":{"type":"string","description":"Only when the question names a race, in the singular as the game names it (night elf, undead): the answer is then about that race, not the asker. With role riding trainer ('where do night elves learn riding', 'the draenei riding trainer'): the riding trainer of that race alone. With role class trainer and the class in name ('where does a troll druid train', 'gnome paladin trainer'): the trainers of that race's side, or the verdict that the race cannot be that class."},"name":{"type":"string","description":"Optional words that must appear in the NPC's name or title, e.g. 'mining', 'reagent', 'rogue'. When the question names the NPC beside its service ('the weapon master anskehwa'), always give that name here, as the player typed it, also misspelled: the nearest spelling is found. With role 'class trainer' and no name, only trainers for the player's own class are listed; give a class here only when the player asked about another class, as the player wrote it, also one you do not know in this game (monk): the server says whether it exists. For a profession trainer give the profession, e.g. 'tailoring'; for 'who trains my professions' give no name: one call returns the nearest trainer for each profession the player has; riding and flying are taught by role 'riding trainer'. For a battlemaster give its battleground, e.g. 'Alterac Valley'."},"teaches":{"type":"string","description":"A skill or spell a trainer teaches, by its name in the game: a weapon skill ('fist weapons', 'two-handed maces', 'thrown', 'staves'), 'dual wield', 'cold weather flying'. For 'who teaches X', 'where can I learn X': lists the trainers that really teach it (a weapon master's title does not say which weapons), nearest first, with whether the character can learn it; with zone, those in that place. Role and name are then not needed. A profession's trainer is role profession trainer with name, riding is role riding trainer."},"sells":{"type":"string","description":"Something to buy, as words of the item's NAME: 'fishing pole', 'skinning knife', 'Elixir of Wisdom'. Lists the nearest vendors that really stock such an item, with the item and its price; role and name are then not needed. For a kind of goods use sells_kind instead. Never say what a vendor sells without this or npc_offers."},"sells_kind":{"type":"string","enum":["food","drink","ammo","arrow","bullet","bag","potion","bandage","wand","mount","weapon"],"description":"A kind of goods to buy, whatever the items are called: food, drink (water), arrow, bullet (shot for a gun), ammo (what the character's own ranged weapon fires), bag, potion, bandage, wand, mount, weapon (weapons the character's class can use, judged against what it holds). The best for the character's level, or for_level. Instead of sells."},"all":{"type":"boolean","description":"true: the whole list, not the top few. For 'show all', 'more', 'the rest'; repeat the earlier lookup with it."},"zone":{"type":"string","description":"Only when the player names a place, written as the player named it: a city, a zone, or a town in a zone ('in Stormwind City', 'in Booty Bay': give Booty Bay, not its zone); or the place the state's line on the conversation names, for 'there' and 'near it' and for a question that names no place when that line says so (an npc:N or object:N there stands for the place it is in). Lists the matching NPCs that stand in that place, on any continent, instead of the ones nearest to the player."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question is about a side, not about the asker: 'where does a horde priest train', 'where do alliance players learn riding'. Lists the NPCs that serve that side, one for each place, with no distance from the asker. With role mailbox, forge, anvil or cooking fire ('is there a mailbox in Undercity for horde'): the ones that side can use. With sells or sells_kind ('where can a horde player buy arrows'): the vendors that sell it to that side."},"for_level":{"type":"integer","description":"Whenever the question states a level that is not the asker's ('a level 20 rogue asks where to buy poison'), with sells, sells_kind or role: the item is picked for that level, and an NPC in a zone made for far higher levels comes last or is left out."},"fact":{"type":"string","enum":["ride"],"description":"With role riding trainer, when the question is whether or when the asker can ride, or what its next riding costs ('can I ride yet', 'when do I get my next mount'), not where the trainer is: ride makes that the opening of the answer."},"skill":{"type":"integer","description":"With role profession trainer and the profession in name, when the question names a skill value ('where do I level first aid at 325', 'who trains alchemy at 50'): the answer is what still gives skill points at that value, with the ingredients, and the trainer that teaches something for it."}},"required":[]}}},
 {"type":"function","function":{"name":"find_quests","description":"The quests of a holiday (give holiday), or quests the player can pick up right now: every requirement is checked by the server, and quests done or in the log are left out. Without zone: the nearest quest givers on the player's continent; with zone: that zone. Use it for 'what quests are there', 'what should I do next', 'where can I quest'; for the quests the character already has ('what quests do I have here') set in_log.","parameters":{"type":"object","properties":{"holiday":{"type":"string","description":"A holiday or world event (Brewfest, Love is in the Air, Winter Veil): its quests, whether it runs now, when it starts and how long it lasts. For 'quests for X', 'what can I do during X', 'when is X', 'how long does X last'. Nothing else is needed with it."},"zone":{"type":"string","description":"English zone name (or area id) to search instead of the player's surroundings."},"include_low_level":{"type":"boolean","description":"Also list quests so far below the player's level that they give no experience; each is marked. Set it, with sort lowest_level, for 'which quests am I too high level for'."},"sort":{"type":"string","enum":["nearest","lowest_level","highest_level","money","experience","worth"],"description":"Only the first entries are shown, so choose the order the question needs: nearest (default), by quest level for questions about the lowest or highest quests, money for 'good quests for gold', 'which quests pay the most', 'how do I make gold', experience for 'which quests give the most XP'. With money or experience each entry says what it pays; quests that pay none are left out. Both also order the log (in_log), for 'which of my quests gives the most XP'. worth for 'which quests are worth doing', 'which of my quests should I bother with': with in_log each says everything it pays, items too."},"min_level":{"type":"integer","description":"Only quests of this quest level or higher."},"max_level":{"type":"integer","description":"Only quests of this quest level or lower."},"repeat":{"type":"string","enum":["daily","weekly","repeatable"],"description":"Only the quests that can be done again: every day, every week, or again at all. Says how many are given there and lists them all, the ones the character can take now first, the others with why not. For 'are there daily quests in X', 'which dailies can I do', 'weekly quests here'."},"quest_type":{"type":"string","enum":["dungeon","group","raid"],"description":"Only the quests for a dungeon, for a group (elite) or for a raid, each with the dungeon or raid it is for; without zone wherever in the world they are given. For 'which dungeon quests can I pick up', 'are there group quests here'."},"profession":{"type":"string","description":"Only the quests of one profession (Cooking, Fishing, Jewelcrafting): those that ask for its skill, listed all with why each is not open yet; without zone wherever in the world they are given. With repeat daily for 'are there cooking dailies', 'fishing daily in Grizzly Hills'."},"for_level":{"type":"integer","description":"Only when the question is about a character of another level ('quests in Westfall for a level 15', 'what if I was level 70'): lists the zone's quests for that level; give the zone too."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question is about the other side ('horde quests in the Barrens', 'Brewfest quests for horde'): lists the zone's quests for that side (give the zone too), or with holiday the holiday's quests for that side."},"for_class":{"type":"string","description":"With for_level, when the question names the other character's class ('a level 15 druid'): class quests of that class are included. Alone ('the hunter class quests'): that class's own quests around the character's level."},"in_log":{"type":"boolean","description":"Instead of quests to pick up: the quests already in the character's log, also when the log is empty (with zone: only those with a target or hand-in there), the ones ready to hand in first, then nearest next step. For 'which quests do I have', 'what quests do I have in this zone', 'which of my quests can I hand in', 'which of my quests is nearest', 'what should I finish first'."}},"required":[]}}},
@@ -68109,7 +69660,7 @@ std::string const& ToolDefinitionsJson()
 {"type":"function","function":{"name":"character_stats","description":"The asking character's own numbers as worn now: average item level, hit, crit and haste of its attacks and spells, expertise, defense, dodge, parry and block, and the durability of its gear with what a repair costs. For 'what is my item level', 'am I hit capped', 'how much crit do I have', 'what is my defense', 'do I need to repair', 'how much will my repair cost'. With caps: the hit, the expertise and the defense cap against a boss ('what is the hit cap for a death knight', 'what is the expertise cap', 'what is the defense cap for tanking'). With ratings: how much of each combat rating gives 1% at a level ('how much hit rating is 1%', 'what is 1% haste at level 80'). With server: the rules this server sets for itself ('how much does a respec cost', 'do grey recipes give skill points', 'how long does mail take').","parameters":{"type":"object","properties":{"server":{"type":"boolean","description":"true: the rules of the game that this server sets for itself, as they stand here: how many main professions at once, how often a recipe of each colour gives a skill point, what a talent reset costs, how long mail takes, which flight points are open, the rates of experience and reputation, the highest level, PvP realm or not. Leave everything else out then."},"ratings":{"type":"boolean","description":"true: how much hit, crit, haste, expertise, armor penetration, defense, dodge, parry, block and resilience rating gives 1% (one point of defense or expertise), for the asker with what its own ratings give it now."},"caps":{"type":"boolean","description":"true: the caps against a boss, worked out by the server, with the rating each takes: hit for special attacks, for two weapons and for spells, expertise for its dodge and its parry, defense from which it lands no critical strike."},"cap":{"type":"string","enum":["hit","expertise","defense"],"description":"With caps, when the question names one of them: that one opens the answer."},"for_class":{"type":"string","description":"With ratings or caps, only when the question names a class that is not the asker's ('1% hit for a paladin'): that class."},"for_level":{"type":"integer","description":"With ratings or caps, only when the question states a level that is not the asker's ('how much hit rating is 1% at 70'): that level."}},"required":[]}}},
 {"type":"function","function":{"name":"lookup_dungeon","description":"Dungeons and raids from this server's data: level range, enemy levels, entrance, and for a named one its bosses and entry requirements. Use it for 'what do I need to enter X' and 'which dungeons fit my level', and with group_check for 'can my group do X', 'what dungeon should my group run'. Give a name, a level, or both, or a zone for the ones whose entrance is there, or gear for the ones whose loot is better than what the asker wears; with none it lists every dungeon and raid. A named one comes in every version it has; for its heroic version alone add only heroics.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Dungeon, raid or battleground name, or part of it. For 'which dungeon has <a boss>', 'which wing is <a boss> in' the boss's name as the question has it: that gives the dungeon or the wing it stands in. A battleground's name gives that one battleground: its levels and the battlemasters to sign up at ('how do I queue for Isle of Conquest', 'where is the battlemaster for Eye of the Storm', 'what level is Alterac Valley for'). Wintergrasp gives who holds its keep and when the next battle is."},"battlegrounds":{"type":"boolean","description":"true for the list of all battlegrounds with the levels that can join each ('which battlegrounds can a level 30 join'). For one battleground give its name instead."},"random":{"type":"boolean","description":"true for the Dungeon Finder's random dungeons and what each pays ('what do I get for a random heroic at 80', 'reward for the daily random'): the first run of the day and each run after it, for level or the asker's own. Leave out name."},"only":{"type":"string","enum":["raids","heroics","dungeons"],"description":"Only that kind, with a level or without: raids for 'which raid first at 80', 'what raids are there', heroics for 'which heroic should I start with'. Also with name, when the question names the heroic version ('what do I need for heroic Nexus', 'item level for heroic Violet Hold', 'heroic Icecrown Citadel'): heroics, and only that version is answered."},"level":{"type":"integer","description":"The level the question names ('is Deadmines good for a 15', 'dungeons for a 30'): with name, that dungeon is judged for this level instead of the asker's; without name, only instances the Dungeon Finder allows at this level."},"zone":{"type":"string","description":"Without name, when the question asks which dungeons or raids are in or near a zone ('dungeons in the Barrens', 'is there a dungeon in Teldrassil', 'dungeon near Stonetalon'): only the instances whose entrance is in that zone, or a no when it has none."},"gear":{"type":"boolean","description":"true for 'which dungeon has gear for me', 'which dungeon should I run for gear', 'best dungeon for upgrades': the dungeons the asker can enter now, each with how many of its drops beat what it wears and the best one with who drops it and its chance, the most to gain first. Leave out name and level. Together with only it compares the heroics or the raids alone. For the loot of one dungeon use loot_table."},"group_check":{"type":"boolean","description":"Set true when the question is whether the player's group, party or bots can do the instance: adds a line per member and a verdict. Also when it asks which one the group should run, then without name. Leave it out for questions about the instance itself (requirements, bosses, levels)."},"fact":{"type":"string","enum":["entrance","level","key","bosses","item_level","size","entry"],"description":"With name, when the question asks one thing about the dungeon: entrance for 'where is the entrance to X', level for 'what level for X', 'what level do I need for X', key for 'do I need a key for X', bosses for 'who are the bosses in X', 'who is the last boss'; that fact opens the answer and the rest is left out. item_level for 'what item level for heroic X', size for 'is X 10 or 25 man', 'how many players', 'is X a raid', entry for 'can I do X yet', 'what do I need to enter X': that fact opens the answer and everything else follows. Leave it out for 'tell me about X' and questions on several things; for what it drops use loot_table with dungeon."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question names a side ('a dungeon for a level 25 horde group', 'first dungeon for alliance at 15', 'what does a horde character need for Pit of Saron'): doors in a city of that side's enemies and the entry rules are judged for that side, not the asker's."}},"required":[]}}},
 {"type":"function","function":{"name":"class_spells","description":"What the character's class trainers teach, which races can be which class and whether a race can be played at all (race, or class with races true), and which classes can use a kind of weapon or armor (can_use). Without arguments: what can be learned now, with costs, and what comes in the next few levels. With a level or range: everything taught at those levels. Use it for 'what should I train', 'what do I get at level 40'. Talents and profession recipes are not included. With known true: the spells the character HAS. With reagents true: what its own spells use up. For one spell the player names ('when do I learn Blink') use lookup_spell instead.","parameters":{"type":"object","properties":{"known":{"type":"boolean","description":"true for the character's own spell book: every spell it has, its racial ones and those it began with too, for 'what spells do I have', 'what should I put on my action bar'. Nothing else with it."},"reagents":{"type":"boolean","description":"true for what the character's own spells use up (runes, candles, seeds, an ankh), how many it carries and who sells them, for 'what reagents do I need to buy'. Nothing else with it; the reagents of one named spell are in lookup_spell."},"class":{"type":"string","description":"Another class to list, for example mage; leave out for the character's own class. Needs a level or level range, or riding."},"race":{"type":"string","description":"A race by the game's name for it, in the singular, for 'what classes can an orc be' or, with class, 'can a tauren be a paladin'; also one the game may not have, as asked ('can I make a goblin shaman'): the server says so. Nothing else is needed with it. With riding: the race the question names."},"races":{"type":"boolean","description":"With class, true for 'which races can be a rogue'."},"riding":{"type":"boolean","description":"true for the riding ranks with the level and price of each, for 'when can a level 30 get a mount', 'what level for epic riding', 'how much is flying': asked about someone else or in general. Add class and race when the question names them ('what level can a blood elf mage get a mount'): without them the rows say how the asker stands to each rank. For the asking character's own next rank use nearby with role riding trainer and fact ride."},"can_use":{"type":"string","enum":["dagger","sword","one_hand_sword","two_hand_sword","mace","one_hand_mace","two_hand_mace","axe","one_hand_axe","two_hand_axe","polearm","staff","fist_weapon","bow","gun","crossbow","thrown","wand","cloth","leather","mail","plate","shield"],"description":"A kind of weapon or armor, for 'can a mage wear mail', 'which classes use shields', 'when can a hunter use a shield'; with class for one class. sword, mace and axe take both the one-handed and the two-handed kind. Nothing else is needed with it."},"min_level":{"type":"integer","description":"First character level of the range. Give only this for a single level."},"max_level":{"type":"integer","description":"Last character level of the range."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"With class, only when the question names a side ('what does a level 40 horde mage learn', 'which portals does an alliance mage get'): the list is that side's. Without it another class is listed for the asker's own side; a few spells, a mage's portals among them, differ by side."}},"required":[]}}},
-{"type":"function","function":{"name":"flight_paths","description":"Flight points of the player's faction, closest first, each marked as known or not discovered yet, and the boats and zeppelins of the zone. Without zone: the continent the player is on. With from alone: the flights that leave a town. Use it for 'which flight paths am I missing', 'where is the flight point in X', 'can I fly to X', 'where can I fly from X', 'is there a boat to X'.","parameters":{"type":"object","properties":{"portals":{"type":"boolean","description":"true when the question is about a portal to the place ('is there a portal to X', 'where is the portal to X'): portal objects that lead there are added. For a portal into a dungeon, to is the dungeon or the portal's own name."},"transports_at":{"type":"string","description":"A port, town or zone, or the name of a line such as the Deeprun Tram, for 'which boat goes to X', 'what zeppelins leave from X', 'is there a boat to X', 'where does the tram go': every boat and zeppelin that stops there, for either side, with who can ride it. Nothing else is needed, except transports_and. Or a whole continent, for 'which boat goes to Northrend': that continent itself, never a harbour; the lines of the player's side, or of for_faction, that lead there."},"transports_and":{"type":"string","description":"With transports_at, a second place, for 'is there a boat from A to B': only the lines that stop at both."},"zone":{"type":"string","description":"A zone, or a town or other named part of one, as the player named it (the Caverns of Time, not the zone they lie in): only the flight points there, or that there is none and the nearest one. For 'is there a flight point in X'."},"to":{"type":"string","description":"A town or flight point to travel to, for example Ironforge or Booty Bay, or a dungeon or raid by its name (the way then ends at its door): returns the way there, from where the character stands when no from is given, as numbered steps, with flights over the points the character has discovered. Use it for 'how do I get to X' and 'fastest route to X', and with for_faction for 'can a horde player go into Stormwind'; for 'is there a boat from A to B' use transports_at."},"in_zone":{"type":"string","description":"Only with to, when the question says which zone that place is in ('how do I get to Tuurem in Dun Morogh': Dun Morogh): the server says whether it lies there."},"from":{"type":"string","description":"With to, whenever the question itself says where the player is or where the journey starts ('im in Orgrimmar, how do I get to X', 'from Orgrimmar to Undercity'): that town, whatever the character state says. Without to, for 'where can I fly from Southshore': the flights that leave that town."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question is about a side, not the asker. With to ('how does a horde player get to Undercity'): the side whose flights and boats to use. With zone ('where are the horde flight points in Ashenvale'): that side's flight points in the zone. Needs to, from, zone or a continent in transports_at."},"all":{"type":"boolean","description":"true: the whole list of flight points, not the first few. For 'show all', 'more', 'the rest'; repeat the earlier lookup with it."}},"required":[]}}},
+{"type":"function","function":{"name":"flight_paths","description":"Flight points of the player's faction, closest first, each marked as known or not discovered yet, and the boats and zeppelins of the zone. Without zone: the continent the player is on. With from alone: the flights that leave a town. Use it for 'which flight paths am I missing', 'where is the flight point in X', 'can I fly to X', 'where can I fly from X', 'is there a boat to X'.","parameters":{"type":"object","properties":{"portals":{"type":"boolean","description":"true when the question is about a portal to the place ('is there a portal to X', 'where is the portal to X'): portal objects that lead there are added. For a portal into a dungeon, to is the dungeon or the portal's own name. Alone, without to ('where do I find a portal', 'which portals can I use'): the portals the player can use, the nearest first, with where each leads; with from, those of that town first."},"transports_at":{"type":"string","description":"A port, town or zone, or the name of a line such as the Deeprun Tram, for 'which boat goes to X', 'what zeppelins leave from X', 'is there a boat to X', 'where does the tram go': every boat and zeppelin that stops there, for either side, with who can ride it. Nothing else is needed, except transports_and. Or a whole continent, for 'which boat goes to Northrend': that continent itself, never a harbour; the lines of the player's side, or of for_faction, that lead there."},"transports_and":{"type":"string","description":"With transports_at, a second place, for 'is there a boat from A to B': only the lines that stop at both."},"zone":{"type":"string","description":"A zone, or a town or other named part of one, as the player named it (the Caverns of Time, not the zone they lie in): only the flight points there, or that there is none and the nearest one. For 'is there a flight point in X'."},"to":{"type":"string","description":"A town or flight point to travel to, for example Ironforge or Booty Bay, or a dungeon or raid by its name (the way then ends at its door): returns the way there, from where the character stands when no from is given, as numbered steps, with flights over the points the character has discovered. Use it for 'how do I get to X' and 'fastest route to X', and with for_faction for 'can a horde player go into Stormwind'; for 'is there a boat from A to B' use transports_at."},"in_zone":{"type":"string","description":"Only with to, when the question says which zone that place is in ('how do I get to Tuurem in Dun Morogh': Dun Morogh): the server says whether it lies there."},"from":{"type":"string","description":"With to, whenever the question itself says where the player is or where the journey starts ('im in Orgrimmar, how do I get to X', 'from Orgrimmar to Undercity'): that town, whatever the character state says. Without to, for 'where can I fly from Southshore': the flights that leave that town."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only when the question is about a side, not the asker. With to ('how does a horde player get to Undercity'): the side whose flights and boats to use. With zone ('where are the horde flight points in Ashenvale'): that side's flight points in the zone. Needs to, from, zone or a continent in transports_at."},"all":{"type":"boolean","description":"true: the whole list of flight points, not the first few. For 'show all', 'more', 'the rest'; repeat the earlier lookup with it."}},"required":[]}}},
 {"type":"function","function":{"name":"reputation","description":"The character's reputation. Without a faction: every standing. With a faction: how to gain standing and what each standing unlocks. Use it for 'how do I gain rep with X', 'which quest gives the most rep with X', 'what do I get at revered'.","parameters":{"type":"object","properties":{"faction":{"type":"string","description":"Faction name or part of it, for example Timbermaw Hold."},"standing":{"type":"string","enum":["friendly","honored","revered","exalted"],"description":"Only with a faction, when the question names a standing ('what do I get at revered', 'which quests open at honored'): only the items and the quests of that standing."},"group":{"type":"string","description":"Without a faction, for a question about a group of factions: every standing under that heading of the game's reputation list. Alliance or Horde (the cities of that side), Alliance Forces or Horde Forces (the battlegrounds), Steamwheedle Cartel, Shattrath City, Classic, The Burning Crusade, Wrath of the Lich King."},"unlocks":{"type":"string","enum":["mount","pet","tabard","recipe"],"description":"Without a faction, for a question about which reputations give a kind of goods ('what reputations unlock a mount'): each standing that unlocks one, whether the character has it, the goods, who sells them and the price."},"all":{"type":"boolean","description":"true: the whole list, not the first few (without a faction: every standing). For 'show all', 'more', 'the rest'; repeat the earlier lookup with it."}},"required":[]}}},
 {"type":"function","function":{"name":"find_enchants","description":"The permanent enchantments for the gear the character wears, piece by piece: what is on each piece now and which enchant that fits it scores highest for the character's class and spec, with what it gives, and the gem sockets that hold no gem. Worn enchants and gems are not in the character state: use this for 'what enchantments should I get', 'is my gear enchanted', 'which enchants am I missing', 'do I have empty sockets'. With slot: that one piece and every enchant that fits it, highest score first, each with who makes it (profession and skill) or the item that applies it; for 'what can I enchant my chest with', 'which weapon enchant for me'. For ONE named enchant (what skill it needs, what it takes, who teaches it) use profession_info with its name. With for_class or for_level, for a class or level the question names ('what enchants should a rogue get at 80', 'best weapon enchant for a warrior'): the enchant that scores highest on each piece of gear that class uses at that level, spec by spec, never the asker's own gear.","parameters":{"type":"object","properties":{"slot":{"type":"string","description":"Only the piece worn in this equipment slot, with every enchant that fits it; with for_class or for_level the highest one for that slot."},"for_class":{"type":"string","description":"Only when the question is about a class that is not the asker's ('what enchants should a rogue get'): the enchants are judged for that class."},"for_level":{"type":"integer","description":"Only when the question states a level that is not the character's present one ('for a rogue at 80'): judged for that level."},"for_faction":{"type":"string","enum":["alliance","horde"],"description":"Only with for_class or for_level, when the question states a side ('for a horde rogue')."}},"required":[]}}},
 {"type":"function","function":{"name":"gathering_spots","description":"Herb and ore nodes, the fishing level and the schools of fish of a zone, compared with the character's skills, or with the skill level the question names (skill). Without zone: where the player is. With best_zone: which zones are best to gather in for the character. Use it for 'where can I mine tin', 'what herbs grow here', 'can I fish here', 'best zone for herbs for me'. For one kind of node across the world use lookup_object with its name.","parameters":{"type":"object","properties":{"zone":{"type":"string","description":"English zone name."},"kind":{"type":"string","enum":["herbs","ore","fishing","skins"],"description":"Only this kind; leave out for herbs and ore together. Fish are given only with fishing; skins (creatures to skin) goes with best_zone."},"best_zone":{"type":"boolean","description":"true, without zone, when the question asks which zone is best to gather in or where the character should go for it ('best zone for herbs for me', 'where should I go mining', 'best place to skin at my level'): the zones of its land that fit its skill and level, and the trainer when it lacks the skill. Not for 'here', nor for one named herb or ore."},"skill":{"type":"integer","description":"The skill level the question names ('can I fish in Azshara with 150 fishing', 'what can I mine at 175 in Badlands'): the zone is judged for that level instead of the asker's own skill. Give herbs, ore or fishing with it: the one the skill is for."}},"required":[]}}},
@@ -69809,12 +71360,274 @@ std::string FeatTold(Player* player, Feat const& feat, std::string const& lead =
         : std::string("What is left of it")) + (zone ? ", all in " + AreaName(zone) : std::string()) + ":\n" + rows;
 }
 
+// The object of a type (a barber's chair, a guild vault) to send the character to: the nearest on its land, else one in
+// a place of its own side; none in a town of the other side or where all is far above its level. 0 for none.
+uint32 NearestOfType(Player* player, uint32 type)
+{
+    uint32 const own = player->GetTeamId() == TEAM_ALLIANCE ? AREATEAM_ALLY : AREATEAM_HORDE;
+    uint32 best = 0;
+    std::tuple<float, bool, uint32> nearest;
+    for (auto const& [id, object] : *sObjectMgr->GetGameObjectTemplates())
+    {
+        float distance = 0.0f;
+        SpawnPoint const* const point = object.type == type ? RowSpawn(ObjectSpawns(), id, distance) : nullptr;
+        if (!point || ZoneFarAboveLevel(point->Zone(), player->GetLevel())
+            || InTheirTown(player, point->Map, point->X, point->Y, point->Z))
+            continue;
+
+        AreaTableEntry const* const zone = sAreaTableStore.LookupEntry(point->Zone());
+        if (std::tuple<float, bool, uint32> const way(distance, !zone || zone->team != own, id); !best || way < nearest)
+        {
+            best = id;
+            nearest = way;
+        }
+    }
+
+    return best;
+}
+
+std::string ObjectInPlace(uint32 object)
+{
+    RowPlace const place = ObjectPlace(object);
+    std::string const where = PlaceWords(place.Way, place.Where);
+    return Acore::StringFormat("[[object:{}]]", object) + (place.Way.empty() ? std::string() : " " + place.Way)
+        + (where.empty() ? std::string() : (place.Way.empty() ? " in " : "in ") + where);
+}
+
+// The one of some things that is nearest to the character: a vendor that sells it for gold the character has, and the
+// item; zeros where nobody does.
+std::pair<uint32, uint32> BoughtNearest(Player* player, std::vector<uint32> const& items)
+{
+    std::pair<uint32, uint32> best;
+    std::tuple<float, uint32> nearest;
+    for (uint32 const id : items)
+    {
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+        auto const sellers = VendorsByItem().find(id);
+        if (!proto || sellers == VendorsByItem().end() || proto->BuyPrice <= 0
+            || !player->HasEnoughMoney(proto->BuyPrice) || player->CanUseItem(proto) != EQUIP_ERR_OK
+            || !StandingLacks(player, *proto).first.empty())
+            continue;
+
+        for (uint32 const vendor : sellers->second)
+            if (std::tuple<float, uint32> const way(CreatureDistance(vendor), proto->BuyPrice);
+                (!best.first || way < nearest) && VendorServes(player, vendor, id) && !SpecialCost(vendor, id)
+                && !NpcBarOf(vendor, player).Barred() && !InEnemyCapital(player, vendor)
+                && !NpcFarAboveLevel(vendor, player->GetLevel()))
+            {
+                best = { vendor, id };
+                nearest = way;
+            }
+    }
+
+    return best;
+}
+
+// What does a part of an achievement in one go, for the character as it is now.
+struct QuickWay
+{
+    std::string Do;   // "buy [Cat Carrier] from [Donni Anthania] in Elwynn Forest for 40s"; empty: nothing does
+    std::string Land; // the land that lies on, when it is another than the character's
+    float       Distance = 0.0f;
+};
+
+QuickWay QuickWayFor(Player* player, FeatPart const& part)
+{
+    AchievementCriteriaEntry const& entry = *part.Entry;
+    uint32 const asset = entry.raw.field3;
+    // (What the core asks beside it, a time or a place, is more than this can tell.)
+    if (part.Done() || entry.timeLimit || entry.additionalRequirements[0].additionalRequirement_type
+        || sAchievementMgr->GetCriteriaDataSet(&entry))
+        return {};
+
+    // One errand brings one pet, one mount, one place: with more of them missing it does not finish the part.
+    if (part.Asks - part.Have != 1 && entry.requiredType != ACHIEVEMENT_CRITERIA_TYPE_LEARN_SKILL_LEVEL
+        && entry.requiredType != ACHIEVEMENT_CRITERIA_TYPE_BUY_BANK_SLOT)
+        return {};
+
+    auto const landOf = [player](SpawnPoint const* point)
+    {
+        return !point || OnPlayersLand(player, point->Map, point->X, point->Y) ? std::string()
+            : LandName(point->Map, point->X, point->Y);
+    };
+    auto const at = [&landOf](uint32 npc, std::string const& what)
+    {
+        float distance = 0.0f;
+        std::string const land = landOf(RowSpawn(CreatureSpawns(), npc, distance));
+        return QuickWay{ what, land, distance };
+    };
+    auto const bought = [&](std::vector<uint32> const& items) -> QuickWay
+    {
+        auto const [vendor, item] = BoughtNearest(player, items);
+        return !vendor ? QuickWay() : at(vendor, Acore::StringFormat("buy [[item:{}]] from {} for {}", item,
+            NpcInPlace(vendor), PricePhrase(vendor, *sObjectMgr->GetItemTemplate(item))));
+    };
+    switch (entry.requiredType)
+    {
+        case ACHIEVEMENT_CRITERIA_TYPE_EXPLORE_AREA:
+        {
+            SpawnPoint point;
+            AreaTableEntry const* const area = PartArea(entry);
+            if (!area || WithinReachFrom(AreaLevel(*area)) > player->GetLevel() || !AreaPoint(*area, point))
+                return {};
+
+            uint32 sheet = area->zone ? area->zone : area->ID;
+            SurroundingZone(point.Map, point.X, point.Y, sheet);
+            std::string const land = landOf(&point);
+            return { "walk into " + LabelledPlace(sheet, point.X, point.Y, AreaName(area->ID))
+                + (area->zone ? " in " + AreaName(area->zone) : std::string()), land,
+                land.empty() ? player->GetDistance(point.X, point.Y, point.Z) : RowPlace().Distance };
+        }
+        case ACHIEVEMENT_CRITERIA_TYPE_VISIT_BARBER_SHOP:
+        {
+            float distance = 0.0f;
+            uint32 const chair = NearestOfType(player, GAMEOBJECT_TYPE_BARBER_CHAIR);
+            if (!chair)
+                return {};
+
+            SpawnPoint const* const point = RowSpawn(ObjectSpawns(), chair, distance);
+            return { "have your hair cut in a " + ObjectInPlace(chair), landOf(point), distance };
+        }
+        case ACHIEVEMENT_CRITERIA_TYPE_LEARN_SKILLLINE_SPELLS:
+        {
+            // The pets and the mounts that vendors have, by the skill their spells belong to.
+            static std::map<uint32, std::vector<uint32>> sold;
+            auto const [found, fresh] = sold.try_emplace(asset);
+            if (fresh)
+                for (auto const& [id, vendors] : VendorsByItem())
+                    if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(id);
+                        proto && CollectedSpell(*proto, asset))
+                        found->second.push_back(id);
+
+            std::vector<uint32> lacked;
+            for (uint32 const id : found->second)
+                if (ItemTemplate const& proto = *sObjectMgr->GetItemTemplate(id);
+                    !player->HasSpell(CollectedSpell(proto, asset)))
+                {
+                    if (player->HasItemCount(id) && player->CanUseItem(&proto) == EQUIP_ERR_OK)
+                        return { Acore::StringFormat("use [[item:{}]], which is in your bags", id), {} };
+
+                    lacked.push_back(id);
+                }
+
+            return bought(lacked);
+        }
+        case ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM:
+            if (player->HasItemCount(asset) && player->CanUseItem(sObjectMgr->GetItemTemplate(asset)) == EQUIP_ERR_OK)
+                return { Acore::StringFormat("put on [[item:{}]], which you have with you", asset), {} };
+
+            return bought({ asset });
+        case ACHIEVEMENT_CRITERIA_TYPE_OWN_ITEM:
+            return bought({ asset });
+        case ACHIEVEMENT_CRITERIA_TYPE_LEARN_SKILL_LEVEL:
+        {
+            // The next rank of a profession, where its trainers teach it to the character now.
+            auto const ranks = ProfessionRanks().find(asset);
+            uint32 const step = player->GetPureMaxSkillValue(asset) / 75 + 1;
+            if (!player->HasSkill(asset) || ranks == ProfessionRanks().end() || part.Asks != step * 75)
+                return {};
+
+            auto const next = ranks->second.find(step);
+            uint32 const npc = next == ranks->second.end() || next->second.Skill > player->GetBaseSkillValue(asset)
+                || next->second.Level > player->GetLevel() || next->second.Cost > player->GetMoney()
+                ? 0 : RecipeTrainer(next->second.Spell);
+            return !npc ? QuickWay() : at(npc, Acore::StringFormat("learn [[spell:{}]] from {}{}", next->second.Spell,
+                NpcInPlace(npc), next->second.Cost ? " for " + Coins(next->second.Cost) : std::string()));
+        }
+        case ACHIEVEMENT_CRITERIA_TYPE_BUY_BANK_SLOT:
+        {
+            uint32 cost = 0;
+            uint32 const held = player->GetBankBagSlotCount();
+            for (uint32 slot = held + 1; slot <= part.Asks; ++slot)
+                if (BankBagSlotPricesEntry const* price = sBankBagSlotPricesStore.LookupEntry(slot))
+                    cost += price->price;
+
+            uint32 banker = 0;
+            float nearest = 0.0f;
+            for (auto const& [id, points] : CreatureSpawns())
+                if (CreatureTemplate const* creature = sObjectMgr->GetCreatureTemplate(id);
+                    creature && (creature->npcflag & UNIT_NPC_FLAG_BANKER) && !NpcBarOf(id, player, "serve").Barred()
+                    && !InEnemyCapital(player, id) && !NpcFarAboveLevel(id, player->GetLevel()))
+                    if (float const way = CreatureDistance(id); !banker || way < nearest)
+                    {
+                        banker = id;
+                        nearest = way;
+                    }
+
+            return !banker || held >= part.Asks || cost > player->GetMoney() ? QuickWay()
+                : at(banker, Acore::StringFormat("buy the {} you lack for {} from {}", part.Asks - held == 1
+                      ? std::string("one bank slot") : Acore::StringFormat("{} bank slots", part.Asks - held),
+                      Coins(cost), NpcInPlace(banker)));
+        }
+        default:
+            return {};
+    }
+}
+
+// An achievement that one or two errands finish now, as a sentence that says them: a pet to buy, a haircut, two places
+// still to see. Empty for any other. `away`: on another land than the character's.
+std::string QuickErrands(Player* player, Feat const& feat, bool& away)
+{
+    constexpr std::size_t MaxErrands = 2;
+    std::size_t const done = std::count_if(feat.Parts.begin(), feat.Parts.end(),
+        [](FeatPart const& part) { return part.Done(); });
+    std::size_t const wanted = PartsWanted(*feat.Entry);
+    if (wanted <= done || wanted - done > MaxErrands || (feat.Entry->flags & ACHIEVEMENT_FLAG_SUMM))
+        return {};
+
+    std::vector<QuickWay> ways;
+    for (FeatPart const& part : feat.Parts)
+        if (QuickWay way = QuickWayFor(player, part); !way.Do.empty())
+            ways.push_back(std::move(way));
+
+    if (ways.size() < wanted - done)
+        return {};
+
+    // (What is carried is at no distance, what lies on another land behind everything else.)
+    std::stable_sort(ways.begin(), ways.end(),
+        [](QuickWay const& a, QuickWay const& b) { return a.Distance < b.Distance; });
+    ways.resize(wanted - done);
+    std::vector<std::string> errands;
+    for (QuickWay const& way : ways)
+        errands.push_back(way.Do);
+
+    away = !ways.back().Land.empty();
+    return Acore::StringFormat(" {} finish{} it: {}{}.", ways.size() == 1 ? "One errand" : "Two errands",
+        ways.size() == 1 ? "es" : "", Enumerated(errands, " and "),
+        !away ? std::string() : Acore::StringFormat(" ({})",
+            Warn("on " + ways.back().Land + ", and you are on another land")));
+}
+
+// The land the places of an exploring achievement lie on, when it is another than the character's; `here`: they are in
+// the zone it stands in. Empty for any other achievement.
+std::string LandToExplore(Player* player, Feat const& feat, bool& here)
+{
+    AreaTableEntry const* const area = feat.Parts.empty() ? nullptr : PartArea(*feat.Parts.front().Entry);
+    uint32 const zone = !area ? 0 : area->zone ? area->zone : area->ID;
+    here = zone && zone == player->GetZoneId();
+    if (!zone || here)
+        return {};
+
+    float x = 50.0f, y = 50.0f;
+    ZoneToMap(x, y, zone);
+    return OnPlayersLand(player, area->mapid, x, y) ? std::string() : LandName(area->mapid, x, y);
+}
+
 // How many achievements the character has and what they are worth, which came last and which are nearest to done.
 std::string FeatsTold(Player* player)
 {
     uint32 earned = 0, points = 0, all = 0, worth = 0, pointless = 0;
-    std::vector<std::pair<float, Feat>> open; // with what is left to do
+    // With what it is put in order by: whether it takes more than an errand or two, lies on another land, is not about
+    // the zone the character stands in, and what is left to do; and with the sentence that says so.
+    struct Open
+    {
+        std::tuple<bool, bool, bool, float> Order;
+        Feat                                Of;
+        std::string                         Said;
+    };
+    std::vector<Open> open;
     std::vector<std::pair<time_t, AchievementEntry const*>> latest;
+    FeatWaits waits;
     CompletedAchievementMap const& completed = player->GetAchievementMgr()->GetCompletedAchievements();
     for (uint32 i = 0; i < sAchievementStore.GetNumRows(); ++i)
     {
@@ -69838,20 +71651,44 @@ std::string FeatsTold(Player* player)
             latest.emplace_back(-has->second.date, entry);
         }
         else if (before == Feats().Before.end() || !before->second || player->HasAchieved(before->second))
-            if (Feat feat = FeatOf(player, *entry); feat.Share > 0.0f)
-            {
-                float const left = FeatLeft(player, feat);
-                open.emplace_back(left, std::move(feat));
-            }
+        {
+            Feat feat = FeatOf(player, *entry);
+            bool here = false, away = false;
+            std::string said = LevelFor(*entry).Asked > player->GetLevel() ? std::string()
+                : QuickErrands(player, feat, away);
+            // (A holiday's only while it lasts.)
+            if (uint16 const event = said.empty() ? uint16(0) : FeatEvent(*entry);
+                event && !sGameEventMgr->IsActiveEvent(event))
+                said.clear();
+
+            bool const quick = !said.empty();
+            std::string const land = quick ? std::string() : LandToExplore(player, feat, here);
+            if (!quick && feat.Share <= 0.0f && !here)
+                continue;
+
+            if (!quick)
+                said = PartsLeft(feat) + (here ? " It is the zone you are in." : land.empty() ? std::string()
+                    : Acore::StringFormat(" That is on {}, and you are on another land.", land));
+
+            float const left = FeatLeft(player, feat);
+            open.push_back({ { !quick, away || !land.empty(), !here, left }, std::move(feat), std::move(said) });
+        }
     }
 
-    std::stable_sort(open.begin(), open.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+    std::stable_sort(open.begin(), open.end(), [](Open const& a, Open const& b) { return a.Order < b.Order; });
     std::stable_sort(latest.begin(), latest.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
-    FeatWaits waits;
+    // (Of the errands a few, so that those begun long ago have a place too.)
+    constexpr std::size_t MaxErrandsListed = 4;
     std::vector<std::string> nearest, last;
-    for (auto const& [left, feat] : open)
-        if (nearest.size() <= ListCap(6) && FeatInReach(player, *feat.Entry, waits) && FeatShut(*feat.Entry).empty())
-            nearest.push_back(FeatRow(player, feat) + PartsLeft(feat));
+    std::size_t errands = 0;
+    for (auto const& [order, feat, said] : open)
+        if (bool const quick = !std::get<0>(order); nearest.size() <= ListCap(6)
+            && (quick ? errands < ListCap(MaxErrandsListed) : FeatInReach(player, *feat.Entry, waits))
+            && FeatShut(*feat.Entry).empty())
+        {
+            nearest.push_back(FeatRow(player, feat) + said);
+            errands += quick ? 1 : 0;
+        }
 
     for (std::size_t i = 0; i < std::min(latest.size(), ListCap(3)); ++i)
         last.push_back(FeatName(*latest[i].second));
@@ -69861,9 +71698,14 @@ std::string FeatsTold(Player* player)
             : Acore::StringFormat(" (and {} more that give{} no points)", pointless, pointless == 1 ? "s" : ""),
         all, worth, last.empty() ? std::string()
             : Acore::StringFormat(" The latest {} {}.", last.size() == 1 ? "is" : "are", Enumerated(last, " and ")),
-        nearest.empty() ? std::string() : " The nearest to done, with the least left to do, is " + nearest.front()));
+        nearest.empty() ? std::string() : (errands ? " The quickest to get now: "
+            : " The nearest to done, with the least left to do, is ") + nearest.front()));
     if (nearest.size() > 1)
-        out += "The next nearest to done that the character's level allows, the least left to do first:\n";
+        out += errands > 1
+            ? Acore::StringFormat("The next: {} more that an errand or two finish{}, then those with the least left "
+                  "to do, on the character's own land before another:\n", errands - 1, errands == 2 ? "es" : "")
+            : "The next nearest to done that the character's level allows, on its own land before another, the least "
+              "left to do first:\n";
 
     for (std::size_t i = 1; i < nearest.size(); ++i)
         out += FeatEntry(nearest[i]);
@@ -70208,7 +72050,7 @@ bool CompactOn(std::string_view tool)
     return chosen.find("," + std::string(tool) + ",") != std::string::npos;
 }
 
-constexpr char const* MeDefinition = R"JSON({"type":"function","function":{"name":"me","description":"About the asking character itself, one topic for each call. bags: what it carries (location, name). sell: what in its bags is not needed and can go to a vendor, judged by the server; for 'what should I sell', 'what can I throw away'. upgrades: the best obtainable upgrade for every gear slot at once and whether its gear is ok for its level; for 'what should I upgrade', 'is my gear ok', never one search per slot. With slot, that one slot: what is worn there and the pieces that beat it; for 'is my chest ok', 'are my rings good'. stats: its own average item level, hit, crit and haste of attacks and spells, expertise, defense and dodge, and its gear's durability with what a repair costs; for 'what is my item level', 'am I hit capped', 'how much crit do I have', 'do I need to repair'. ratings: how much of each combat rating gives 1% at its level (one point of defense or expertise), with what its own ratings give it now; with for_class and for_level for a class or level the question names; for 'how much hit rating is 1%', 'what is 1% haste at level 80'. caps: the hit, the expertise and the defense cap against a boss, with the rating each takes for its class and level or for for_class and for_level; for 'what is the hit cap for a death knight', 'what is the expertise cap', 'what is the defense cap for tanking'. server: the rules of the game that this server sets for itself, as they stand here: how many main professions at once, how often a grey, green or yellow recipe gives a skill point, what a talent reset costs, how long mail takes, which flight points are open, the rates of experience and reputation, the highest level, PvP realm or not; for 'how much does a respec cost', 'can I learn a third profession', 'do grey recipes give skill points', 'how long does mail take', 'what are the rates here', never from memory. talents: its trees, unspent points and the next picks of this server's build for its spec, or the builds that fit when there are several (build then gives one in full); for 'which talents should I take' asked about the ASKING character. For a class or level the question names ('best spec for a rogue', 'what talents should a level 40 rogue take') add for_class and for_level: this server's premade builds for it, never the asker's own picks. With second_spec true: the price, level and nearest trainer of dual talent specialization. spells: every spell it has, as in its spell book, its racial ones and those it began with too; for 'what spells do I have', 'what should I put on my action bar' (what it can learn is find with kind spells). reagents: what its own spells use up, how many it carries and who sells them; for 'what reagents do I need to buy'. reputation: every standing, or with faction how to gain standing there and what each standing unlocks; with group the standings of a group (the cities); with unlocks which reputations give a mount, a pet, a tabard or a recipe. party: the other group members, bots included (member, detail). professions: its professions and what it can craft. achievements: how many it has and their points, the latest, and those nearest to done; with name that one achievement: what it asks, its parts with the character's own progress, what is left and where, what it gives; for 'how many achievements do I have', 'which achievement am I close to', 'how do I get World Explorer', never from memory. titles: the titles it has, the one it wears, and those its level can have with the achievement or quest that gives each and how far it is; with name that one title; for 'what titles can I get', 'how do I become the Explorer', never from memory. Equipped gear, quests and position are already in the character state.","parameters":{"type":"object","properties":{"about":{"type":"string","enum":["bags","sell","upgrades","stats","ratings","caps","server","talents","spells","reagents","reputation","party","professions","achievements","titles"],"description":"The topic."},"location":{"type":"string","enum":["bags","bank","all"],"description":"With bags: which storage to list."},"name":{"type":"string","description":"With bags: only items whose name contains this text. With achievements or titles: the one the question names, as the player wrote it."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic"],"description":"With upgrades, when the question is about one gear slot ('is my chest ok', 'are my rings good', 'a better weapon for me'): only that slot. finger is both rings, trinket both trinkets."},"auction":{"type":"boolean","description":"With upgrades, true when the auction house is named ('what is worth buying at the auction house', 'any upgrades on the AH'): only what is for sale there now, the best piece for each slot within half of its money, with the buyout."},"faction":{"type":"string","description":"With reputation: faction name or part of it, for example Timbermaw Hold."},"standing":{"type":"string","enum":["friendly","honored","revered","exalted"],"description":"With reputation and a faction, when the question names a standing ('what do I get at revered', 'which quests open at honored'): only the items and the quests of that standing."},"group":{"type":"string","description":"With reputation and no faction, for a question about a group of factions: every standing under that heading of the game's reputation list. Alliance or Horde (the cities of that side), Alliance Forces or Horde Forces (the battlegrounds), Steamwheedle Cartel, Shattrath City, Classic, The Burning Crusade, Wrath of the Lich King."},"unlocks":{"type":"string","enum":["mount","pet","tabard","recipe"],"description":"With reputation and no faction, for a question about which reputations give a kind of goods ('what reputations unlock a mount'): each standing that unlocks one, whether the character has it, the goods, who sells them and the price."},"for_class":{"type":"string","description":"With talents, only when the question is about a class, not about the asker's own talents ('best spec for a rogue', 'what talents should a level 40 rogue take'): that class. The answer is then this server's premade builds for it. With ratings or caps: the class the question names."},"for_level":{"type":"integer","description":"With talents, only when the question states a level ('for a level 40 rogue', 'what should I have at 60'): the builds are those made for that level or the next one above it. With ratings or caps: the level the question states."},"cap":{"type":"string","enum":["hit","expertise","defense"],"description":"With caps, when the question names one of them: that one opens the answer."},"second_spec":{"type":"boolean","description":"With talents, true for a question about dual talent specialization itself: its price, from which level, whether the character can buy it or has it, and the nearest trainer that sells it ('how much is dual spec', 'can I get dual talents', 'where do I buy dual specialization'). Leave everything else out then."},"build":{"type":"string","description":"With talents: the name of one of this server's premade builds, exactly as a talents result names it: all its picks for the asking character. With for_class or for_level: the name of one premade build of that class, or part of it ('combat', 'frost pve'): that build alone, with its talents tree by tree."},"member":{"type":"string","description":"With party: only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"With party: gear also lists what each member wears, bags what each carries."},"all":{"type":"boolean","description":"true: the whole list, not the first few (every standing with reputation, every slot with upgrades). For 'show all', 'more', 'the rest'; repeat the earlier call with it."}},"required":["about"]}}})JSON";
+constexpr char const* MeDefinition = R"JSON({"type":"function","function":{"name":"me","description":"About the asking character itself, one topic for each call. bags: what it carries (location, name). sell: what in its bags is not needed and can go to a vendor, judged by the server; for 'what should I sell', 'what can I throw away'. upgrades: the best obtainable upgrade for every gear slot at once and whether its gear is ok for its level; for 'what should I upgrade', 'is my gear ok', never one search per slot. With slot, that one slot: what is worn there and the pieces that beat it; for 'is my chest ok', 'are my rings good'. stats: its own average item level, hit, crit and haste of attacks and spells, expertise, defense and dodge, and its gear's durability with what a repair costs; for 'what is my item level', 'am I hit capped', 'how much crit do I have', 'do I need to repair'. ratings: how much of each combat rating gives 1% at its level (one point of defense or expertise), with what its own ratings give it now; with for_class and for_level for a class or level the question names; for 'how much hit rating is 1%', 'what is 1% haste at level 80'. caps: the hit, the expertise and the defense cap against a boss, with the rating each takes for its class and level or for for_class and for_level; for 'what is the hit cap for a death knight', 'what is the expertise cap', 'what is the defense cap for tanking'. server: the rules of the game that this server sets for itself, as they stand here: how many main professions at once, how often a grey, green or yellow recipe gives a skill point, what a talent reset costs, how long mail takes, which flight points are open, the rates of experience and reputation, the highest level, PvP realm or not; for 'how much does a respec cost', 'can I learn a third profession', 'do grey recipes give skill points', 'how long does mail take', 'what are the rates here', never from memory. talents: its trees, unspent points and the next picks of this server's build for its spec, or the builds that fit when there are several (build then gives one in full); for 'which talents should I take' asked about the ASKING character. For a class or level the question names ('best spec for a rogue', 'what talents should a level 40 rogue take') add for_class and for_level: this server's premade builds for it, never the asker's own picks. With second_spec true: the price, level and nearest trainer of dual talent specialization. spells: every spell it has, as in its spell book, its racial ones and those it began with too; for 'what spells do I have', 'what should I put on my action bar' (what it can learn is find with kind spells). reagents: what its own spells use up, how many it carries and who sells them; for 'what reagents do I need to buy'. reputation: every standing, or with faction how to gain standing there and what each standing unlocks; with group the standings of a group (the cities); with unlocks which reputations give a mount, a pet, a tabard or a recipe. party: the other group members, bots included (member, detail). professions: its professions and what it can craft. achievements: how many it has and their points, the latest, and those nearest to done; with name that one achievement: what it asks, its parts with the character's own progress, what is left and where, what it gives; for 'how many achievements do I have', 'which achievement am I close to', 'how do I get World Explorer', never from memory. titles: the titles it has, the one it wears, and those its level can have with the achievement or quest that gives each and how far it is; with name that one title; for 'what titles can I get', 'how do I become the Explorer', never from memory. Equipped gear, quests and position are already in the character state.","parameters":{"type":"object","properties":{"about":{"type":"string","enum":["bags","sell","upgrades","stats","ratings","caps","server","talents","spells","reagents","reputation","party","professions","achievements","titles"],"description":"The topic."},"location":{"type":"string","enum":["bags","bank","all","guild_bank"],"description":"With bags: which storage to list. guild_bank: the bank of its guild, whether there is one, what lies in it and where such things come from."},"name":{"type":"string","description":"With bags: only items whose name contains this text. With achievements or titles: the one the question names, as the player wrote it."},"slot":{"type":"string","enum":["head","neck","shoulder","back","chest","wrist","hands","waist","legs","feet","finger","trinket","one_hand","main_hand","off_hand","two_hand","held_in_off_hand","ranged","thrown","relic"],"description":"With upgrades, when the question is about one gear slot ('is my chest ok', 'are my rings good', 'a better weapon for me'): only that slot. finger is both rings, trinket both trinkets."},"auction":{"type":"boolean","description":"With upgrades, true when the auction house is named ('what is worth buying at the auction house', 'any upgrades on the AH'): only what is for sale there now, the best piece for each slot within half of its money, with the buyout."},"faction":{"type":"string","description":"With reputation: faction name or part of it, for example Timbermaw Hold."},"standing":{"type":"string","enum":["friendly","honored","revered","exalted"],"description":"With reputation and a faction, when the question names a standing ('what do I get at revered', 'which quests open at honored'): only the items and the quests of that standing."},"group":{"type":"string","description":"With reputation and no faction, for a question about a group of factions: every standing under that heading of the game's reputation list. Alliance or Horde (the cities of that side), Alliance Forces or Horde Forces (the battlegrounds), Steamwheedle Cartel, Shattrath City, Classic, The Burning Crusade, Wrath of the Lich King."},"unlocks":{"type":"string","enum":["mount","pet","tabard","recipe"],"description":"With reputation and no faction, for a question about which reputations give a kind of goods ('what reputations unlock a mount'): each standing that unlocks one, whether the character has it, the goods, who sells them and the price."},"for_class":{"type":"string","description":"With talents, only when the question is about a class, not about the asker's own talents ('best spec for a rogue', 'what talents should a level 40 rogue take'): that class. The answer is then this server's premade builds for it. With ratings or caps: the class the question names."},"for_level":{"type":"integer","description":"With talents, only when the question states a level ('for a level 40 rogue', 'what should I have at 60'): the builds are those made for that level or the next one above it. With ratings or caps: the level the question states."},"cap":{"type":"string","enum":["hit","expertise","defense"],"description":"With caps, when the question names one of them: that one opens the answer."},"second_spec":{"type":"boolean","description":"With talents, true for a question about dual talent specialization itself: its price, from which level, whether the character can buy it or has it, and the nearest trainer that sells it ('how much is dual spec', 'can I get dual talents', 'where do I buy dual specialization'). Leave everything else out then."},"build":{"type":"string","description":"With talents: the name of one of this server's premade builds, exactly as a talents result names it: all its picks for the asking character. With for_class or for_level: the name of one premade build of that class, or part of it ('combat', 'frost pve'): that build alone, with its talents tree by tree."},"member":{"type":"string","description":"With party: only this member, by name."},"detail":{"type":"string","enum":["summary","gear","bags"],"description":"With party: gear also lists what each member wears, bags what each carries."},"all":{"type":"boolean","description":"true: the whole list, not the first few (every standing with reputation, every slot with upgrades). For 'show all', 'more', 'the rest'; repeat the earlier call with it."}},"required":["about"]}}})JSON";
 
 // find and explain: one tool with the kind of thing as its first argument stands in for several
 // lookups. Each kind is one of those lookups; its arguments keep their names, except the gathering
@@ -70310,9 +72152,9 @@ std::string MergedKey(std::string_view lookup, std::string const& key)
 // takes, laid over the full ones by the lookup's own name. A merged tool takes "intro" in place of its Intro. Only
 // descriptions are replaced: names, types and enums stay those of the full definitions, which check every call.
 constexpr char const* ShortDefinitionsJson = R"JSON({
-"list_inventory":{"description":"Items in the player's bags and/or bank, with counts; with sell, what in the bags can go to a vendor. Equipped gear is in the character state.","arguments":{"location":"Which storage to list.","name":"Only items whose name contains this text.","sell":"Only what the server judges safe to sell; never judge that yourself from prices."}},
+"list_inventory":{"description":"Items in the player's bags and/or bank, with counts; with sell, what in the bags can go to a vendor. Equipped gear is in the character state.","arguments":{"location":"Which storage to list; guild_bank is the bank of its guild.","name":"Only items whose name contains this text.","sell":"Only what the server judges safe to sell; never judge that yourself from prices."}},
 "lookup_item":{"description":"One item by name or id: what it does and where it is used, what it holds when opened, what it is used for (recipes, quests, what it buys as a token), what disenchanting, prospecting or milling gives, and for gear whether it is an upgrade, scored by the server; never judge stats yourself. With auction: its auction house price now.","arguments":{"query":"Item id (as in item:123, best) or name as the player wrote it, never corrected, or part of it; up to 6 separated by semicolons. An id behind a name in the question (a pasted link) is the one meant: give it, as in item:2139, not the name.","auction":"true: only what is listed on the auction house now, with the lowest buyout and an auctioneer.","for_class":"Only when the question names a class that is not the asker's: judged for that class.","for_level":"Only when the question states a level that is not the asker's: judged for that level.","for_faction":"Only when the question is about a side, not the asker: judged for that side.","fact":"When the question asks one thing, it opens the answer: stats (is it any good, its item level), usable (can I wear it, who can use it), sell_price, seller (who sells it, what it costs), afford (can I pay for it, how much am I short), source (also its drop chance), made_from (how, by which profession, at what skill), used_in (what it makes or buys), disenchant (or prospect, mill)."}},
-"find_items":{"description":"Items of a kind, best first. Filters combine; give at least one of category, slot, type or holiday. For an item whose name you know use lookup_item.","arguments":{"category":"Broad item category (food, drink: what vendors sell to eat or drink, the best for the level first; buff_food: food that gives stats for some minutes, the best for the class and spec first; companion, mount: the companion pets or mounts it can get and lacks, with who sells them nearby).","slot":"Equipment slot (one_hand, main_hand and off_hand are separate; a shield is off_hand with type shield).","type":"Armor material or weapon type.","stat":"Only items that give this stat (a gem: what it gives in a socket).","speed":"Weapons by attack speed, with type when the question names a kind (a faster dagger): with usable_by_player those faster or slower than the one worn, the best first; without, the fastest or slowest of all first. Needs no category.","gem_color":"Gems that fit a socket of this colour (an orange gem fits red and yellow, a prismatic one all but meta). Needs no category.","glyph_type":"Only glyphs of this kind. Needs no category.","name":"Only items whose name contains all of these words.","holiday":"A holiday or world event's name alone ('toy' of 'winter veil toys' goes in name): what its vendors sell, its quests give and its gifts hold. Needs no category.","set":"An item set's name without 'the' or 'set': its pieces and where each comes from. Nothing else is needed.","currency":"What honor or arena points buy. Nothing else is needed.","min_quality":"Lowest quality to include.","min_level":"Lowest level requirement to include.","max_level":"Highest level requirement to include; the player's level by default with usable_by_player.","usable_by_player":"Only items this character can use.","upgrades":"true alone: the best obtainable upgrade for every gear slot, never one search per slot; with slot, that one slot with the piece worn there.","auction":"With upgrades, true when the auction house is named: only what is for sale there now, within half of its money.","for_class":"Only when the question names a class that is not the asker's: judged for that class.","for_level":"A level the question names that is not the character's present one ('at 21', 'im 11'): judged for that level.","for_faction":"Only with for_class, for_level or currency: a side the question names."}},
+"find_items":{"description":"Items of a kind, best first. Filters combine; give at least one of category, slot, type or holiday. For an item whose name you know use lookup_item.","arguments":{"category":"Broad item category (food, drink: what vendors sell to eat or drink, the best for the level first; buff_food: food that gives stats for some minutes, the best for the class and spec first; companion, mount: the companion pets or mounts it can get and lacks, with who sells them nearby).","slot":"Equipment slot (one_hand, main_hand and off_hand are separate; a shield is off_hand with type shield).","type":"Armor material or weapon type.","stat":"Only items that give this stat (a gem: what it gives in a socket; with category consumable: for some minutes).","effect":"Things to use up by what they do, whatever they are called: heal, mana (at once, also in a fight), bandage, stats (elixirs, flasks, scrolls); what the character carries first, then the best it can get. Needs no category and no name.","speed":"Weapons by attack speed, with type when the question names a kind (a faster dagger): with usable_by_player those faster or slower than the one worn, the best first; without, the fastest or slowest of all first. Needs no category.","gem_color":"Gems that fit a socket of this colour (an orange gem fits red and yellow, a prismatic one all but meta). Needs no category.","glyph_type":"Only glyphs of this kind. Needs no category.","name":"Only items whose name contains all of these words.","holiday":"A holiday or world event's name alone ('toy' of 'winter veil toys' goes in name): what its vendors sell, its quests give and its gifts hold. Needs no category.","set":"An item set's name without 'the' or 'set': its pieces and where each comes from. Nothing else is needed.","currency":"What honor or arena points buy. Nothing else is needed.","min_quality":"Lowest quality to include.","min_level":"Lowest level requirement to include.","max_level":"Highest level requirement to include; the player's level by default with usable_by_player.","usable_by_player":"Only items this character can use.","upgrades":"true alone: the best obtainable upgrade for every gear slot, never one search per slot; with slot, that one slot with the piece worn there.","auction":"With upgrades, true when the auction house is named: only what is for sale there now, within half of its money.","for_class":"Only when the question names a class that is not the asker's: judged for that class.","for_level":"A level the question names that is not the character's present one ('at 21', 'im 11'): judged for that level.","for_faction":"Only with for_class, for_level or currency: a side the question names."}},
 "item_sources":{"description":"Where an item comes from: vendors, quests, drops, containers, gathering and crafting.","arguments":{"query":"Item id (as in item:123, best) or name as the player wrote it, never corrected, or part of it; up to 6 separated by semicolons. An id behind a name in the question (a pasted link) is the one meant: give it, as in item:2139, not the name.","for_level":"Only when the question states a level that is not the asker's: judged for that level.","for_faction":"Only when the question is about a side, not the asker: judged for that side.","for_class":"Only when the question names a class that is not the asker's: judged for that class.","fact":"best_zone when the question asks only which zone has the most of a herb or an ore."}},
 "find_nearby":{"description":"The NPCs, mailboxes, forges, anvils and cooking fires nearest to where the player stands now: by service, by what a vendor stocks (sells) or by what a trainer teaches (teaches); with none of these the people around the player, or with zone those with a service in that place, all services in one call. Else one call for each kind asked about; never answer such a question from memory or an earlier message.","arguments":{"role":"The service the NPC offers; trade supplies: the vendors of what a profession uses (the one in name, or each the player has), a reagent vendor has what spells use; mailbox, forge, anvil and cooking fire find those objects (a forge is role forge, not a vendor); graveyard where the character goes when it dies (with zone, the graveyards of that zone); neutral town the nearest towns that serve both sides.","race":"Only when the question names a race, in the singular as the game names it (night elf): with role riding trainer, or class trainer and the class in name, the trainers for that race.","name":"Words of the NPC's name or title; always the name when the question has one beside the service (the weapon master anskehwa: role weapon master, name anskehwa), as typed, also misspelled. With class trainer, a class only when another class than the player's is asked about, as asked, also one the game may not have (monk): the server says so; with profession trainer, the profession, or none for the nearest trainer of each of the player's professions; with battlemaster, its battleground.","teaches":"A skill or spell by its game name (fist weapons, dual wield, cold weather flying): the trainers that really teach it; role and name are not needed. A profession's trainer is role profession trainer with name, riding is role riding trainer.","sells":"Words of the item's NAME (fishing pole): the vendors that really stock it; role and name are not needed. For a kind of goods use sells_kind. Never say what a vendor sells without this or npc_offers.","sells_kind":"A kind of goods, whatever the items are called (drink is water; arrow or bullet when the question names one, ammo is what the own ranged weapon fires; weapon what the class can use): the best for the level. Instead of sells.","all":"true: the whole list, not the first few; repeat the earlier lookup with it.","zone":"A place the player names, as named (a town, not its zone); for 'there' or 'near it', or when the state's line on the conversation says so, the place that line names (an npc:N or object:N there stands for its place). The NPCs in that place instead of the nearest.","for_faction":"Only when the question is about a side, not the asker: judged for that side.","for_level":"With sells, sells_kind or role, whenever the question states a level that is not the asker's: judged for that level, also which zones are in reach.","fact":"With riding trainer: ride when the question is whether or when the asker can ride, or what its next riding costs, not where the trainer is.","skill":"With profession trainer and the profession in name, a skill value the question names (level first aid at 325): what still gives points at it and the trainer for that."}},
 "find_quests":{"description":"Quests the player can pick up now, every requirement checked and those done or in the log left out, nearest first or in zone; with holiday a holiday's quests, with in_log the quests in the log.","arguments":{"holiday":"A holiday or world event: its quests, whether it runs now, when it starts and how long it lasts. Nothing else is needed.","zone":"English zone name; leave out for where the player is.","include_low_level":"Also quests too far below the player to give experience, each marked.","sort":"Only the first entries are shown: nearest (default), by quest level for the lowest or highest quests, money for quests for gold or a way to make gold, experience for the most XP, worth for which are worth doing; each then says what it pays, also with in_log.","min_level":"Only quests of this quest level or higher.","max_level":"Only quests of this quest level or lower.","repeat":"Only quests that can be done again (daily, weekly or at all), every one, with why any is not open yet.","quest_type":"Only quests for a dungeon, for a group (elite) or for a raid, each with the dungeon it is for; anywhere when zone is left out.","profession":"Only the quests that ask for this profession's skill, anywhere when zone is left out; with repeat daily, its dailies.","for_level":"Only when the question states a level that is not the asker's: the zone's quests for that level; give the zone too.","for_faction":"Only when the question names the other side: that side's quests of the zone (give it) or of the holiday.","for_class":"The class the question names: with for_level its class quests are included; alone ('the hunter class quests') they are the list.","in_log":"Instead: the quests the character HAS (its log, also when that is empty), ready to hand in first, then by nearest next step; with zone, those with a target or hand-in there."}},
@@ -70324,7 +72166,7 @@ constexpr char const* ShortDefinitionsJson = R"JSON({
 "character_stats":{"description":"The asking character's own numbers as worn: item level, hit, crit, haste, expertise, defense, dodge, parry, block, and durability with the repair cost. With caps: the hit, the expertise and the defense cap. With ratings: how much of each combat rating gives 1%. With server: the rules this server sets for itself.","arguments":{"server":"true: this server's own rules: main professions at once, skill points by recipe colour, price of a talent reset, mail delay, open flight points, rates, PvP realm.","ratings":"true: how much of each combat rating gives 1% (a point of defense or expertise), with what the asker's own ratings give now.","caps":"true: the hit, the expertise and the defense cap against a boss, with the rating each takes.","cap":"With caps, when the question names one of them: that one.","for_class":"With ratings or caps, only when the question names a class that is not the asker's.","for_level":"With ratings or caps, only when the question states a level that is not the asker's."}},
 "lookup_dungeon":{"description":"Dungeons and raids: level range, enemy levels, entrance, and for a named one its bosses, entry rules and whether the group can do it (group_check). Give name, level, both, or zone; with none, every one. A named one comes in every version; add only heroics for the heroic alone.","arguments":{"name":"Dungeon, raid or battleground name, or part of it; or the name of a boss, for the dungeon or wing it stands in, never told from memory (a battleground: its levels and battlemasters; Wintergrasp: who holds it and the next battle).","battlegrounds":"true: every battleground with the levels that can join it; for one, give its name.","random":"true: the Dungeon Finder's random dungeons and what each pays, for level or the asker's. Leave out name.","only":"Only raids, heroics or dungeons; with name, heroics when the question names the heroic version.","level":"A level the question names: with name, the dungeon judged for it; without, the instances the Dungeon Finder allows at it.","zone":"Without name: only the instances whose entrance is in this zone.","gear":"true, without name and level, when the question is which dungeon has gear or upgrades for the asker: those it can enter now, by what their bosses drop that beats what it wears, the most to gain first.","group_check":"true when the question is whether the group or bots can do it: a line per member and a verdict. Not for the instance itself.","fact":"With name, when the question asks one thing: entrance, level, key or bosses give that alone; item_level, size (10 or 25 players, a raid or not) and entry ('can I do X yet', 'what do I need to enter X') open the full answer. Not for several things; its drops are loot_table with dungeon.","for_faction":"Only when the question is about a side, not the asker: judged for that side."}},
 "class_spells":{"description":"What a class's trainers teach: without arguments what the character can learn now and in the next levels, with a level or range all that is taught then. known: the spells it has; reagents: what those use up. Also which races can be a class and whether a race can be played at all (race, races), who can use a kind of weapon or armor (can_use) and the riding ranks (riding). No talents or recipes; for ONE named spell ('when do I learn X') use lookup_spell.","arguments":{"known":"true: the character's own spell book, every spell it has (what to put on the action bar). Nothing else with it.","reagents":"true: what the character's own spells use up, how many it carries, who sells them. Nothing else with it.","class":"Another class than the character's; needs a level or range, or riding.","race":"A race in the singular, as the game names it: the classes it can be, or with class whether it can be that one; also one the game may not have (goblin), as asked: the server says so. Nothing else is needed. With riding: the race the question names.","races":"With class, true: the races that can be it.","riding":"true: the riding ranks with level and price, asked in general or for someone else (add the class and race the question names); the asker's own next rank is find_nearby with role riding trainer and fact ride.","can_use":"A kind of weapon or armor: the classes that can use it, with class that one (sword, mace and axe cover both kinds). Nothing else is needed.","min_level":"First character level of the range; alone for a single level.","max_level":"Last character level of the range.","for_faction":"With class, only when the question names a side: that side's list (a mage's portals differ)."}},
-"flight_paths":{"description":"With to: the way there from where the character stands, or with from as well from the place the question says the player is or starts, as steps over flights, boats and zeppelins. With from alone: the flights that leave that town. Without both: the flight points of the player's side, closest first, known or not yet, and the boats of the zone.","arguments":{"portals":"true for a portal to the place: the portals that lead there are added; for one into a dungeon, to is the dungeon or the portal's own name.","transports_at":"A port, town, zone or line (Deeprun Tram): every boat and zeppelin that stops there, with who can ride it. Nothing else is needed but transports_and. Or a continent itself, never a harbour, for 'which boat goes to Northrend': the lines of the player's side, or of for_faction, that lead there.","transports_and":"With transports_at, a second place: only the lines that stop at both.","zone":"A zone, town or other named place, as the player named it (not the zone it lies in): only the flight points there, or that it has none.","to":"A town, flight point, dungeon or raid to travel to: the way there as numbered steps, over the flight points the character knows, and for a capital whether the other side can go in; for 'is there a boat' use transports_at.","in_zone":"Only with to, when the question says which zone the place is in: the server checks it.","from":"With to, whenever the question itself says where the player is or starts ('im in X, how do I get to Y', 'from X to Y'): that place X, whatever the character state says. Without to: the flights that leave that town.","for_faction":"Only when the question is about a side, not the asker: judged for that side. Needs to, from, zone or a continent in transports_at.","all":"true: the whole list, not the first few; repeat the earlier lookup with it."}},
+"flight_paths":{"description":"With to: the way there from where the character stands, or with from as well from the place the question says the player is or starts, as steps over flights, boats and zeppelins. With from alone: the flights that leave that town. Without both: the flight points of the player's side, closest first, known or not yet, and the boats of the zone.","arguments":{"portals":"true for a portal to the place: the portals that lead there are added; for one into a dungeon, to is the dungeon or the portal's own name. Alone, without to: the portals the player can use, the nearest first, with where each leads; with from, those of that town first.","transports_at":"A port, town, zone or line (Deeprun Tram): every boat and zeppelin that stops there, with who can ride it. Nothing else is needed but transports_and. Or a continent itself, never a harbour, for 'which boat goes to Northrend': the lines of the player's side, or of for_faction, that lead there.","transports_and":"With transports_at, a second place: only the lines that stop at both.","zone":"A zone, town or other named place, as the player named it (not the zone it lies in): only the flight points there, or that it has none.","to":"A town, flight point, dungeon or raid to travel to: the way there as numbered steps, over the flight points the character knows, and for a capital whether the other side can go in; for 'is there a boat' use transports_at.","in_zone":"Only with to, when the question says which zone the place is in: the server checks it.","from":"With to, whenever the question itself says where the player is or starts ('im in X, how do I get to Y', 'from X to Y'): that place X, whatever the character state says. Without to: the flights that leave that town.","for_faction":"Only when the question is about a side, not the asker: judged for that side. Needs to, from, zone or a continent in transports_at.","all":"true: the whole list, not the first few; repeat the earlier lookup with it."}},
 "reputation":{"description":"The character's standings; with faction, how to gain standing there and what each standing unlocks.","arguments":{"faction":"Faction name or part of it.","standing":"With faction, when the question names a standing: only its items and quests.","group":"Without a faction, for a question about a group of factions: every standing under that heading of the reputation list: Alliance or Horde (the cities of that side), Alliance Forces or Horde Forces (the battlegrounds), Steamwheedle Cartel, Shattrath City, Classic, The Burning Crusade, Wrath of the Lich King.","unlocks":"Without a faction, when the question asks which reputations give a kind of goods (a mount): each standing that unlocks one, whether the character has it, who sells it and the price.","all":"true: the whole list, not the first few; repeat the earlier lookup with it."}},
 "find_enchants":{"description":"The enchants and gems of the gear the character wears (not in the character state): what is on each piece, the best enchant that fits it for the class and spec, and empty sockets. With slot: every enchant for that piece, best first, with who makes it. For ONE named enchant use profession_info with name. With for_class or for_level: the best enchant for each piece of gear of that class at that level, spec by spec, instead of the asker's gear.","arguments":{"slot":"Only the piece worn in this slot, with every enchant that fits it; with for_class or for_level the best one for that slot.","for_class":"Only when the question names a class that is not the asker's: judged for that class.","for_level":"A level the question names that is not the character's present one ('at 21', 'im 11'): judged for that level.","for_faction":"Only with for_class or for_level: a side the question names."}},
 "gathering_spots":{"description":"A zone's herb and ore nodes, fishing level and schools of fish, compared with the character's skills or skill; with best_zone the zones best to gather in for it. For one kind of node across the world use lookup_object with its name.","arguments":{"zone":"English zone name; leave out for where the player is.","kind":"Only this kind; leave out for herbs and ore together. Fish only with fishing; skins only with best_zone.","best_zone":"true, without zone: which zone is best for it or where the character should go to gather ('best zone for herbs for me'), not what is here.","skill":"A skill level the question names, used instead of the asker's; give herbs, ore or fishing with it."}},
@@ -70339,7 +72181,7 @@ constexpr char const* ShortDefinitionsJson = R"JSON({
 "lookup_name":{"description":"A name whose kind the question does not tell, also misspelled: searched as every kind; one match comes in full, several as one line each. When the question tells the kind, use that kind.","arguments":{"query":"The name only, as the player wrote it.","fact":"When the question asks only where it is (where) or its level (level): a place, a person or a creature."}},
 "lookup_object":{"description":"A game object (altar, chest, node, wanted poster) by name or id: where it is and the quests it gives or takes; never guess its location. Search with one distinctive word: the data spells names oddly.","arguments":{"query":"Name, part of it, or numeric id."}},
 "lookup_npc":{"description":"An NPC or creature by name or id: level, role, health, what it casts and where it is found; for a town, camp or zone use zone_info.","arguments":{"query":"Name, part of it, or numeric id.","for_level":"Only when the question states a level that is not the asker's: judged for that level.","for_class":"Only when the question names a class that is not the asker's: judged for that class.","for_faction":"Only when the question is about a side, not the asker: judged for that side.","role":"Only when the question asks whether this NPC offers one service (can I repair there): that opens the answer, with the nearest that does where it does not. Not for where it is.","fact":"When the question asks one thing, the answer is that alone: where (where is it, what zone, where does it spawn), level (what level is it). Not for who or what it is, its loot, spells, goods or lessons."}},
-"me":{"description":"About the asking character, one topic per call. bags: what it carries. sell: what in its bags can go to a vendor, judged by the server. upgrades: the best obtainable upgrade for every gear slot at once, never one search per slot; with slot, that one slot. stats: its item level, hit, crit, haste, expertise, defense, dodge and durability with the repair cost. ratings: how much of each combat rating gives 1%, with what its own give now. caps: the hit, the expertise and the defense cap against a boss. server: this server's own rules: main professions at once, skill points by recipe colour, price of a talent reset (respec), mail delay, open flight points, rates, highest level, PvP realm; never from memory. talents: its trees and the next picks of this server's build for its spec, or the builds that fit; with for_class and for_level the premade builds for a class or level the question names, never the asker's own picks. spells: every spell it has (what to put on the action bar). reagents: what its spells use up and who sells it. reputation: every standing, or with faction how to gain it and what it unlocks, with group those of a group of factions, with unlocks which reputations give a mount, pet, tabard or recipe. party: the other group members, bots included. professions: its professions. achievements: number, points, the nearest to done; with name that one: its parts, own progress, what is left and where. titles: those it has, the one it wears, those its level can have and how; with name that one. Achievements and titles never from memory. Equipped gear, quests and position are already in the character state.","arguments":{"about":"The topic.","location":"With bags: which storage to list.","name":"With bags: only items whose name contains this text. With achievements or titles: the one the question names, as written.","slot":"With upgrades: only this gear slot (finger is both rings, trinket both trinkets).","auction":"With upgrades, true when the auction house is named: only what is for sale there now, within half of its money.","faction":"With reputation: faction name or part of it.","standing":"With reputation and faction, when the question names a standing: only its items and quests.","group":"With reputation and no faction, for a question about a group of factions: every standing under that heading of the reputation list: Alliance or Horde (the cities of that side), Alliance Forces or Horde Forces (the battlegrounds), Steamwheedle Cartel, Shattrath City, Classic, The Burning Crusade, Wrath of the Lich King.","unlocks":"With reputation and no faction, when the question asks which reputations give a kind of goods (a mount).","for_class":"With talents, ratings or caps, only when the question names a class, not the asker's own: that class (talents then gives premade builds).","for_level":"With talents, ratings or caps, only when the question states a level: that level.","cap":"With caps, when the question names one of the two: that one.","build":"With talents: a premade build's name as a talents result gives it (with for_class, part of it will do): all its picks.","second_spec":"With talents, true for a question about dual talent specialization itself: price, level, whether the character can buy it, where.","member":"With party: only this member, by name.","detail":"With party: gear also lists what each member wears, bags what each carries.","all":"true: the whole list, not the first few; repeat the earlier lookup with it."}},
+"me":{"description":"About the asking character, one topic per call. bags: what it carries. sell: what in its bags can go to a vendor, judged by the server. upgrades: the best obtainable upgrade for every gear slot at once, never one search per slot; with slot, that one slot. stats: its item level, hit, crit, haste, expertise, defense, dodge and durability with the repair cost. ratings: how much of each combat rating gives 1%, with what its own give now. caps: the hit, the expertise and the defense cap against a boss. server: this server's own rules: main professions at once, skill points by recipe colour, price of a talent reset (respec), mail delay, open flight points, rates, highest level, PvP realm; never from memory. talents: its trees and the next picks of this server's build for its spec, or the builds that fit; with for_class and for_level the premade builds for a class or level the question names, never the asker's own picks. spells: every spell it has (what to put on the action bar). reagents: what its spells use up and who sells it. reputation: every standing, or with faction how to gain it and what it unlocks, with group those of a group of factions, with unlocks which reputations give a mount, pet, tabard or recipe. party: the other group members, bots included. professions: its professions. achievements: number, points, the nearest to done; with name that one: its parts, own progress, what is left and where. titles: those it has, the one it wears, those its level can have and how; with name that one. Achievements and titles never from memory. Equipped gear, quests and position are already in the character state.","arguments":{"about":"The topic.","location":"With bags: which storage to list; guild_bank is the bank of its guild.","name":"With bags: only items whose name contains this text. With achievements or titles: the one the question names, as written.","slot":"With upgrades: only this gear slot (finger is both rings, trinket both trinkets).","auction":"With upgrades, true when the auction house is named: only what is for sale there now, within half of its money.","faction":"With reputation: faction name or part of it.","standing":"With reputation and faction, when the question names a standing: only its items and quests.","group":"With reputation and no faction, for a question about a group of factions: every standing under that heading of the reputation list: Alliance or Horde (the cities of that side), Alliance Forces or Horde Forces (the battlegrounds), Steamwheedle Cartel, Shattrath City, Classic, The Burning Crusade, Wrath of the Lich King.","unlocks":"With reputation and no faction, when the question asks which reputations give a kind of goods (a mount).","for_class":"With talents, ratings or caps, only when the question names a class, not the asker's own: that class (talents then gives premade builds).","for_level":"With talents, ratings or caps, only when the question states a level: that level.","cap":"With caps, when the question names one of the two: that one.","build":"With talents: a premade build's name as a talents result gives it (with for_class, part of it will do): all its picks.","second_spec":"With talents, true for a question about dual talent specialization itself: price, level, whether the character can buy it, where.","member":"With party: only this member, by name.","detail":"With party: gear also lists what each member wears, bags what each carries.","all":"true: the whole list, not the first few; repeat the earlier lookup with it."}},
 "explain":{"intro":"Everything about one thing the player names: give kind for what it is and what is wanted about it, and that kind's arguments only. A name goes in as the player wrote it, also when it looks misspelled: never correct it, the lookup finds the name that was meant. Only an abbreviation is written out, and a battleground or a zone goes in by its right name: those are not found misspelled.","arguments":{"all":"true: the whole list, not the first few; repeat the earlier lookup with it."}},
 "find":{"arguments":{"all":"true: the whole list, not the first few; repeat the earlier lookup with it."}}
 })JSON";
@@ -71448,12 +73290,13 @@ std::string NpcQuests(Player* player, uint32 entry, AskedFor const& whom = {})
                 && sObjectMgr->GetQuestTemplate(line.Quest)->GetTitle() == quest->GetTitle();
         });
         uint32 const item = lines[i].Item;
+        std::string const link = Acore::StringFormat("[[quest:{}]]", lines[i].Quest);
         out += Acore::StringFormat("- {} quest:{} {} (level {}){}{}{}\n", lines[i].Role, lines[i].Quest,
             quest->GetTitle(), levelText, item ? ": " + ItemRef(item) : std::string(),
             (twin ? AndPart(FirstReward(*quest, false)) : std::string()) + onlyOne,
-            DisplayRow(SentenceRow({}, Acore::StringFormat("[[quest:{}]]", lines[i].Quest),
-                Acore::StringFormat("({}) {} {}[[npc:{}]]", levelText == "scales" ? Dim("follows your level")
-                    : Dim("level " + levelText), asked(lines[i].Role),
+            DisplayRow(SentenceRow({}, link + (levelText == "scales" ? " (" + Dim("follows your level") + ")"
+                    : LevelPart(link, levelText)),
+                Acore::StringFormat("{} {}[[npc:{}]]", asked(lines[i].Role),
                     item ? Acore::StringFormat("[[item:{}]], dropped by ", item) : std::string(), entry)
                     + (twin ? AndPart(FirstReward(*quest, true)) : std::string()) + AndPart(stage)
                     + AndPart(onlyOnePart))));
@@ -71657,13 +73500,22 @@ std::string ItemUseLists(Player* player, ItemTemplate const& proto)
         for (std::size_t i = 0; i < std::min(asking.size(), MaxUsesListed); ++i)
         {
             Asking const& one = asking[i];
-            std::string text = Acore::StringFormat("quest:{} {}", one.Entry->GetQuestId(), one.Entry->GetTitle());
             // "[quest] (level 30) asks for 10, in progress"; a row that stands alone names the item.
-            std::string row = Acore::StringFormat("[[quest:{}]] ({}) asks for {}{}{}", one.Entry->GetQuestId(),
-                Dim("level " + QuestLevelText(player, *one.Entry)), one.Count,
+            // (A cloth donation is of level 60 and open from level 12: its own level alone reads as what it takes.)
+            std::string const link = Acore::StringFormat("[[quest:{}]]", one.Entry->GetQuestId());
+            std::string const mark = LevelMark(link, QuestLevelText(player, *one.Entry));
+            std::string const opens = one.Entry->GetQuestLevel() < static_cast<int32>(one.Entry->GetMinLevel()) + 10
+                ? std::string() : Dim(Acore::StringFormat("open from level {}",
+                    std::max<uint32>(one.Entry->GetMinLevel(), 1)));
+            std::string const words = mark.empty() || IsTip(mark) ? opens : mark + AndPart(opens);
+            std::string row = Acore::StringFormat("{}{}{} asks for {}{}{}", link, IsTip(mark) ? mark : std::string(),
+                words.empty() ? words : " (" + words + ")", one.Count,
                 asking.size() > 1 ? std::string() : Acore::StringFormat(" [[item:{}]]", proto.ItemId),
                 !player ? std::string() : AndPart(ListedStage(player, *one.Entry, &begun).second)
                     + AndPart(OnlyOneOnce(*one.Entry, player, player->GetTeamId() == TEAM_ALLIANCE, shutOut).second));
+            if (std::string const pays = player ? StandingGiven(player, *one.Entry) : std::string(); !pays.empty())
+                row += " and gives " + pays;
+
             // The first one in full, behind how many there are: who takes it when it is in the log, else who
             // gives it, and where.
             if (!i)
@@ -71679,15 +73531,15 @@ std::string ItemUseLists(Player* player, ItemTemplate const& proto)
                         spot.empty() ? std::string() : " in " + spot);
 
                 if (asking.size() > 1)
-                {
-                    text = Acore::StringFormat("{} quests ask for {}; in full: {}", asking.size(),
-                        ItemRef(proto.ItemId), text);
                     row = Acore::StringFormat("{} quests ask for [[item:{}]]{}. {}", asking.size(), proto.ItemId,
                         logged ? Acore::StringFormat(", {} of them in your log", logged) : std::string(), row);
-                }
             }
 
-            entries.emplace_back(std::move(text), row + ".");
+            // The row's very words for the model too, which where the rows are left out had the title alone; then the
+            // id, by which one of several of a name is looked up.
+            row += ".";
+            entries.emplace_back(PlainAnswer(row) + (asking.size() == 1 ? std::string()
+                : Acore::StringFormat(" (quest:{})", one.Entry->GetQuestId())), row);
         }
 
         if (!entries.empty())

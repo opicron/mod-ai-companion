@@ -353,3 +353,9 @@ what pet should i get, which companion can i buy, where do i get a cat or a vani
 which rune or stone makes my weapon better, what can i put on my weapon, which sharpening stone or oil should i use => find_enchants {"slot":"main_hand"}
 what is the defense cap for tanking, what is the defense cap at 80, how much defense so a boss does not crit me (for_class only when a class is named) => character_stats {"caps":true,"cap":"defense"}
 how are my bots set up, what spec is each of my bots and which role do they play, do the talents of my bots fit => party_status {}
+which potion heals me the most right now, what is the strongest healing potion i can use, what can i use to heal myself in a fight => find_items {"effect":"heal","usable_by_player":true}
+what can i drink for mana in a fight, which potion gives back the most mana => find_items {"effect":"mana","usable_by_player":true}
+which elixir, flask or scroll should i use, what gives me better stats for a while (not food) => find_items {"effect":"stats","usable_by_player":true}
+where do i find a portal, which portals can i use, where are the portals (a portal, and no place it should lead to) => flight_paths {"portals":true}
+what is in my guild bank, where do my guild bank items come from, does my guild have a bank => list_inventory {"location":"guild_bank"}
+which skill of me is too low, are my skills good for my level, is my weapon skill up to date, which profession is behind => profession_info {}
