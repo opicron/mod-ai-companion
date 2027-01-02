@@ -80,6 +80,10 @@
 //                                                        a dungeon, no place on a map. With no link before it on
 //                                                        its line it is drawn at the line's end, as its area
 //   \Lm<name>^<level>^<class>^<spec, role>^<item level>^<status>\E   character (group member)
+//   \Lk<id>^<name>^<kind>^<skill>^<cap>^<rank>\E          profession; kind m(ain) or s(econdary), then what the
+//                                                        player has in it: 0, 0 and nothing when it is not learned
+//                                                        ("75", "150", "Journeyman"). Protocol 8; an older addon
+//                                                        gets the name as words, with "(yours: 75)" behind it
 // The addon turns these into hyperlinks. A link is never split across messages.
 //
 // The model asks for a link by writing [[item:ID]], [[quest:ID]], [[npc:ID]] or
@@ -97,8 +101,8 @@ constexpr char             Envelope[] = "AICMP\t";
 constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
 // 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links;
 // 5: what NPC and quest links say of the player who asked, as it is when the link is sent; 6: how far a walk leads to a
-// place, behind the label of its link; 7: the addon says which form of answer the player wants
-constexpr unsigned         ProtocolVersion = 7;
+// place, behind the label of its link; 7: the addon says which form of answer the player wants; 8: profession links
+constexpr unsigned         ProtocolVersion = 8;
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

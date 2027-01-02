@@ -804,12 +804,12 @@ std::string_view StripEntryEnd(std::string_view text)
     return text;
 }
 
-// The link a row is about, for a handle used inside a sentence; empty when it starts with text.
-// A row starts with its subject: where that thing stands (a waypoint) comes right after it.
+// Whether a marker is a part of a row's words and no thing of its own: a styled part, an amount of money, or the name
+// of a profession ("[[skill:Cooking]]"), which is a link for its tooltip alone.
 bool IsStyleMarker(std::string_view marker)
 {
     return StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
-        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:");
+        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:") || StartsWith(marker, "[[skill:");
 }
 
 // A waypoint ("[[loc:405:21.6:74.0:>211 yd SW;Shadowprey Village]]") says where the thing in front of it
@@ -821,6 +821,8 @@ bool IsWaypoint(std::string_view marker)
     return StartsWith(body, "[[loc:") && body.find(":>") != std::string_view::npos;
 }
 
+// The link a row is about, for a handle used inside a sentence; empty when it starts with text.
+// A row starts with its subject: where that thing stands (a waypoint) comes right after it.
 // `realLinks` (the composer): a row that opens with styled parts is about the link that follows them directly
 // ("[[warn:from level 18]]  [[quest:5]]" is the quest). With words in between ("[[warn:Flight master not
 // discovered yet]]: walk to the one at ...") the row is a statement, and a link further on in it is not what
@@ -892,16 +894,14 @@ std::string CleanPart(std::string_view text)
 }
 
 // The plain label a row without links opens with ("Argent Dawn" of "Argent Dawn: Friendly, 4750 to Honored.",
-// "Cooking" of "Cooking (yours: 165): ..."), which names the row in a sentence: a faction or a profession is no
-// link, and a sentence that named such a row by its code was lost. Empty for a row that holds a link, opens
+// "Cooking" of "Cooking (yours: 165): ..."), which names the row in a sentence: a faction is no link, and a sentence that named such a row by its code was lost. Empty for a row that holds a link, opens
 // with none, or opens with more than a name.
 std::string_view RowLabel(std::string const& row)
 {
     for (std::size_t at = row.find("[["); at != std::string::npos; at = row.find("[[", at + 2))
     {
         std::string_view const marker = std::string_view(row).substr(at);
-        if (!(StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
-              || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:")))
+        if (!IsStyleMarker(marker))
             return {};
     }
 
@@ -966,8 +966,7 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
             std::size_t links = 0;
             for (std::size_t at = row->find("[["); at != std::string::npos; at = row->find("[[", at + 2))
                 if (std::string_view const marker = std::string_view(*row).substr(at);
-                    !(StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
-                        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:")))
+                    !IsStyleMarker(marker))
                     ++links;
 
             // "Off hand: [Claw of Celebras] (+318) drops from [Celebras]." is about its first link.
@@ -988,9 +987,7 @@ std::string InlineHandles(std::string_view text, RowBook const& rows,
                     break;
 
                 std::string_view const marker = std::string_view(*row).substr(at, close + 2 - at);
-                bool const style = StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:")
-                    || StartsWith(marker, "[[warn:") || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:");
-                if (!style && !(realLinks && IsWaypoint(marker)))
+                if (!IsStyleMarker(marker) && !(realLinks && IsWaypoint(marker)))
                 {
                     link = marker;
                     break;
@@ -2205,7 +2202,7 @@ bool RepeatsRow(std::string_view sentence, std::string_view row)
 std::string_view LinkTarget(std::string_view body)
 {
     std::string_view const kind = body.substr(0, body.find(':'));
-    if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money")
+    if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money" || kind == "skill")
         return {};
 
     std::size_t colons = kind == "loc" ? 4 : 2;
@@ -4121,9 +4118,9 @@ std::size_t MarkerEnd(std::string_view text, std::size_t at)
 
 std::string UnknownMarkerText(std::string_view marker)
 {
-    static constexpr std::array<std::string_view, 13> kinds =
+    static constexpr std::array<std::string_view, 14> kinds =
         { "item", "quest", "npc", "dungeon", "object", "spell", "member", "loc", "dim", "good", "warn", "bad",
-          "money" };
+          "money", "skill" };
     std::string_view const body = marker.substr(2, marker.size() - 4);
     std::size_t const colon = body.find(':');
     if (colon == std::string_view::npos)
@@ -5766,6 +5763,14 @@ void CollectLinkTargets(std::string_view text, LinkNameOf const& nameOf, std::ma
             add(inner, std::string(place.Spot) + ":" + inner);
         }
     }
+
+    // The professions a row names as links: their marker holds the name itself.
+    constexpr std::string_view skillMark = "[[skill:";
+    for (std::size_t at = text.find(skillMark); at != std::string_view::npos; at = text.find(skillMark, at + 2))
+        if (std::size_t const close = MarkerEnd(text, at);
+            close != std::string_view::npos && close > at + skillMark.size())
+            add(std::string(text.substr(at + skillMark.size(), close - at - skillMark.size())),
+                text.substr(at + 2, close - at - 2));
 }
 
 void CollectRowLinks(std::string_view result, RowBook const& rows, LinkNameOf const& nameOf,
@@ -7055,6 +7060,15 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         sentences.Add("Cooking ([[dim:yours: 165]]): 77 of its 169 recipes make something you can use now.");
         expect(ExpandRows("R3 is closest; R4 feeds you.", sentences) == "Argent Dawn is closest; Cooking feeds you.",
             "a row without a link is named by the label it opens with");
+        sentences.Add("[[skill:First Aid]]: you can use 3 of the 9 things it makes up to skill 225.");
+        expect(ExpandRows("R5 heals you.", sentences) == "[[skill:First Aid]] heals you.",
+            "a row that opens with a profession is named by it");
+        std::map<std::string, std::string> skills;
+        CollectLinkTargets(*sentences.Find(5), [](std::string_view) { return std::string(); }, skills, 10);
+        expect(skills.size() == 1 && LinkListed("Raise First Aid to 225, Firstly.", skills)
+                == "Raise [[skill:First Aid]] to 225, Firstly."
+            && UnknownMarkerText("[[skill:First Aid]]").empty(),
+            "a profession a row links is a link in an answer the model writes alone");
     }
     expect(ExpandRows("R1\n", book) == "[[npc:1]] - 80 yd N\n", "the line break after a row is kept");
     {

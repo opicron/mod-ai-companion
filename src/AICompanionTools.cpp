@@ -62129,15 +62129,25 @@ std::string ProfessionsCompared(Player* player, std::string const& asked, AskedF
                 : gains.empty() ? ownerLater(judged) : std::string(),
             gains, use, judged.Now ? std::string() : feeds(judged));
     };
-    auto const sentence = [&brief](Judged const& judged)
+    // The link's tooltip says what skill the character has in it: behind every name it only made the rows longer.
+    auto const link = [](Judged const& judged) { return "[[skill:" + judged.Name + "]]"; };
+    auto const sentence = [&brief, &link](Judged const& judged)
     {
-        return judged.Name + (judged.Has ? " (" + Dim(Acore::StringFormat("yours: {}", judged.Own)) + ")" : "") + ": "
-            + brief(judged, 1) + ".";
+        return link(judged) + ": " + brief(judged, 1) + ".";
     };
 
-    std::size_t primaries = 0;
+    // The main professions the character has, as links, and every profession it has with its skill, for the model alone.
+    std::vector<std::string> owned;
+    std::vector<std::string> levels;
     for (Judged const& judged : all)
-        primaries += judged.Has && IsPrimaryProfessionSkill(judged.Skill) ? 1 : 0;
+        if (judged.Has)
+        {
+            levels.push_back(Acore::StringFormat("{} {}", judged.Name, judged.Own));
+            if (IsPrimaryProfessionSkill(judged.Skill))
+                owned.push_back(link(judged));
+        }
+
+    std::size_t const primaries = owned.size();
 
     uint32 const slots = sWorld->getIntConfig(CONFIG_MAX_PRIMARY_TRADE_SKILL);
     // What stands first among the main professions, whether the character has it or not: the opening row names it. The
@@ -62147,14 +62157,14 @@ std::string ProfessionsCompared(Player* player, std::string const& asked, AskedF
         if (IsPrimaryProfessionSkill(judged.Skill) && (!first || weight(judged) > weight(*first)))
             first = &judged;
 
-    std::string const mine = primaries > slots ? Acore::StringFormat("You have {} main professions.", primaries)
-        : Acore::StringFormat("You have {} of {} main professions{}.", primaries, slots,
+    std::string const which = owned.empty() ? std::string() : " (" + Enumerated(owned, " and ") + ")";
+    std::string const mine = primaries > slots
+        ? Acore::StringFormat("You have {} main professions{}.", primaries, which)
+        : Acore::StringFormat("You have {} of {} main professions{}{}.", primaries, slots, which,
               primaries < slots ? Acore::StringFormat(", {} free", slots - primaries) : std::string());
     Judged const* about = !all.empty() && named(all.front()) ? &all.front() : nullptr;
     std::string const most = !first ? std::string()
-        : Acore::StringFormat("{}{} gives the most{}", first->Name,
-              first->Has ? " (" + Dim(Acore::StringFormat("yours: {}", first->Own)) + ")" : std::string(),
-              !ownerFirst || first->OwnerOnly.empty() ? "" : " that others do not get");
+        : Acore::StringFormat("{} gives the most{}", link(*first), !ownerFirst || first->OwnerOnly.empty() ? "" : " that others do not get");
     // Asked about someone else: the asker's own professions are no part of the answer.
     std::string const mineAfter = other ? std::string() : " " + mine;
     // Whether the one asked about is a good one, the answer to "is it good for me": by what only its owner gets, and
@@ -62168,8 +62178,7 @@ std::string ProfessionsCompared(Player* player, std::string const& asked, AskedF
         std::string const butLater = later.empty() ? later : ", but " + later;
         bool const good = about == first || !about->OwnerOnly.empty() || about->Gained() > 0.0f;
         laterSaid = !good;
-        judgement = about->Name + (about->Has ? " (" + Dim(Acore::StringFormat("yours: {}", about->Own)) + ") " : " ")
-            + (about == first ? "is " + Good("the best choice") + " for " + whose
+        judgement = link(*about) + " " + (about == first ? "is " + Good("the best choice") + " for " + whose
                   : !about->OwnerOnly.empty() || about->Gained() > 0.0f
                       ? "is " + Good(about->Has ? "worth keeping" : "worth learning") + " for " + whose
                   : primary ? "is " + Warn("not the best choice") + " for " + whose
@@ -62216,7 +62225,10 @@ std::string ProfessionsCompared(Player* player, std::string const& asked, AskedF
               "allows: what only its owner gets, then enchants that fit the armor and weapons that class uses, then "
               "things it can use (\"can use\" is by class, side, level and the skill the thing asks; materials are not "
               "counted as things to use). One of them in full: call again with its name as profession.\n", forWhom)
-        : "Every profession in one line, the character's own first (marked \"yours\", it has not learned the others): "
+        : "Every profession in one line, the character's own first ("
+          + (levels.empty() ? std::string("it has learned none of them") : "it has learned " + Enumerated(levels, ", ")
+                + ", none of the others; the player sees this skill by pointing at the name of a profession: leave it "
+                  "out of the answer unless the question asks for it") + "): "
           "what beats its gear and what only the owner gets, then what it can make and use, up to the most skill the "
           "character's level allows, each thing with the skill to make it (\"can use\" is by class, race, level and "
           "the skill the thing asks; materials are not counted as things to use). One of them in full: call again with "
@@ -66277,7 +66289,7 @@ bool LastNeededCharacter()
     return NeededCharacter;
 }
 
-char StyleLetter(std::string_view kind);
+bool IsWordsKind(std::string_view kind);
 
 // What each row of the lookup is about, for an answer that shows several about one thing (RowBook::AddOpening): what the
 // lookup said (RowAbout), else the thing it opens with, else the only one it links. How it goes on under another such
@@ -66297,7 +66309,7 @@ void NoteOpenings(RowBook& rows, std::size_t from, bool explains)
         {
             std::size_t const close = row.find("]]", at);
             std::string const kind = row.substr(at + 2, row.find(':', at) - at - 2);
-            if (close == std::string::npos || kind == "loc" || kind == "money" || StyleLetter(kind))
+            if (close == std::string::npos || kind == "loc" || IsWordsKind(kind))
                 continue;
 
             things.insert(row.substr(at, close + 2 - at));
@@ -68550,6 +68562,59 @@ char StyleLetter(std::string_view kind)
     return kind == "dim" ? 'd' : kind == "good" ? 'g' : kind == "warn" ? 'w' : kind == "bad" ? 'b' : '\0';
 }
 
+// Whether a marker of this kind is a part of a text's words and no thing of its own. The name of a profession is one:
+// it is a link for its tooltip alone.
+bool IsWordsKind(std::string_view kind)
+{
+    return StyleLetter(kind) || kind == "money" || kind == "skill";
+}
+
+// What the game calls a rank of a profession ("Journeyman"), by the cap it brings; empty when it has no name for it.
+// The profession's own spell of each rank carries the step (75 points) and the word.
+std::string ProfessionRankTitle(uint32 skill, uint32 cap)
+{
+    static std::map<std::pair<uint32, uint32>, std::string> const titles = []
+    {
+        std::map<std::pair<uint32, uint32>, std::string> out;
+        for (uint32 id = 0; id < sSpellMgr->GetSpellInfoStoreSize(); ++id)
+            if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(id);
+                spell && spell->Rank[LOCALE_enUS] && *spell->Rank[LOCALE_enUS])
+                for (SpellEffectInfo const& effect : spell->Effects)
+                    if (effect.IsEffect(SPELL_EFFECT_SKILL) && effect.MiscValue > 0 && effect.CalcValue() > 0
+                        && IsProfessionSkill(static_cast<uint32>(effect.MiscValue)))
+                        out.try_emplace({ static_cast<uint32>(effect.MiscValue),
+                            static_cast<uint32>(effect.CalcValue()) * 75 }, spell->Rank[LOCALE_enUS]);
+
+        return out;
+    }();
+
+    auto const title = titles.find({ skill, cap });
+    return title == titles.end() ? std::string() : title->second;
+}
+
+// The profession a marker names ("skill:Cooking"); null for any other marker and for a name that is none.
+SkillLineEntry const* MarkedProfession(std::string_view marker)
+{
+    std::size_t const colon = marker.find(':');
+    if (colon == std::string_view::npos || ToLower(Trim(marker.substr(0, colon))) != "skill")
+        return nullptr;
+
+    std::string const wanted = ToLower(Trim(marker.substr(colon + 1)));
+    for (uint32 i = 0; i < sSkillLineStore.GetNumRows(); ++i)
+        if (SkillLineEntry const* line = sSkillLineStore.LookupEntry(i); line && IsProfessionSkill(line->id)
+            && line->name[LOCALE_enUS] && ToLower(line->name[LOCALE_enUS]) == wanted)
+            return line;
+
+    return nullptr;
+}
+
+std::string ProfessionAsWords(std::string_view marker, Player* player)
+{
+    SkillLineEntry const* const line = MarkedProfession(marker);
+    return !line ? std::string() : line->name[LOCALE_enUS] + (!player || !player->HasSkill(line->id) ? std::string()
+        : Acore::StringFormat(" (\\Ltd^yours: {}\\E)", player->GetPureSkillValue(line->id)));
+}
+
 // "2g 60s" for an amount in copper: only the coins that are not zero.
 std::string ShortMoney(uint32 copper)
 {
@@ -68616,6 +68681,19 @@ std::string ResolveLink(std::string_view marker, bool levels, Player* asker, boo
         uint32 copper = 0;
         return ParseId(Trim(marker.substr(colon + 1)), copper) && copper
             ? Acore::StringFormat("\\L${}\\E", copper) : std::string();
+    }
+
+    if (kind == "skill")
+    {
+        // A profession by name, with what the asker has in it for the tooltip.
+        SkillLineEntry const* const line = MarkedProfession(marker);
+        if (!line)
+            return {};
+
+        uint32 const cap = asker && asker->HasSkill(line->id) ? asker->GetPureMaxSkillValue(line->id) : 0;
+        return Acore::StringFormat("\\Lk{}^{}{}\\E", line->id, CleanName(line->name[LOCALE_enUS], 40),
+            !asker ? std::string() : Acore::StringFormat("^{}^{}^{}^{}", IsPrimaryProfessionSkill(line->id) ? 'm' : 's',
+                cap ? asker->GetPureSkillValue(line->id) : 0, cap, CleanName(ProfessionRankTitle(line->id, cap), 20)));
     }
 
     if (kind == "member")
@@ -69152,10 +69230,10 @@ std::string PlainAnswer(std::string_view linked)
         if (body.compare(0, 4, "loc:") == 0)
             name = PlainLocation(" [[" + std::string(WithoutWalk(body)) + "]]").substr(1);
 
-        // A link that resolves to nothing is not shown at all. A styled part or an amount of money
-        // is ordinary words; only links get brackets.
+        // A link that resolves to nothing is not shown at all. A styled part, an amount of money or a
+        // profession is ordinary words; only links get brackets.
         std::string const kind = ToLower(Trim(body.substr(0, body.find(':'))));
-        if (StyleLetter(kind) || kind == "money")
+        if (IsWordsKind(kind))
             out += name;
         else if (!name.empty())
             out += "[" + name + "]";
@@ -69432,7 +69510,7 @@ std::string PlainStyles(std::string_view linked)
 
         std::string_view const body = linked.substr(i + 2, close - i - 2);
         std::string const kind = ToLower(Trim(body.substr(0, body.find(':'))));
-        if (StyleLetter(kind) || kind == "money")
+        if (IsWordsKind(kind))
             out += LinkName(body);
         else
             out.append(linked.substr(i, close + 2 - i));

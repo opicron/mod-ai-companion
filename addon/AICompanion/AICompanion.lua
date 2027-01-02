@@ -11,8 +11,9 @@ local PREFIX = "AICMP"
 -- 2: styled parts and money (see BuildLink); 3: place links may carry a label; 4: object links may carry the
 -- gathering skill a node needs, dungeon links the Dungeon Finder's levels; 5: NPC links may carry how the NPC
 -- stands to the player, quest links the level the quest is taken from and how far the player is with it; 6: the link
--- of a place a walk leads to may carry how far that walk is; 7: HELLO says which form of answer the player chose
-local PROTOCOL = 7
+-- of a place a walk leads to may carry how far that walk is; 7: HELLO says which form of answer the player chose; 8: a
+-- profession is a link, which carries the player's skill in it
+local PROTOCOL = 8
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -53,6 +54,9 @@ local INPUT_HISTORY = 30       -- questions the input box remembers for the up a
 local HISTORY_RING = 200       -- size of the box's own history ring (see where it is set up)
 local HISTORY_END = "\226\128\139"  -- a zero-width space: the marker between newest and oldest
 
+-- Text without a colour of its own: a soft grey, between the white of a common item's name and the dim grey of
+-- COLOR_NOTE. Red, green, blue, each 0 to 1.
+local TEXT_COLOR = { 0.82, 0.82, 0.82 }
 local COLOR_YOU = "|cff7fbfff"
 local COLOR_AI = "|cffffd100"
 local COLOR_NOTE = "|cff999999"
@@ -64,6 +68,7 @@ local COLOR_PLACE = "|cff66ff99"
 local COLOR_MEMBER = "|cffffe566"
 local COLOR_OBJECT = "|cffd9b3ff"
 local COLOR_SPELL = "|cff71d5ff"
+local COLOR_SKILL = "|cffffffff"   -- a profession, learned or not: the tooltip says which
 -- Styled parts of a row the server wrote: what a thing is and where (dim), and verdicts.
 local STYLE_COLORS = {
     d = "|cff9d9d9d",
@@ -126,6 +131,8 @@ local pendingWay, trimNext, lastWayKey
 local objectInfo = {}
 -- Quest links, by quest id: what the client's own quest tooltip does not say.
 local questInfo = {}
+-- Profession links, by skill id: { name, kind, rank, max, title }; rank, max and title are the player's own.
+local skillInfo = {}
 
 local frame, scroll, child, input, button, measure, statusLine
 local blocks = {}
@@ -246,6 +253,13 @@ local function BuildLinkText(token)
         local id, name = body:match("^(%d+)%^(.*)$")
         if id then
             return COLOR_SPELL .. "|Hspell:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
+        end
+    elseif kind == "k" then
+        -- A profession, with what the player has in it (protocol 8): 0 of 0 is not learned.
+        local id, name, group, rank, max, title = body:match("^(%d+)%^([^%^]*)%^?(%a*)%^?(%d*)%^?(%d*)%^?(.*)$")
+        if id then
+            skillInfo[id] = { name = name, kind = group, rank = tonumber(rank), max = tonumber(max), title = title }
+            return COLOR_SKILL .. "|Haicskl:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "o" then
         -- A game object: an altar, a chest, a spot to use an item at. A herb or ore node also says
@@ -602,6 +616,19 @@ local function AddClickLines(link, travel)
     return first
 end
 
+-- The player's skill in a profession and its cap. The client knows them as they are now, but lists nothing under a
+-- heading that is closed in the Skills window (and names them in its own language): then it is what the server sent
+-- with the link, 0 for a profession that is not learned. Nil when neither says it.
+local function OwnSkill(info)
+    for i = 1, GetNumSkillLines() do
+        local name, isHeader, _, rank, _, _, max = GetSkillLineInfo(i)
+        if name == info.name and not isHeader then
+            return rank, max
+        end
+    end
+    return info.rank, info.max
+end
+
 -- Lines to put back on a quest tooltip once the client has filled it: { owner, link, travel, first, at }.
 local lateLines
 
@@ -623,7 +650,26 @@ local function OnLinkEnter(self, link)
     local placeZoneId, placeX, placeY, placeWalk = link:match("^aicloc:(%d+):([%d%.]+):([%d%.]+):?[^:]*:?(.*)$")
     local memberName = link:match("^aicmem:(.+)$")
     local objectId = link:match("^aicobj:(%d+)")
-    if objectId then
+    local skillId = link:match("^aicskl:(%d+)")
+    if skillId then
+        local info = skillInfo[skillId]
+        if not info then
+            return
+        end
+        GameTooltip:AddLine(info.name, 1, 1, 1)
+        if info.kind == "m" or info.kind == "s" then
+            GameTooltip:AddLine(info.kind == "m" and "Main profession" or "Secondary skill", 1, 0.82, 0)
+        end
+        local rank, max = OwnSkill(info)
+        if rank and max and max > 0 then
+            -- The name of the rank came with the link: after the next one is learned it is that of the old one.
+            local title = max == info.max and info.title or ""
+            GameTooltip:AddLine((title ~= "" and title .. ", your skill: " or "Your skill: ") .. rank .. " / " .. max,
+                1, 1, 1)
+        elseif rank then
+            GameTooltip:AddLine("Not learned", 0.6, 0.6, 0.6)
+        end
+    elseif objectId then
         local info = objectInfo[objectId]
         if not info then
             return
@@ -855,6 +901,9 @@ local function CreateBlock()
     local block = CreateFrame("SimpleHTML", nil, child)
     block:SetFontObject(ChatFontNormal)
     ApplyFont(block)
+    if block.SetTextColor then
+        block:SetTextColor(unpack(TEXT_COLOR))
+    end
     block:SetJustifyH("LEFT")
     if block.SetHyperlinksEnabled then
         block:SetHyperlinksEnabled(true)
@@ -1384,6 +1433,9 @@ local function OnServerMessage(message)
                 end
                 for _, info in pairs(questInfo) do
                     info.status = nil
+                end
+                for _, info in pairs(skillInfo) do
+                    info.rank, info.max, info.title = nil, nil, nil
                 end
             end
             if not remembered and not alreadyMarked then
@@ -2060,6 +2112,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             keptWays = db.wayInfo
             objectInfo = db.objectInfo or objectInfo
             questInfo = db.questInfo or questInfo
+            skillInfo = db.skillInfo or skillInfo
             state.restoredEntries = #db.transcript > 0
             for _, saved in ipairs(db.transcript) do
                 local entry = { prefix = saved.prefix, text = saved.text, continued = saved.continued,
@@ -2083,7 +2136,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         SendHello()
     elseif event == "PLAYER_LOGOUT" then
         db.transcript, db.npcInfo, db.dungeonInfo, db.memberInfo, db.placeNames = nil, nil, nil, nil, nil
-        db.objectInfo, db.wayInfo, db.questInfo = nil, nil, nil
+        db.objectInfo, db.wayInfo, db.questInfo, db.skillInfo = nil, nil, nil, nil
         if db.keepTranscript then
             db.transcript = {}
             for _, entry in ipairs(state.entries) do
@@ -2092,7 +2145,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
             db.memberInfo, db.placeNames, db.objectInfo = memberInfo, placeNames, objectInfo
-            db.wayInfo, db.questInfo = wayInfo, questInfo
+            db.wayInfo, db.questInfo, db.skillInfo = wayInfo, questInfo, skillInfo
             -- And the place in it.
             db.atEnd = stickToEnd
             db.scrollOffset = (frame and frame:IsShown()) and scroll:GetVerticalScroll() or restoreOffset

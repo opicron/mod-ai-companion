@@ -18,7 +18,7 @@ Class, level, spec, gear, bags, quest log, reputation, professions, flight point
 A quest you finished, a trainer for another class, a vendor on the other side's turf, a drop that only falls for the Horde, an item only sold during Winter Veil: you get the answer with the reason on the line, not an empty reply and not a wrong one.
 
 **Every name is a link.**
-Hover an item, spell or quest for its tooltip. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
+Hover an item, spell or quest for its tooltip, a profession for your own skill in it. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
 
 **Your whole group counts.**
 "Can we do Zul'Farrak?" checks every member, bots included: level, gear, quests. "Which of my quests are my bots missing?" just works.

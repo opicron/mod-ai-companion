@@ -128,7 +128,7 @@ std::string StyledAsWords(std::string const& linked)
 
         std::string_view const body = std::string_view(linked).substr(i + 2, close - i - 2);
         std::string_view const kind = body.substr(0, body.find(':'));
-        if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad")
+        if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "skill")
             out.append(body.substr(std::min(kind.size() + 1, body.size())));
         else
             out.append(linked, i, close + 2 - i);
@@ -340,10 +340,12 @@ bool LinksThingOf(std::string_view verdict, std::string_view entry)
     return false;
 }
 
-// Whether the kind of a marker is a styled part of a row's words and no link.
+// Whether the kind of a marker is a part of a row's words and no thing of its own: a styled part, or the name of a
+// profession, which is a link for its tooltip alone.
 bool IsStyle(std::string_view kind)
 {
-    return kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money";
+    return kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money"
+        || kind == "skill";
 }
 
 // Whether every entry of a list opens with the same thing and ties it to another one of one kind ("[item] is dropped
