@@ -54,16 +54,13 @@ Answers are short on purpose: the answer first, then one short line for each ite
 <td width="50%" valign="top"><b>"Where can I tame a wind serpent?"</b><br><img src="screenshots/tame-pet.jpg" width="390" alt="Zones with tameable creatures of a pet family"></td>
 <td width="50%" valign="top"><b>"Are there any rare mobs near me worth killing?"</b><br><img src="screenshots/rares.jpg" width="390" alt="Rare creatures nearby, how soon they come back and whether they drop an upgrade"></td>
 </tr>
-</table>
-
-The server can also write the lines itself, with one sentence of the model (`AICompanion.Answer = "rows"`). Each player chooses in the addon's options:
-
-<table>
 <tr>
-<td width="50%" valign="top"><b>"Can my party do Zul'Farrak?"</b><br><img src="screenshots/party-check.jpg" width="390" alt="A member-by-member group check with a verdict"></td>
-<td width="50%" valign="top"><b>"How are my bots set up?"</b><br><img src="screenshots/bot-setup.jpg" width="390" alt="Each bot's spec and the mode it plays in, with a mismatch highlighted"></td>
+<td width="50%" valign="top"><b>"Can my party do Zul'Farrak?"</b><br><img src="screenshots/party-check.jpg" width="390" alt="A member-by-member group check with what is missing"></td>
+<td width="50%" valign="top"><b>"What spec is each of my bots and which role do they play?"</b><br><img src="screenshots/bot-setup.jpg" width="390" alt="Each bot's spec and the mode it plays in"></td>
 </tr>
 </table>
+
+The server can also write the lines itself, with one sentence of the model (`AICompanion.Answer = "rows"`). Each player chooses in the addon's options.
 
 ## Ask it anything you would ask a veteran
 
