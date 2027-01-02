@@ -105,7 +105,7 @@ private:
 
     std::string              _normal;
     std::string              _joined;       // the normal form without its spaces
-    bool                     _leadingThe = false;   // "the" stands in front of more words
+    std::size_t              _article = 0;  // the length of "the ", "a " or "an " in front of more words
     std::vector<std::string> _longWords;    // the words of four letters and more: their slices alone do not prove
                                             // that a name holds the word in one piece
     std::vector<Slice>       _slices;       // each once, sorted by code
@@ -170,8 +170,8 @@ private:
         std::uint32_t Id = 0;
     };
 
-    // One way of holding a name against a query: the query with or without its leading "the", against all names
-    // or against those with a leading "the" read without it.
+    // One way of holding a name against a query: the query with or without its leading article, against all names
+    // or against those with a leading article read without it.
     struct HeadWay
     {
         std::string_view Joined;    // what the name is, read without spaces, when it is the query
@@ -199,7 +199,7 @@ private:
     std::vector<std::uint32_t> _idStarts;       // per name, where its things start in _ids; one more entry
     std::vector<std::uint32_t> _ids;
     std::vector<std::uint16_t> _sliceCounts;    // per name, how many slices it has
-    std::vector<std::uint32_t> _afterThe;       // the names with a leading "the" and more: in the order of what follows
+    std::vector<std::uint32_t> _afterThe;       // the names with a leading article, in the order of what follows
 
     std::vector<std::uint32_t> _sliceCodes;     // every slice some name has, sorted
     std::vector<std::uint32_t> _sliceStarts;    // per slice, where its list starts; one more entry closes the last

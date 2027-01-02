@@ -2,8 +2,10 @@
 
 #include "AICompanionSpellText.h"
 
+#include "CreatureData.h"
 #include "DBCStructure.h"
 #include "Log.h"
+#include "ObjectMgr.h"
 #include "SharedDefines.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
@@ -52,8 +54,7 @@ constexpr std::size_t MaxConditionBytes = 1023;
 // The tick the client assumes where an effect names no period, and its heartbeat.
 constexpr int32 DefaultPeriodMs = 5000;
 
-// No caster is named, so a value is the one of the spell at its own level. A caster's level would come in here,
-// as the number of levels the value has grown by.
+// The server gives every caster the duration of the spell's own level, so that is the one told.
 constexpr int32 OwnLevel = 0;
 
 constexpr int32 MsPerSecond = 1000;
@@ -196,6 +197,8 @@ constexpr uint32 DbcFieldBytes = 4;
 // of texts, one column for each language and a flags word, and the id of the row of description variables.
 constexpr uint32 SpellFields = 234;
 constexpr uint32 SpellIdField = 0;
+constexpr uint32 SpellEffectField = 71;     // one column for each of the three effects
+constexpr uint32 SpellEffectAuraField = 95; // the same
 constexpr uint32 SpellDescriptionField = 170;
 constexpr uint32 SpellAuraTextField = 187;
 constexpr uint32 SpellVariablesField = 232;
@@ -298,6 +301,9 @@ struct TextStore
     std::unordered_map<uint32, SpellTexts>  Spells;       // only the spells that have a text
     std::unordered_map<uint32, std::string> VariableRows; // the rows of description variables, by their id
     std::unordered_set<uint32>              ClientSpells; // every spell of the client file: a text names only these
+
+    // Of a spell, two effects that the core holds in each other's place.
+    std::unordered_map<uint32, std::pair<uint32, uint32>> Swapped;
 };
 
 // World thread only.
@@ -334,17 +340,66 @@ struct Bounds
     double High;
 };
 
-// What an effect does. `levels` is how far the value has grown with the caster's level.
-Bounds Points(SpellInfo const& spell, uint32 index, int32 levels)
+// The place the core holds an effect at that a text names by its place in the client file: of a few spells it swaps
+// two (Envenom, whose damage was told as a chance of 118%).
+uint32 CoreIndex(SpellInfo const& spell, uint32 index)
+{
+    auto const swapped = Texts().Swapped.find(spell.Id);
+    if (swapped == Texts().Swapped.end())
+        return index;
+
+    auto const& [first, second] = swapped->second;
+    return index == first ? second : index == second ? first : index;
+}
+
+// By how much an effect of a creature's spell grows that has no growth per level of its own: a spell marked for it
+// follows the damage creatures do at their level (SpellEffectInfo::CalcValue, the same effects and auras).
+double CreatureGrowth(SpellInfo const& spell, SpellEffectInfo const& effect, SpellCaster const& caster)
+{
+    if (!caster.Creature || !spell.SpellLevel || spell.SpellLevel == caster.Level || effect.RealPointsPerLevel != 0.0f
+        || !spell.HasAttribute(SPELL_ATTR0_SCALES_WITH_CREATURE_LEVEL))
+        return 1.0;
+
+    // (The spell it sets off grows by itself.)
+    SpellInfo const* const triggered = sSpellMgr->GetSpellInfo(effect.TriggerSpell);
+    if (triggered && triggered->HasAttribute(SPELL_ATTR0_SCALES_WITH_CREATURE_LEVEL))
+        return 1.0;
+
+    constexpr uint32 Effects[] = { SPELL_EFFECT_SCHOOL_DAMAGE, SPELL_EFFECT_DUMMY, SPELL_EFFECT_POWER_DRAIN,
+        SPELL_EFFECT_HEALTH_LEECH, SPELL_EFFECT_HEAL, SPELL_EFFECT_WEAPON_DAMAGE, SPELL_EFFECT_POWER_BURN,
+        SPELL_EFFECT_SCRIPT_EFFECT, SPELL_EFFECT_NORMALIZED_WEAPON_DMG, SPELL_EFFECT_FORCE_CAST_WITH_VALUE,
+        SPELL_EFFECT_TRIGGER_SPELL_WITH_VALUE, SPELL_EFFECT_TRIGGER_MISSILE_SPELL_WITH_VALUE };
+    constexpr uint32 Auras[] = { SPELL_AURA_PERIODIC_DAMAGE, SPELL_AURA_DUMMY, SPELL_AURA_PERIODIC_HEAL,
+        SPELL_AURA_DAMAGE_SHIELD, SPELL_AURA_PROC_TRIGGER_DAMAGE, SPELL_AURA_PERIODIC_LEECH,
+        SPELL_AURA_PERIODIC_MANA_LEECH, SPELL_AURA_SCHOOL_ABSORB, SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE };
+    if (std::find(std::begin(Effects), std::end(Effects), uint32(effect.Effect)) == std::end(Effects)
+        && std::find(std::begin(Auras), std::end(Auras), uint32(effect.ApplyAuraName)) == std::end(Auras))
+        return 1.0;
+
+    auto const damage = [&caster](uint32 level) -> double
+    {
+        return sObjectMgr->GetCreatureBaseStats(static_cast<uint8>(level), caster.Creature->unit_class)
+            ->BaseDamage[caster.Creature->expansion];
+    };
+    double const own = damage(spell.SpellLevel);
+    return own > 0.0 ? damage(caster.Level) / own : 1.0;
+}
+
+// What an effect does when `caster` casts the spell.
+Bounds Points(SpellInfo const& spell, uint32 index, SpellCaster const& caster)
 {
     SpellEffectInfo const& effect = spell.Effects[index];
+    int32 const levels = LevelsGrown(spell.Id, caster.Level);
     double const base = effect.BasePoints + std::trunc(double(levels) * effect.RealPointsPerLevel);
+    double const growth = CreatureGrowth(spell, effect, caster);
 
     // The server rolls nothing for DieSides 0 (SpellEffectInfo::CalcValue); the client prints "1 to 0" there.
-    if (effect.DieSides == 0)
-        return { base, base };
+    double const low = effect.DieSides == 0 ? base : base + 1.0;
+    double const high = base + effect.DieSides;
+    if (growth == 1.0)
+        return { low, high };
 
-    return { base + 1.0, base + effect.DieSides };
+    return { std::trunc(low * growth), std::trunc(high * growth) };
 }
 
 // The duration the client prints; 0 or less has no end. Not SpellInfo::GetDuration(): that one drops the sign
@@ -370,16 +425,16 @@ int32 PeriodMs(SpellInfo const& spell, uint32 index)
 
 // "$o": what a periodic effect does over the whole duration. The client multiplies by duration / period as it
 // is, without forming whole ticks: 30 every 3 sec for 10 sec is 100.
-Bounds PeriodicTotal(SpellInfo const& spell, uint32 index, int32 levels)
+Bounds PeriodicTotal(SpellInfo const& spell, uint32 index, SpellCaster const& caster)
 {
-    Bounds const points = Points(spell, index, levels);
+    Bounds const points = Points(spell, index, caster);
     int32 period = static_cast<int32>(spell.Effects[index].Amplitude);
     if (period == 0)
         period = DefaultPeriodMs;
     else if (period < 0)
         return { 0.0, 0.0 };
 
-    int64 duration = DurationMs(spell, levels);
+    int64 duration = DurationMs(spell, OwnLevel);
     if (duration <= 0)
         return { 0.0, 0.0 };
 
@@ -743,7 +798,7 @@ bool IsSpellValue(std::string_view name)
 
 // The value of a spell that an expression names (see IsSpellValue). Unlike in a text, the points keep their
 // sign, the duration is in seconds and the period in milliseconds.
-double NamedValue(SpellInfo const& spell, std::string_view name)
+double NamedValue(SpellInfo const& spell, std::string_view name, SpellCaster const& caster)
 {
     if (name.size() == 1)
     {
@@ -758,15 +813,15 @@ double NamedValue(SpellInfo const& spell, std::string_view name)
         }
     }
 
-    uint32 const index = static_cast<uint32>(name.back() - '1');
+    uint32 const index = CoreIndex(spell, static_cast<uint32>(name.back() - '1'));
     SpellEffectInfo const& effect = spell.Effects[index];
     if (name.size() == 3)
         return effect.BonusMultiplier;
 
     switch (name[0])
     {
-        case 'm': return Points(spell, index, OwnLevel).Low;
-        case 'M': return Points(spell, index, OwnLevel).High;
+        case 'm': return Points(spell, index, caster).Low;
+        case 'M': return Points(spell, index, caster).High;
         case 'a':
         case 'A': return effect.RadiusEntry ? effect.RadiusEntry->RadiusMin : 0.0;
         case 'x':
@@ -813,8 +868,8 @@ double Number(std::string_view token)
 class Expression
 {
 public:
-    Expression(std::string_view source, SpellInfo const& spell, Variables const& variables)
-        : _source(source), _spell(spell), _variables(variables) { }
+    Expression(std::string_view source, SpellInfo const& spell, Variables const& variables, SpellCaster const& caster)
+        : _source(source), _spell(spell), _variables(variables), _caster(caster) { }
 
     Outcome Evaluate(double& value)
     {
@@ -984,7 +1039,7 @@ private:
         if (!spell)
             Stop(Outcome::Failed);
 
-        Push(spell ? NamedValue(*spell, name) : 0.0);
+        Push(spell ? NamedValue(*spell, name, _caster) : 0.0);
         return true;
     }
 
@@ -1081,6 +1136,7 @@ private:
     std::string_view    _source;
     SpellInfo const&    _spell;
     Variables const&    _variables;
+    SpellCaster const&  _caster;
     std::vector<double> _stack;
     Outcome             _outcome = Outcome::Value;
 };
@@ -1151,6 +1207,8 @@ void GenderWords(std::string_view text, std::size_t& pos, std::string& piece)
 class Renderer
 {
 public:
+    explicit Renderer(SpellCaster const& caster) : _caster(caster) { }
+
     // The description variables of the spell, from the text of its row.
     void Define(SpellInfo const& spell, std::string_view text)
     {
@@ -1311,17 +1369,18 @@ private:
     }
 
     // What a letter stands for. False: it is no placeholder (among them "c" and "p", the cost for a player).
-    bool Letter(SpellInfo const& spell, char letter, uint32 index, double factor, std::string& piece)
+    bool Letter(SpellInfo const& spell, char letter, uint32 place, double factor, std::string& piece)
     {
+        uint32 const index = CoreIndex(spell, place);
         SpellEffectInfo const& effect = spell.Effects[index];
         switch (letter)
         {
             case 's':
             case 'S':
             case 'm':
-            case 'M': piece = FormatPoints(letter, Points(spell, index, OwnLevel), factor); break;
+            case 'M': piece = FormatPoints(letter, Points(spell, index, _caster), factor); break;
             case 'o':
-            case 'O': piece = FormatPoints(letter, PeriodicTotal(spell, index, OwnLevel), factor); break;
+            case 'O': piece = FormatPoints(letter, PeriodicTotal(spell, index, _caster), factor); break;
             case 'd':
             case 'D': piece = FormatDuration(DurationMs(spell, OwnLevel)); break;
             case 't':
@@ -1419,7 +1478,7 @@ private:
         }
 
         Computed result;
-        result.How = Expression(source, spell, _variables).Evaluate(result.Value);
+        result.How = Expression(source, spell, _variables, _caster).Evaluate(result.Value);
         if (result.How == Outcome::Value)
         {
             result.Text = Fixed(result.Value, decimals);
@@ -1518,10 +1577,11 @@ private:
         _lastKnown = true;
     }
 
-    Variables _variables;
-    int64     _last = 0;         // the number a following "$l" agrees with
-    bool      _lastKnown = true; // false behind a value that was not computed
-    uint32    _depth = 0;        // "$?" branches being rendered
+    SpellCaster _caster;
+    Variables   _variables;
+    int64       _last = 0;         // the number a following "$l" agrees with
+    bool        _lastKnown = true; // false behind a value that was not computed
+    uint32      _depth = 0;        // "$?" branches being rendered
 };
 
 bool IsHex(char c) { return IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
@@ -1576,7 +1636,7 @@ std::string Clean(std::string_view text)
     return out;
 }
 
-std::string Render(uint32 spellId, bool auraText)
+std::string Render(uint32 spellId, bool auraText, SpellCaster const& caster)
 {
     TextStore const& store = Texts();
     auto const texts = store.Spells.find(spellId);
@@ -1589,7 +1649,7 @@ std::string Render(uint32 spellId, bool auraText)
     if (raw.empty() || !spell)
         return {};
 
-    Renderer renderer;
+    Renderer renderer(caster);
     if (uint32 const row = texts->second.VariablesId)
     {
         // A row the file does not have defines nothing, for the client as well; a file that was not read leaves
@@ -1605,12 +1665,24 @@ std::string Render(uint32 spellId, bool auraText)
 }
 }
 
+int32 LevelsGrown(uint32 spellId, uint32 casterLevel)
+{
+    SpellInfo const* const spell = casterLevel ? sSpellMgr->GetSpellInfo(spellId) : nullptr;
+    if (!spell)
+        return 0;
+
+    uint32 const level = spell->MaxLevel && casterLevel > spell->MaxLevel ? spell->MaxLevel
+        : std::max(casterLevel, spell->BaseLevel);
+    return static_cast<int32>(level) - static_cast<int32>(std::max(spell->BaseLevel, spell->SpellLevel));
+}
+
 std::size_t LoadSpellTexts()
 {
     TextStore& store = Texts();
     store.Spells.clear();
     store.VariableRows.clear();
     store.ClientSpells.clear();
+    store.Swapped.clear();
 
     std::string const folder = sWorld->GetDataPath() + "dbc/";
     DbcFile spells;
@@ -1627,6 +1699,19 @@ std::size_t LoadSpellTexts()
     {
         uint32 const spellId = spells.Field(record, SpellIdField);
         store.ClientSpells.insert(spellId);
+        if (SpellInfo const* const info = sSpellMgr->GetSpellInfo(spellId))
+        {
+            auto const same = [&](uint32 inFile, uint32 inCore)
+            {
+                return spells.Field(record, SpellEffectField + inFile) == info->Effects[inCore].Effect
+                    && spells.Field(record, SpellEffectAuraField + inFile) == info->Effects[inCore].ApplyAuraName;
+            };
+            for (uint32 first = 0; first < MAX_SPELL_EFFECTS; ++first)
+                for (uint32 second = first + 1; second < MAX_SPELL_EFFECTS; ++second)
+                    if (!same(first, first) && !same(second, second) && same(first, second) && same(second, first))
+                        store.Swapped[spellId] = { first, second };
+        }
+
         std::string_view const description = spells.Text(record, SpellDescriptionField + locale);
         std::string_view const auraText = spells.Text(record, SpellAuraTextField + locale);
         if (description.empty() && auraText.empty())
@@ -1653,14 +1738,30 @@ std::size_t LoadSpellTexts()
     return store.Spells.size();
 }
 
-std::string SpellDescription(uint32 spellId)
+void EachClientRow(std::string const& file, uint32 fields, std::function<void(
+    std::function<uint32(uint32)> const& number, std::function<std::string(uint32)> const& text)> const& read)
 {
-    return Render(spellId, false);
+    std::string const path = sWorld->GetDataPath() + "dbc/" + file;
+    DbcFile rows;
+    if (std::string const unusable = ReadDbc(path, fields, rows); !unusable.empty())
+    {
+        LOG_ERROR("module.aicompanion", "mod-ai-companion: {} {}: the lookups do without it", path, unusable);
+        return;
+    }
+
+    for (uint32 record = 0; record < rows.Records; ++record)
+        read([&rows, record](uint32 field) { return rows.Field(record, field); },
+            [&rows, record](uint32 field) { return std::string(rows.Text(record, field)); });
+}
+
+std::string SpellDescription(uint32 spellId, SpellCaster const& caster)
+{
+    return Render(spellId, false, caster);
 }
 
 std::string SpellAuraText(uint32 spellId)
 {
-    return Render(spellId, true);
+    return Render(spellId, true, {});
 }
 
 std::string WithoutUnknown(std::string text)

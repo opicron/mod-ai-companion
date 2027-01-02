@@ -150,9 +150,11 @@ bool HoldsCode(std::string_view line)
     return false;
 }
 
-std::string CountLine(std::size_t hidden)
+// With what the entries are, where their lookup says it (RowBook::NoteEntries).
+std::string CountLine(std::size_t hidden, RowBook const& rows, std::uint16_t lookup)
 {
-    return "(" + std::to_string(hidden) + " more not shown)";
+    std::string const what = lookup ? rows.Lookups()[lookup - 1].Entries : std::string();
+    return "(" + std::to_string(hidden) + " more not shown" + (what.empty() ? what : ", " + what) + ")";
 }
 
 // The same under one of several lists with a head of its own ("[boss] drops these."), saying whose it counts: two
@@ -2484,7 +2486,8 @@ ComposedAnswer ComposeAnswer(std::string_view finalText, RowBook const& rows, st
             countLine.Hidden = count->second;
             countLine.List = rows.ListOf(row);
             std::string const whose = several ? headLink(row) : std::string();
-            countLine.Text = whose.empty() ? CountLine(count->second) : CountLineOf(whose, count->second);
+            countLine.Text = whose.empty() ? CountLine(count->second, rows, rows.LookupOf(row))
+                                            : CountLineOf(whose, count->second);
             answer.Lines.push_back(std::move(countLine));
         }
 
@@ -2955,7 +2958,8 @@ void RowStream::CloseList(std::uint16_t next, RowBook const& rows, StreamHooks c
         [&rows](std::uint16_t other) { return !HeadLink(rows, other).empty(); });
     count.Kind = AnswerLine::Type::Count;
     count.List = id;
-    count.Text = whose.empty() || !several ? CountLine(count.Hidden) : CountLineOf(whose, count.Hidden);
+    count.Text = whose.empty() || !several ? CountLine(count.Hidden, rows, list.Lookup)
+                                           : CountLineOf(whose, count.Hidden);
     _counted.insert(id);
     Say(std::move(count));
 }
@@ -3775,6 +3779,18 @@ void ComposeSelfTests(std::function<void(bool holds, char const* what)> const& e
             && both.Lines[7].Text == "(of [[npc:2]]: 7 more not shown)" && only.Lines.size() == 4
             && only.Lines[3].Text == "(7 more not shown)",
             "two bosses with as much more to drop each: every count line says whose it is, one alone does not");
+
+        RowBook slots;
+        slots.BeginLookup("me", "{}");
+        slots.NoteEntries("other gear slots");
+        listing = Entry(slots, "Verdict (worked out by the server): behind in 3 slots.", "You are behind in 3 slots.");
+        for (int i = 1; i <= 8; ++i)
+            listing += Entry(slots, "- item:" + std::to_string(i), "[[item:" + std::to_string(i) + "]] beats yours.");
+
+        slots.EndLookup(KeepTopRows(slots.AdoptMarkers(listing), 3, slots), true);
+        ComposedAnswer const gear = ComposeAnswer("R1\nR2\nR3\nR4\n", slots, {}, hooks);
+        expect(gear.Lines.size() == 5 && gear.Lines.back().Text == "(5 more not shown, other gear slots)",
+            "a count line says what it counts where the lookup told what its entries are");
     }
 
     // Verdicts adopted from marker text.

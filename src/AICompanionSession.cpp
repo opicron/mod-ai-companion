@@ -1813,6 +1813,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
         of != recorded.end() && of->is_number_unsigned() && says != recorded.end() && says->is_string())
         job.Rows.NoteCountOf(of->get<std::size_t>(), says->get<std::string>());
 
+    if (auto const entries = recorded.find("entries"); entries != recorded.end() && entries->is_string())
+        job.Rows.NoteEntries(entries->get<std::string>());
+
     if (auto const first = recorded.find("read_first"); first != recorded.end() && first->is_number_unsigned())
         job.Rows.NoteReadFirst(first->get<std::size_t>());
 
@@ -2000,6 +2003,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
                 job.Lookups.back()["count_of"] = job.Rows.Lookups().back().CountOf;
                 job.Lookups.back()["count_says"] = job.Rows.Lookups().back().CountSays;
             }
+
+            if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().Entries.empty())
+                job.Lookups.back()["entries"] = job.Rows.Lookups().back().Entries;
 
             if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().ReadFirst)
                 job.Lookups.back()["read_first"] = *job.Rows.Lookups().back().ReadFirst;

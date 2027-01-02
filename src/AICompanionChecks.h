@@ -428,6 +428,7 @@ public:
         bool                     Nearest = false; // its list is the nearest few of many (NoteNearest)
         std::size_t              CountOf = 0;     // its list is counted by this part of what it lists (NoteCountOf)
         std::string              CountSays;       // what is counted, in words; empty: a conclusion has told it
+        std::string              Entries;         // what its entries are, for the count line (NoteEntries)
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
@@ -484,6 +485,9 @@ public:
     // that in the place of `part` (CodelessView), which it took for the whole. Empty where the lookup's conclusion has
     // told how many there are: that model reads no number then.
     void NoteCountOf(std::size_t part, std::string says);
+    // What the entries of the lookup that is running are ("other gear slots"), for the line under an answer of rows
+    // that counts those it leaves out: "2 more" under slots that a conclusion had counted read as two of any kind.
+    void NoteEntries(std::string what);
     // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
     // later only the entries with a row (CodelessView). In an answer of rows they come with the lookup's opening

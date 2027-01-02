@@ -10,12 +10,15 @@ namespace AICompanion
 {
 namespace
 {
-// The article that does not count at the start of a name, as it stands in a normal form in front of more words.
-constexpr std::string_view LeadingThe = "the ";
-
-bool HasLeadingThe(std::string_view normal)
+// The length of the article that does not count at the start of a name, with its space, as it stands in a normal form
+// in front of more words; 0 without one.
+std::size_t LeadingArticle(std::string_view normal)
 {
-    return normal.size() > LeadingThe.size() && normal.substr(0, LeadingThe.size()) == LeadingThe;
+    for (std::string_view const article : { "the ", "a ", "an " })
+        if (normal.size() > article.size() && normal.starts_with(article))
+            return article.size();
+
+    return 0;
 }
 
 // A name's count of the slices it shares with a query fits a byte: a query has at most MaxNameQueryBytes slices.
@@ -410,7 +413,7 @@ NameQuery::NameQuery(std::string_view text) : _normal(NormalName(text.substr(0, 
         });
     });
 
-    _leadingThe = HasLeadingThe(_normal);
+    _article = LeadingArticle(_normal);
 
     // Each slice once; one that any word needs is needed.
     std::sort(_slices.begin(), _slices.end(), [](Slice const& a, Slice const& b)
@@ -474,8 +477,7 @@ void NameIndex::Seal()
     {
         if (_textStarts.empty() || added.Normal != last)
         {
-            // Among names with a leading "the" the order is that of what follows it, because all begin alike.
-            if (HasLeadingThe(added.Normal))
+            if (LeadingArticle(added.Normal))
                 _afterThe.push_back(static_cast<std::uint32_t>(_textStarts.size()));
 
             _textStarts.push_back(static_cast<std::uint32_t>(_text.size()));
@@ -491,6 +493,14 @@ void NameIndex::Seal()
 
     _textStarts.push_back(static_cast<std::uint32_t>(_text.size()));
     _idStarts.push_back(static_cast<std::uint32_t>(_ids.size()));
+    _sliceCounts.assign(names, 0); // (Text goes by it.)
+    std::sort(_afterThe.begin(), _afterThe.end(), [this](std::uint32_t a, std::uint32_t b)
+    {
+        std::string_view const left = Text(a);
+        std::string_view const right = Text(b);
+        int const order = CompareJoined(left.substr(LeadingArticle(left)), right.substr(LeadingArticle(right)));
+        return order ? order < 0 : a < b;
+    });
     // The collected rows are given back here, before the lists are built. Swapped with an empty vector: an
     // assignment of {} empties a vector and keeps its buffer, the room of every row for as long as the index lives.
     std::vector<Added>().swap(_added);
@@ -503,7 +513,6 @@ void NameIndex::Seal()
                                                         // down, where the next name of its list goes
     std::vector<std::uint16_t> places;                  // the slices of every name, one name behind the other
     places.reserve(letters);                            // a word has as many slices as letters
-    _sliceCounts.assign(names, 0);
     for (std::uint32_t name = 0; name < names; ++name)
     {
         SlicesOfNormal(Text(name), slices);
@@ -613,7 +622,7 @@ std::size_t NameIndex::Reads(NameQuery const& query) const
     return reads;
 }
 
-// The names in the order of their joined forms, or with `afterThe` those with a leading "the" in the order of
+// The names in the order of their joined forms, or with `afterThe` those with a leading article in the order of
 // what follows it: how many there are, and the name and the text to compare at a place.
 std::size_t NameIndex::JoinedCount(bool afterThe) const
 {
@@ -627,7 +636,8 @@ std::uint32_t NameIndex::JoinedName(bool afterThe, std::size_t place) const
 
 std::string_view NameIndex::JoinedText(bool afterThe, std::size_t place) const
 {
-    return Text(JoinedName(afterThe, place)).substr(afterThe ? LeadingThe.size() : 0);
+    std::string_view const text = Text(JoinedName(afterThe, place));
+    return text.substr(afterThe ? LeadingArticle(text) : 0);
 }
 
 // Calls visit(name) for every name that is the query of a way, read without spaces, and returns the place behind
@@ -671,9 +681,9 @@ void NameIndex::WalkStarts(HeadWay const& way, std::size_t place, Visit&& visit)
     }
 }
 
-// The ways a name can be the query or begin with it, where a leading "the" counts on neither side ("barrens" is
-// The Barrens, "the deadmines" is Deadmines): every name against the query, the names with a leading "the" read
-// without it, and every name against the query without its "the". A "the" on both sides needs no way of its own,
+// The ways a name can be the query or begin with it, where a leading article counts on neither side ("barrens" is
+// The Barrens, "the deadmines" is Deadmines): every name against the query, the names with a leading article read
+// without it, and every name against the query without its own. The same one on both sides needs no way of its own,
 // since both then begin alike. Returns how many of the three there are.
 std::size_t NameIndex::HeadWays(NameQuery const& query, std::array<HeadWay, 3>& ways) const
 {
@@ -681,10 +691,10 @@ std::size_t NameIndex::HeadWays(NameQuery const& query, std::array<HeadWay, 3>& 
     std::string_view const normal = query._normal;
     ways[0] = { joined, normal, false };
     ways[1] = { joined, normal, true };
-    if (!query._leadingThe)
+    if (!query._article)
         return 2;
 
-    ways[2] = { joined.substr(LeadingThe.size() - 1), normal.substr(LeadingThe.size()), false };
+    ways[2] = { joined.substr(query._article - 1), normal.substr(query._article), false };
     return 3;
 }
 
@@ -939,12 +949,11 @@ NameFound NameIndex::Find(NameQuery const& query, std::size_t limit) const
         // The next name is the closest that is not the first with more words, of which the query shares no slice:
         // Raw Longjaw Mud Snapper is no other reading of "lonjaw mud snapper" than Longjaw Mud Snapper, while
         // "whep bone dust" may well be Whelp Bone Dust. Only while the first name accounts for the query's words, a
-        // leading "the" aside. Weighed over every close name, not the few kept, so that what is clear does not hang
+        // leading article aside. Weighed over every close name, not the few kept, so that what is clear does not hang
         // on how many names were asked for.
         Ranked const& first = nearest.Kept()[0];
         std::string_view const normal = query._normal;
-        bool const accounted = AccountsForWords(Text(first.Name),
-            query._leadingThe ? normal.substr(LeadingThe.size()) : normal);
+        bool const accounted = AccountsForWords(Text(first.Name), normal.substr(query._article));
         Ranked next;
         bool any = false;
         for (std::size_t i = 0; i < kept; ++i)
@@ -1467,6 +1476,16 @@ std::vector<std::string> RunNameSelfTests(std::size_t& passed)
             && in(city, NameTier::Prefix) == 2 && in(farm, NameTier::Exact) == 2
             && at(places, farm) == "stonefield farm" && tier(farm, 1) == NameTier::Exact,
             "\"the\" and spaces count on neither side, and the name as written comes before its variant");
+        NameIndex articles;
+        fill(articles, 300, { "A Crystalforged Darkrune", "The Darkstone", "An Earnest Proposition", "Bonds", "A" });
+        articles.Seal();
+        expect(at(articles, articles.Find("crystalforged darkrune", 8)) == "a crystalforged darkrune"
+            && tier(articles.Find("crystalforged darkrune", 8)) == NameTier::Exact
+            && tier(articles.Find("earnest proposition", 8)) == NameTier::Exact
+            && tier(articles.Find("darkstone", 8)) == NameTier::Exact
+            && tier(articles.Find("a bonds", 8)) == NameTier::Exact
+            && tier(articles.Find("crystalforged", 8)) == NameTier::Prefix,
+            "\"a\" and \"an\" count as little as \"the\" at the start of a name");
         // Rule 3 read as "the only match of the kind": the only name that starts with the query is not taken
         // while another name holds the word, and both are listed. "river's" matches one name as written.
         NameFound const river = places.Find("river", 8);

@@ -2654,6 +2654,12 @@ void RowBook::NoteCountOf(std::size_t part, std::string says)
     _lookups[_openLookup - 1].CountSays = std::move(says);
 }
 
+void RowBook::NoteEntries(std::string what)
+{
+    if (_openLookup)
+        _lookups[_openLookup - 1].Entries = std::move(what);
+}
+
 void RowBook::NoteReadFirst(std::size_t entries)
 {
     if (_openLookup)
@@ -3261,6 +3267,9 @@ nlohmann::json RowBook::Meta() const
             lookups.back()["count_says"] = lookup.CountSays;
         }
 
+        if (!lookup.Entries.empty())
+            lookups.back()["entries"] = lookup.Entries;
+
         if (lookup.ReadFirst)
             lookups.back()["read_first"] = *lookup.ReadFirst;
 
@@ -3448,6 +3457,7 @@ void RowBook::LoadMeta(nlohmann::json const& meta)
             lookup.SaysWhole = flag(entry, "says_whole", false);
             lookup.CountOf = number(entry, "count_of");
             lookup.CountSays = text(entry, "count_says");
+            lookup.Entries = text(entry, "entries");
             if (field(entry, "read_first"))
                 lookup.ReadFirst = number(entry, "read_first");
 
@@ -4625,9 +4635,54 @@ std::string CountNote(RowBook::CutLine const& note, std::size_t picked, std::siz
         "player, the others are plain lines" + (note.Ranked ? ", which rank lower.)" : ".)");
 }
 
+// The sentences of a conclusion's own line that the row's words in front of it do not have word for word: both end with
+// " You have none.", and a model that reads the two was told it twice.
+std::string NewSentences(std::string_view own, std::string_view shows)
+{
+    std::string out;
+    for (std::size_t from = 0; from < own.size();)
+    {
+        std::size_t const stop = own.find(". ", from);
+        std::size_t const end = stop == std::string_view::npos ? own.size() : stop + 1;
+        std::string_view const sentence = own.substr(from, end - from);
+        std::size_t const at = sentence.back() == '.' ? shows.find(sentence) : std::string_view::npos;
+        std::size_t const behind = at == std::string_view::npos ? at : at + sentence.size();
+        if (at == std::string_view::npos || (at && shows[at - 1] != ' ')
+            || (behind < shows.size() && shows[behind] != ' '))
+            out += (out.empty() ? "" : " ") + std::string(sentence);
+
+        from = end + 1;
+    }
+
+    return out;
+}
+
+// A text with each marker of a place as that place's name alone.
+std::string PlacesByName(std::string_view text)
+{
+    std::string out;
+    for (std::size_t i = 0; i < text.size();)
+    {
+        std::size_t const close = text.compare(i, 6, "[[loc:") == 0 ? MarkerEnd(text, i) : std::string_view::npos;
+        PlaceMarker place;
+        if (close == std::string_view::npos || !ReadPlace(text.substr(i + 2, close - i - 2), place)
+            || place.Label.empty())
+        {
+            out += text[i++];
+            continue;
+        }
+
+        out += place.Label;
+        i = close + 2;
+    }
+
+    return out;
+}
+
 // The row of an entry in front of the entry's own line: "<the row in plain words>. Also: <the line>". The
 // line keeps its indent and its bullet, that of a conclusion (`concludes`) its opening words up to the colon. A line
-// that opens with the row's very words, as a sentence, adds only what follows them.
+// that opens with the row's very words, as a sentence, adds only what follows them, and one that is the row with its
+// places by name adds nothing.
 std::string WithRowWords(std::string const& line, std::string const& shows, bool concludes)
 {
     std::size_t text = std::min(line.find_first_not_of(' '), line.size());
@@ -4654,8 +4709,11 @@ std::string WithRowWords(std::string const& line, std::string const& shows, bool
     bool const sentence = std::string_view(".!?").find(shows.back()) != std::string_view::npos;
     if (own == shows || (sentence && StartsWith(own, shows)))
         own = Trimmed(own.substr(shows.size()));
+    else if (own == PlacesByName(shows))
+        own = {};
 
-    return own.empty() ? out : out + " Also: " + std::string(own);
+    std::string const more = concludes ? NewSentences(own, shows) : std::string(own);
+    return more.empty() ? out : out + " Also: " + more;
 }
 
 // A place's name as the label of its marker. Of one too long for that the shorter half stays: the part of the zone,
@@ -7321,6 +7379,14 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
     expect(CodelessView("- item:7 Ring: score 8 ^pick:has the highest gain (+8) || handle R2\n")
         == "- item:7 Ring: score 8 - Verdict (worked out by the server): this entry has the highest gain (+8)\n",
         "without codes the server's remark on an entry is said on its line");
+    {
+        RowBook one;
+        std::string const tag = one.Add("3 more sell it in [[loc:14:44.8:17.5:Durotar]] and 2 more zones.");
+        expect(CodelessView("- 3 more sell it in Durotar and 2 more zones." + tag + "\n", &one,
+                   [](std::string const& row) { return row; })
+                == "- 3 more sell it in [[loc:14:44.8:17.5:Durotar]] and 2 more zones.\n",
+            "an entry whose own line is its row with the places by name is read once");
+    }
     expect(CodelessView("- zone 1 ^pick:is listed first\n- zone 2\n")
         == "- zone 1 - Verdict (worked out by the server): this entry is listed first\n- zone 2\n",
         "a remark on an entry that has no code is said the same way");
@@ -7664,6 +7730,16 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                     == verdict + "[npc:5], Trainer, stands in Y. Also: npc:5 Ann, a trainer\n" + verdict
                        + "She teaches 6 spells. Also: not for you\n",
                 "a conclusion that goes on from one above it is read as what it adds");
+        }
+        {
+            RowBook book;
+            std::string const verdict = "Verdict (worked out by the server): ";
+            std::string const text = verdict + "item:9 Coin buys 19 things. From level 74. You have none. Go to npc:5."
+                + book.Add("[[item:9]] buys 19 things. From level 74. You have none.", RowKind::Verdict) + "\n";
+            expect(CodelessView(text, &book, plain)
+                    == verdict + "[item:9] buys 19 things. From level 74. You have none. Also: item:9 Coin buys 19 "
+                       "things. Go to npc:5.\n",
+                "a sentence that a conclusion's row and its own line both have is read once");
         }
         {
             // A place carries its name in its marker: the longest name in front, else the zone's.
