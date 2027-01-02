@@ -870,6 +870,10 @@ std::string WithoutWalks(std::string_view text);
 // in its place. Empty for the kinds that do exist.
 std::string UnknownMarkerText(std::string_view marker);
 
+// What a tooltip says ("(skill 300)"), behind the name it belongs to in a text the model reads: " (tooltip: skill
+// 300)". As a bare "(skill 300)" it was one more fact to tell, and the player has it in the tooltip.
+std::string TipWords(std::string_view text);
+
 // "see quest:123 for that" becomes "see [[quest:123]] for that": an id written without its brackets
 // is still a reference. Ids inside markers are left alone.
 std::string WrapBareIds(std::string const& text);

@@ -56,8 +56,9 @@
 // Because every backslash from the model is doubled, the server can embed its
 // own sequences that the model cannot forge. Links use them, with fields
 // separated by '^':
-//   \Li<entry>^<quality>^<name>[^<made with>]\E          item; the profession and skill that make it ("Engineering
-//                                                        240") from protocol 9
+//   \Li<entry>^<quality>^<name>[^<made with>[^<takes>]]\E   item; the profession and skill that make it
+//                                                        ("Engineering 240") from protocol 9; the ingredients of
+//                                                        that same recipe ("3859x1,10505x2") from protocol 10
 //   \Lq<id>^<level>^<title>[^<required level>^<status>]\E   quest; the level it is taken from and how far the
 //                                                        player is with it (active, ready, failed, done; empty:
 //                                                        none of these) from protocol 5
@@ -71,8 +72,9 @@
 //                                                        enchant the profession and skill it asks for
 //                                                        ("Enchanting 300") from protocol 9
 //   \Lh\E                                               nothing to draw: words that only the model reads, since
-//                                                        the tooltip of the link in front says them. Protocol 9; an
-//                                                        older addon gets the words, dim
+//                                                        the tooltip of the link in front says them. Protocol 9, for
+//                                                        the ingredients of an item 10; an older addon gets the
+//                                                        words, dim
 //   \Lt<style>^<text>\E                                  a styled part of a row; style is d (dim),
 //                                                        g (good), w (warn) or b (bad). Protocol 2.
 //   \L$<copper>\E                                        an amount of money, drawn as coins. Protocol 2.
@@ -108,8 +110,8 @@ constexpr std::size_t      EnvelopeLength = sizeof(Envelope) - 1;
 // 2: styled parts and money tokens; 3: place links with a label; 4: a node's skill and a dungeon's levels in links;
 // 5: what NPC and quest links say of the player who asked, as it is when the link is sent; 6: how far a walk leads to a
 // place, behind the label of its link; 7: the addon says which form of answer the player wants; 8: profession links;
-// 9: the skill a recipe asks for in the link of what it makes, and no longer in the text
-constexpr unsigned         ProtocolVersion = 9;
+// 9: the skill a recipe asks for in the link of what it makes, and no longer in the text; 10: likewise its ingredients
+constexpr unsigned         ProtocolVersion = 10;
 constexpr std::size_t      MaxWireLength = 255;
 constexpr std::size_t      MaxIdLength = 8;
 // Envelope + "D~" + id + "~" leaves this much for escaped text.

@@ -18,7 +18,7 @@ Class, level, spec, gear, bags, quest log, reputation, professions, flight point
 A quest you finished, a trainer for another class, a vendor on the other side's turf, a drop that only falls for the Horde, an item only sold during Winter Veil: you get the answer with the reason on the line, not an empty reply and not a wrong one.
 
 **Every name is a link.**
-Hover an item, spell or quest for its tooltip, a profession for your own skill in it, an enchant or a crafted item for the skill it takes: what a tooltip can say stays out of the sentence. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
+Hover an item, spell or quest for its tooltip, a profession for your own skill in it, an enchant for the skill it takes, a crafted item for its skill and ingredients with how many you carry: what a tooltip can say stays out of the sentence. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
 
 **Your whole group counts.**
 "Can we do Zul'Farrak?" checks every member, bots included: level, gear, quests. "Which of my quests are my bots missing?" just works.
@@ -88,6 +88,7 @@ The server can also write the lines itself, with one sentence of the model (`AIC
 **Your character**
 - *Which talents should I take? What can I train right now?*
 - *How do I gain reputation with Timbermaw Hold? What do I get at Revered?*
+- *Which achievement am I closest to? How do I get World Explorer? What titles can I earn?*
 - *What can I craft right now that still gives skill points? Where can I mine tin around here?*
 - *Where do I learn riding, and what does it cost?*
 
@@ -132,6 +133,7 @@ The companion does not just hold facts, it follows the threads between them: an 
 | **Travel** | Flight points you have and lack, the way to a place or to a dungeon's door over flights, boats, zeppelins and portals, for you or for another side or starting town | **Flight masters**, **boats**, **zones** |
 | **Nearby** | The nearest vendor, repairer, trainer, innkeeper, flight master, banker, mailbox; who sells something you name; the nearest trainer for each of your professions | **Creatures** with distance and direction, the **items** they sell |
 | **Reputation** | Every standing, how to gain it with a faction and what one kill gives your character, what each standing unlocks | **Quests**, **creatures**, **items** sold at a standing |
+| **Achievements and titles** | How many you have and their points, what is nearest to done, a named one with its parts and how far you are; the titles you hold, those your level can earn and what gives them | **Reputation**, **items** it gives |
 | **Your character** | Gear upgrades for every slot, whether your gear is ok for your level, what is in your bags and bank, what you can safely sell | **Items** with sources, **vendors** |
 | **Your party** | Each member's level, class, gear, bag space, durability, how their quest logs differ from yours; for a bot its talents and mode | **Members**, **quests**, **items** |
 | **Events** | When a holiday runs; NPCs, quests and vendor stock that only exist during one | **Creatures**, **quests**, **items** |
@@ -220,6 +222,7 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `party_status` | Bag space, durability and quest differences of your group. |
 | `flight_paths` | Your faction's flight points, known or not, the flights to take to a town or to a dungeon's door, and the boats and zeppelins that stop there. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
+| `achievements` | Achievements earned and nearest to done, or one by name with its parts and your progress; your titles and how to get one. |
 | `zone_info` | A zone's level range and the zones that fit your level. |
 | `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |

@@ -129,9 +129,8 @@ std::string StyledAsWords(std::string const& linked)
         std::string_view const body = std::string_view(linked).substr(i + 2, close - i - 2);
         std::string_view const kind = body.substr(0, body.find(':'));
         if (kind == "tip")
-            out += ' ';
-
-        if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "skill" || kind == "tip")
+            out += TipWords(body.substr(std::min(kind.size() + 1, body.size())));
+        else if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "skill")
             out.append(body.substr(std::min(kind.size() + 1, body.size())));
         else
             out.append(linked, i, close + 2 - i);

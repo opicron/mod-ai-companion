@@ -6515,6 +6515,14 @@ bool HoldsName(std::string_view text, std::string const& name)
 }
 }
 
+std::string TipWords(std::string_view text)
+{
+    if (text.starts_with('(') && text.ends_with(')'))
+        text = text.substr(1, text.size() - 2);
+
+    return " (tooltip: " + std::string(text) + ")";
+}
+
 std::string DeltaProblem(std::string_view piece)
 {
     if (piece.size() > DeltaBudget)
@@ -7072,6 +7080,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(ExpandRows("R6 is for you.", sentences) == "[[spell:20034]] is for you."
             && UnknownMarkerText("[[tip:(skill 300)]]").empty(),
             "what a tooltip says is no part of a row's name and no unknown marker");
+        expect(TipWords("(skill 300)") == " (tooltip: skill 300)" && TipWords("x") == " (tooltip: x)",
+            "what a tooltip says is told to the model as that");
         std::map<std::string, std::string> skills;
         CollectLinkTargets(*sentences.Find(5), [](std::string_view) { return std::string(); }, skills, 10);
         expect(skills.size() == 1 && LinkListed("Raise First Aid to 225, Firstly.", skills)

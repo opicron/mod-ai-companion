@@ -155,6 +155,10 @@ void CollectLinkNames(std::string_view text, LinkNames& names);
 // words are listed too, with an empty marker: such a name stays as written ("Gnomeregan Exiles").
 void CollectDungeonNames(LinkNames& names);
 
+// A holiday that a lookup of the question was about and a quest of the same name (Pilgrim's Bounty): that name stays
+// as written, with no link. The rows and the texts name the quest by its id.
+void KeepHolidayNames(LinkNames& names, RowBook const& rows);
+
 // For an answer the model writes alone: adds what a lookup result links to the link list of its question, each
 // thing under the name its link shows. That is every id the text names and everything the rows link that the
 // result gives a code: spells and places among them, which stand in no text. Every thing of a name is kept,
@@ -275,9 +279,10 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
 // is with it. With `walks` (protocol 6) the link of a place a walk leads to carries how far (WithoutWalk). The link of
 // a profession ("skill:Cooking") carries what `asker` has in it. With `recipes` (protocol 9) the link of a recipe, an
 // enchant or a thing a profession makes carries the skill that takes, and what stands in the text about it
-// ("tip:(skill 300)") is nothing to draw. World thread only.
+// ("tip:(skill 300)") is nothing to draw. With `takes` (protocol 10) the link of such an item also carries the
+// ingredients, and those in the text ("tip:takes:<spell>") are nothing to draw either. World thread only.
 std::string ResolveLink(std::string_view marker, bool levels = false, Player* asker = nullptr, bool walks = false,
-    bool recipes = false);
+    bool recipes = false, bool takes = false);
 
 // The same of a profession for an addon without profession links (before protocol 8): its name, and behind it
 // "(yours: 75)" when the player has it. Empty for any other marker.

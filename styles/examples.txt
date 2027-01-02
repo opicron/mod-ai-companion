@@ -343,3 +343,7 @@ i want a faster weapon, where do i get a faster weapon, is there a faster dagger
 what is the fastest dagger in the game, which dagger attacks the fastest => find_items {"type":"dagger","speed":"faster"}
 what is the best zone for herbs for me, where should i go to pick herbs at my level (no zone and no herb named; ore: where should i mine, skins: best place for skinning) => gathering_spots {"kind":"herbs","best_zone":true}
 which of my quests are worth doing, which quests in my log should i bother with (the log, no quest named) => find_quests {"in_log":true,"sort":"worth"}
+how many achievements do i have, how many achievement points have i got, which achievement am i close to, what achievements are nearly done => achievements {}
+how do i get World Explorer, what is left for the loremaster achievement, how far am i with Explore Kalimdor (one achievement named, as the player wrote it) => achievements {"name":"World Explorer"}
+what titles can i get, which titles do i have, what title can i earn at my level => achievements {"titles":true}
+how do i become the Explorer, how do i get the title Loremaster, can i get the title Ambassador (one title named: its words without my name) => achievements {"titles":true,"name":"the Explorer"}

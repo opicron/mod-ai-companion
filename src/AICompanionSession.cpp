@@ -350,6 +350,7 @@ struct Session
     bool                 LinkWalks = false; // it reads how far a walk leads to a place (protocol 6); off likewise
     bool                 LinkSkills = false; // it shows a profession as a link (protocol 8); off likewise
     bool                 LinkRecipes = false; // it reads the skill a recipe asks for (protocol 9); off likewise
+    bool                 LinkTakes = false; // and the ingredients of what is crafted (protocol 10); off likewise
     std::string          Answer; // the form of answer the player chose in the addon; empty: AICompanion.Answer
 
     // Names the model has been shown in this conversation, for Linkify.
@@ -1671,25 +1672,26 @@ std::string NamedThings(std::string const& linked)
 }
 
 // An answer as it goes into the conversation history: things by id and name, styled parts and money as plain
-// words, no waypoint and no length of a walk, the server's own lines (Job::CountLines) left out: read as its own
-// earlier answer, the model would start to write them itself.
+// words, no waypoint, no length of a walk and nothing that only a tooltip said, the server's own lines
+// (Job::CountLines) left out: read as its own earlier answer, the model would start to write them itself.
 std::string HistoryText(std::string const& shown, std::vector<std::string> const& countLines)
 {
     std::string text;
     for (std::size_t i = 0; i < shown.size();)
     {
-        // A waypoint, "[[loc:440:51.2:28.7:>193 yd SW;Gadgetzan]]"
-        std::size_t const close = shown.compare(i, 6, "[[loc:") == 0 ? shown.find("]]", i) : std::string::npos;
-        std::size_t const way = close == std::string::npos ? close : shown.find(":>", i);
+        // A waypoint, "[[loc:440:51.2:28.7:>193 yd SW;Gadgetzan]]", or what a tooltip says, "[[tip:(skill 300)]]"
+        bool const tip = shown.compare(i, 6, "[[tip:") == 0;
+        std::size_t const close = tip || shown.compare(i, 6, "[[loc:") == 0 ? shown.find("]]", i) : std::string::npos;
+        std::size_t const way = close == std::string::npos ? close : tip ? i : shown.find(":>", i);
         if (way == std::string::npos || way > close)
         {
             text += shown[i++];
             continue;
         }
 
-        // Not text: left out, with the spaces that set it apart.
+        // Not text: left out, a waypoint with the spaces that set it apart.
         i = close + 2;
-        while (i < shown.size() && shown[i] == ' ')
+        while (!tip && i < shown.size() && shown[i] == ' ')
             ++i;
     }
 
@@ -2086,7 +2088,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 // unless `final`. `levels`: the addon reads the levels some links carry (protocol 4, see ResolveLink); `standing`:
 // also what NPC and quest links say of the player (protocol 5); `walks`: how far a walk leads to a place (protocol 6).
 std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels,
-    bool standing, bool walks, bool skills, bool recipes)
+    bool standing, bool walks, bool skills, bool recipes, bool takes)
 {
     std::size_t offset = 0;
     auto const resolve = [&](std::string_view marker)
@@ -2095,8 +2097,8 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
             return words;
 
         // What a tooltip says for a newer addon stands behind the link as words, a space in front.
-        return (!recipes && marker.starts_with("tip:") ? " " : "")
-            + ResolveLink(marker, levels, standing ? player : nullptr, walks, recipes);
+        std::string const token = ResolveLink(marker, levels, standing ? player : nullptr, walks, recipes, takes);
+        return (marker.starts_with("tip:") && token.starts_with("\\Lt") ? " " : "") + token;
     };
 
     for (std::string const& piece : DeltaPieces(outbox, offset, MaxPiecesPerFlush, final, resolve))
@@ -2174,6 +2176,7 @@ LinkNames QuestionLinks(Session const& session, Job const& job)
             && known->second.compare(0, 8, "dungeon:") == 0 && job.Given.find(known->second) == std::string::npos)
             known->second = place;
 
+    KeepHolidayNames(names, job.Rows);
     return names;
 }
 
@@ -2186,6 +2189,7 @@ std::string ModelShown(std::string text, Job const& job, Session const& session)
 
     LinkNames list = QuestionLinks(session, job);
     MergeLinkNames(list, job.RowLinks);
+    KeepHolidayNames(list, job.Rows);
     std::string shown = ShownProse(job.Continues ? WithoutCodes(text, job.Rows, true) : text, list,
         GivenTargets(job, session));
     shown.erase(0, std::min(shown.find_first_not_of("\n "), shown.size()));
@@ -2441,6 +2445,7 @@ LinkNames const& LinkListOf(Session const& session, Job& job)
         // The names Linkify knows first: the thing a name stands for there stays the one it links to.
         job.List = QuestionLinks(session, job);
         MergeLinkNames(job.List, job.RowLinks);
+        KeepHolidayNames(job.List, job.Rows);
         job.GivenIds = GivenTargets(job, session);
         job.HeldWords = std::clamp(LongestNameWords(job.List), MinHeldWords, MaxHeldWords);
         job.LongNames.clear();
@@ -3239,7 +3244,7 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
     if (player)
         session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, second ? job.ModelSent : done,
             session.LinkLevels, session.LinkStanding, session.LinkWalks, session.LinkSkills,
-            session.LinkRecipes));
+            session.LinkRecipes, session.LinkTakes));
     else
         session.Outbox.clear();
 
@@ -3451,7 +3456,7 @@ std::vector<std::string> WireProblems()
     std::size_t made = 0;
     std::vector<std::string> problems;
     for (std::string const& piece : DeltaPieces(sample, offset, sample.size(), true,
-             [](std::string_view marker) { return ResolveLink(marker, true, nullptr, true, true); }))
+             [](std::string_view marker) { return ResolveLink(marker, true, nullptr, true, true, true); }))
     {
         for (std::size_t at = piece.find("\\L"); at != std::string::npos; at = piece.find("\\L", at + 1))
             ++made;
@@ -3706,6 +3711,7 @@ void HandleMessage(Player* player, std::string_view payload)
             session.LinkWalks = protocol >= 6;
             session.LinkSkills = protocol >= 8;
             session.LinkRecipes = protocol >= 9;
+            session.LinkTakes = protocol >= 10;
             // From protocol 7 on the form of answer the player chose; empty, or a word that is none, is the setting.
             std::string_view const answer = NextField(rest);
             Config scratch;
