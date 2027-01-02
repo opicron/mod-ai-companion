@@ -273,8 +273,11 @@ TravelTarget FindZoneTravelTarget(std::string_view zone, float xPercent, float y
 // carries the skill it needs and a dungeon's link its levels. With `asker` (an addon of protocol 5) an NPC's link
 // carries how it stands to that character now, a quest's link the level it is taken from and how far the character
 // is with it. With `walks` (protocol 6) the link of a place a walk leads to carries how far (WithoutWalk). The link of
-// a profession ("skill:Cooking") carries what `asker` has in it. World thread only.
-std::string ResolveLink(std::string_view marker, bool levels = false, Player* asker = nullptr, bool walks = false);
+// a profession ("skill:Cooking") carries what `asker` has in it. With `recipes` (protocol 9) the link of a recipe, an
+// enchant or a thing a profession makes carries the skill that takes, and what stands in the text about it
+// ("tip:(skill 300)") is nothing to draw. World thread only.
+std::string ResolveLink(std::string_view marker, bool levels = false, Player* asker = nullptr, bool walks = false,
+    bool recipes = false);
 
 // The same of a profession for an addon without profession links (before protocol 8): its name, and behind it
 // "(yours: 75)" when the player has it. Empty for any other marker.

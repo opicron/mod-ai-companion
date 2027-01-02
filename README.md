@@ -4,7 +4,7 @@
 
 Ask a question in your own words, in game. A few seconds later you have the answer: the real item, the real vendor, the real drop chance, for *your* character, standing where *you* stand. No second monitor, no database site for the wrong patch, no chatbot making things up.
 
-![Hovering a spell link in an answer about what to train](screenshots/tooltip.jpg)
+![Hovering a crafted item in an answer about professions: the tooltip says which skill makes it](screenshots/tooltip.jpg)
 
 ## Why you will keep it open
 
@@ -18,7 +18,7 @@ Class, level, spec, gear, bags, quest log, reputation, professions, flight point
 A quest you finished, a trainer for another class, a vendor on the other side's turf, a drop that only falls for the Horde, an item only sold during Winter Veil: you get the answer with the reason on the line, not an empty reply and not a wrong one.
 
 **Every name is a link.**
-Hover an item, spell or quest for its tooltip, a profession for your own skill in it. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
+Hover an item, spell or quest for its tooltip, a profession for your own skill in it, an enchant or a crafted item for the skill it takes: what a tooltip can say stays out of the sentence. Click an NPC, quest, object, dungeon or place to set a waypoint (Zygor Guides Viewer or TomTom). One answer leads to the next question.
 
 **Your whole group counts.**
 "Can we do Zul'Farrak?" checks every member, bots included: level, gear, quests. "Which of my quests are my bots missing?" just works.
@@ -31,29 +31,34 @@ A hosted provider with an API key or a model on your own machine: any OpenAI-com
 
 ## See it
 
-Answers are short on purpose: one line for each item, quest, NPC or party member, starting with a link, then one sentence with the verdict. These were taken in game.
+Answers are short on purpose: the answer first, then one short line for each item, quest or NPC. These were taken in game, as four different characters, and written by the model alone from what the server looked up (`AICompanion.Answer = "model"`).
 
 <table>
 <tr>
-<td width="50%" valign="top"><b>"What should I upgrade first, and where do I get it?"</b><br><img src="screenshots/gear-upgrade.jpg" width="390" alt="The best upgrade for each slot with its source, and the one to go for"></td>
-<td width="50%" valign="top"><b>"What is worth getting in Zul'Farrak for me?"</b><br><img src="screenshots/dungeon-loot.jpg" width="390" alt="Dungeon loot judged against the character's gear, with drop chances"></td>
+<td width="50%" valign="top"><b>"What should I upgrade first, and where do I get it?"</b><br><img src="screenshots/gear-upgrade.jpg" width="390" alt="The piece to go for first with its source and what it gives, then the other slots"></td>
+<td width="50%" valign="top"><b>"Which dungeon fits me best now?"</b><br><img src="screenshots/dungeon-pick.jpg" width="390" alt="The dungeon that fits the level, its entrance and the drop that helps most"></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>"What quests can I pick up around here?"</b><br><img src="screenshots/quests-nearby.jpg" width="390" alt="Available quests with their givers"></td>
+<td width="50%" valign="top"><b>"What quests can I pick up around here?"</b><br><img src="screenshots/quests-nearby.jpg" width="390" alt="Available quests with their level and giver"></td>
+<td width="50%" valign="top"><b>"Which of my quests can I hand in, and where?"</b><br><img src="screenshots/quest-log.jpg" width="390" alt="What each open quest still needs and where"></td>
+</tr>
+<tr>
 <td width="50%" valign="top"><b>"Where are the nearest repair vendor, innkeeper and flight master?"</b><br><img src="screenshots/nearest-services.jpg" width="390" alt="The nearest of each service; click a name for a waypoint"></td>
+<td width="50%" valign="top"><b>"How do I get to Dalaran?"</b><br><img src="screenshots/route.jpg" width="390" alt="The spell that leads there, and the flights without it"></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>"How do I get to Booty Bay?"</b><br><img src="screenshots/flight-route.jpg" width="390" alt="The flight and the boat to take, step by step"></td>
-<td width="50%" valign="top"><b>"What should I train right now?"</b><br><img src="screenshots/class-spells.jpg" width="390" alt="Spells the trainer offers now, with prices"></td>
+<td width="50%" valign="top"><b>"What should I train right now?"</b><br><img src="screenshots/class-spells.jpg" width="390" alt="The next spells with their level and price"></td>
+<td width="50%" valign="top"><b>"Which poisons can I use now and who sells them?"</b><br><img src="screenshots/poisons.jpg" width="390" alt="Usable poisons with prices, what is in the bags already, and the vendors"></td>
 </tr>
 <tr>
-<td width="50%" valign="top"><b>"Are there any rare mobs near me worth killing?"</b><br><img src="screenshots/rares.jpg" width="390" alt="Rare creatures nearby, and whether any drops an upgrade"></td>
-<td width="50%" valign="top"><b>"Where can a hunter tame a scorpid in this zone?"</b><br><img src="screenshots/tame-pet.jpg" width="390" alt="Tameable creatures of a pet family in the zone"></td>
+<td width="50%" valign="top"><b>"Where can I tame a wind serpent?"</b><br><img src="screenshots/tame-pet.jpg" width="390" alt="Zones with tameable creatures of a pet family"></td>
+<td width="50%" valign="top"><b>"Are there any rare mobs near me worth killing?"</b><br><img src="screenshots/rares.jpg" width="390" alt="Rare creatures nearby, how soon they come back and whether they drop an upgrade"></td>
 </tr>
-<tr>
-<td width="50%" valign="top"><b>"What is linen cloth used for?"</b><br><img src="screenshots/used-for.jpg" width="390" alt="The recipes and quests an item is needed for, and how many you have"></td>
-<td width="50%" valign="top"><b>"What does copper ore prospect into, and where does strange dust come from?"</b><br><img src="screenshots/breakdown.jpg" width="390" alt="What prospecting gives with chances, and what to disenchant for a material"></td>
-</tr>
+</table>
+
+The server can also write the lines itself, with one sentence of the model (`AICompanion.Answer = "rows"`). Each player chooses in the addon's options:
+
+<table>
 <tr>
 <td width="50%" valign="top"><b>"Can my party do Zul'Farrak?"</b><br><img src="screenshots/party-check.jpg" width="390" alt="A member-by-member group check with a verdict"></td>
 <td width="50%" valign="top"><b>"How are my bots set up?"</b><br><img src="screenshots/bot-setup.jpg" width="390" alt="Each bot's spec and the mode it plays in, with a mismatch highlighted"></td>

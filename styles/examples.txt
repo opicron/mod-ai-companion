@@ -339,3 +339,7 @@ where is talon king ikiss, where is a person or creature by name, where does thi
 what level is thauris balgarr, what level is this creature or boss => lookup_npc {"query":"Thauris Balgarr","fact":"level"}
 what zone has the most adder's tongue, which zone is best for a herb or an ore => item_sources {"query":"Adder's Tongue","fact":"best_zone"}
 what reputation should i work on, which faction should i grind next, which rep is worth doing now => reputation {}
+i want a faster weapon, where do i get a faster weapon, is there a faster dagger for me (attack speed, against what i hold; slower the same way) => find_items {"speed":"faster","usable_by_player":true}
+what is the fastest dagger in the game, which dagger attacks the fastest => find_items {"type":"dagger","speed":"faster"}
+what is the best zone for herbs for me, where should i go to pick herbs at my level (no zone and no herb named; ore: where should i mine, skins: best place for skinning) => gathering_spots {"kind":"herbs","best_zone":true}
+which of my quests are worth doing, which quests in my log should i bother with (the log, no quest named) => find_quests {"in_log":true,"sort":"worth"}

@@ -804,12 +804,14 @@ std::string_view StripEntryEnd(std::string_view text)
     return text;
 }
 
-// Whether a marker is a part of a row's words and no thing of its own: a styled part, an amount of money, or the name
-// of a profession ("[[skill:Cooking]]"), which is a link for its tooltip alone.
+// Whether a marker is a part of a row's words and no thing of its own: a styled part, an amount of money, the name of
+// a profession ("[[skill:Cooking]]"), which is a link for its tooltip alone, or what a tooltip says ("[[tip:(skill
+// 300)]]"), which the model reads and the player does not.
 bool IsStyleMarker(std::string_view marker)
 {
     return StartsWith(marker, "[[dim:") || StartsWith(marker, "[[good:") || StartsWith(marker, "[[warn:")
-        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:") || StartsWith(marker, "[[skill:");
+        || StartsWith(marker, "[[bad:") || StartsWith(marker, "[[money:") || StartsWith(marker, "[[skill:")
+        || StartsWith(marker, "[[tip:");
 }
 
 // A waypoint ("[[loc:405:21.6:74.0:>211 yd SW;Shadowprey Village]]") says where the thing in front of it
@@ -2202,7 +2204,8 @@ bool RepeatsRow(std::string_view sentence, std::string_view row)
 std::string_view LinkTarget(std::string_view body)
 {
     std::string_view const kind = body.substr(0, body.find(':'));
-    if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money" || kind == "skill")
+    if (kind == "dim" || kind == "good" || kind == "warn" || kind == "bad" || kind == "money" || kind == "skill"
+        || kind == "tip")
         return {};
 
     std::size_t colons = kind == "loc" ? 4 : 2;
@@ -4118,9 +4121,9 @@ std::size_t MarkerEnd(std::string_view text, std::size_t at)
 
 std::string UnknownMarkerText(std::string_view marker)
 {
-    static constexpr std::array<std::string_view, 14> kinds =
+    static constexpr std::array<std::string_view, 15> kinds =
         { "item", "quest", "npc", "dungeon", "object", "spell", "member", "loc", "dim", "good", "warn", "bad",
-          "money", "skill" };
+          "money", "skill", "tip" };
     std::string_view const body = marker.substr(2, marker.size() - 4);
     std::size_t const colon = body.find(':');
     if (colon == std::string_view::npos)
@@ -4396,18 +4399,20 @@ bool SaysCount(std::string_view concluded, std::string const& number)
 
 // The server's word under a list or section of which that model reads the first `above` entries only. `total` is how
 // many entries there are, 0 when the server kept no count, and `counted` that in words, empty where a conclusion has
-// said it. Of the nearest few of many no number is given.
+// said it. Of the nearest few of many no number is given. Picks that are a part of the list are said to be one: under
+// "there are 23 in all" six glyphs were told as "the ones that fit you now".
 std::string CutCount(std::size_t above, std::size_t total, std::string const& counted, RowBook::Lookup const* lookup)
 {
     std::string const read = std::to_string(above) + " above are the ";
     if (lookup && lookup->Nearest)
         return "(The " + read + "nearest and the answer: say nothing of how many more there are.)";
 
-    std::string const picks = read + "server's picks for the player and all that the answer lists.";
+    std::string const picks = read + "server's picks for the player and all that the answer lists";
     if (!total)
-        return "(The " + picks + " The others rank lower: write no number of them.)";
+        return "(The " + picks + ". The others rank lower: write no number of them.)";
 
-    return counted.empty() ? "(The " + picks + ")" : counted + "; the " + picks + ")";
+    return (counted.empty() ? "(The " : counted + "; the ") + picks
+        + (above < total ? ", but not all there are: never call them the ones that fit.)" : ".)");
 }
 
 // What is read of a list or section the lookup cut, however short it is: its entries with a row. Given the others too,
@@ -7063,6 +7068,10 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         sentences.Add("[[skill:First Aid]]: you can use 3 of the 9 things it makes up to skill 225.");
         expect(ExpandRows("R5 heals you.", sentences) == "[[skill:First Aid]] heals you.",
             "a row that opens with a profession is named by it");
+        sentences.Add("[[spell:20034]][[tip:(skill 300)]] takes 4 [[item:16204]].");
+        expect(ExpandRows("R6 is for you.", sentences) == "[[spell:20034]] is for you."
+            && UnknownMarkerText("[[tip:(skill 300)]]").empty(),
+            "what a tooltip says is no part of a row's name and no unknown marker");
         std::map<std::string, std::string> skills;
         CollectLinkTargets(*sentences.Find(5), [](std::string_view) { return std::string(); }, skills, 10);
         expect(skills.size() == 1 && LinkListed("Raise First Aid to 225, Firstly.", skills)
@@ -7982,7 +7991,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
             return "\n(Counted by the server: there are " + std::to_string(total)
                 + " in all " + (part.empty() ? "in this list" : "under \"" + part + "\"") + "; the "
                 + std::to_string(above) + " above are the server's picks for the player and all that the answer "
-                  "lists.)\n";
+                  "lists" + (above < total ? ", but not all there are: never call them the ones that fit.)\n" : ".)\n");
         };
         {
             // A list of `lines` entries, of which the lookup says there are `total`, cut to six with a row.
@@ -8108,7 +8117,8 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 "an entry that opens the answer and has no row of its own in the list is counted with it");
             expect(readOf(3, 13).ends_with("Also: npc:7\n(Counted by the server: there are 40 kinds in all here, 13 of "
                                            "them near its level; the 6 above are the server's picks for the player and "
-                                           "all that the answer lists.)\n")
+                                           "all that the answer lists, but not all there are: never call them the "
+                                           "ones that fit.)\n")
                 && readOf(3, 9).ends_with("Also: npc:7" + under(13, 6)),
                 "a list counted by a part of what it holds gives the whole number, and the part as one");
         }
@@ -8226,7 +8236,7 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
                 return read.substr(from, read.find("Boats:\n- The Zephyr\n") - from);
             };
             std::string const picks = "(The 6 above are the server's picks for the player and all that the answer "
-                                      "lists.)\n";
+                                      "lists, but not all there are: never call them the ones that fit.)\n";
             expect(readOf("you lack 10 of the 14", "") == picks && readOf("10 kinds grow here", "Herbs:\n") == picks
                 && "\n" + readOf("you lack some", "Missing (10, near):\n") == under(10, 6, "Missing"),
                 "a number that a conclusion has is not said again under the list, one of its heading is");

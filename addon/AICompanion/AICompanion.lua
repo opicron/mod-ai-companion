@@ -12,8 +12,9 @@ local PREFIX = "AICMP"
 -- gathering skill a node needs, dungeon links the Dungeon Finder's levels; 5: NPC links may carry how the NPC
 -- stands to the player, quest links the level the quest is taken from and how far the player is with it; 6: the link
 -- of a place a walk leads to may carry how far that walk is; 7: HELLO says which form of answer the player chose; 8: a
--- profession is a link, which carries the player's skill in it
-local PROTOCOL = 8
+-- profession is a link, which carries the player's skill in it; 9: the links of recipes, enchants and crafted items
+-- carry the profession and skill they take, for the tooltip, and the text leaves it out
+local PROTOCOL = 9
 local CHUNK_BYTES = 200        -- request text per addon message
 local MAX_REQUEST_BYTES = 950  -- server default limit is 1000
 local MAX_ENTRIES = 60         -- transcript blocks kept
@@ -31,7 +32,7 @@ local DEFAULTS = {
     alpha = 85,        -- background opacity
     scale = 100,
     scrollStep = 40,   -- pixels per scrollbar arrow click or wheel notch
-    paragraphGap = 7,  -- pixels a run of empty lines in an answer takes: enough to set two parts of it apart
+    paragraphGap = 2,  -- pixels a run of empty lines in an answer takes
     rowGap = 2,        -- pixels between one row and the next
     keepTranscript = true,
 }
@@ -133,6 +134,8 @@ local objectInfo = {}
 local questInfo = {}
 -- Profession links, by skill id: { name, kind, rank, max, title }; rank, max and title are the player's own.
 local skillInfo = {}
+-- What a profession makes, by link ("item:4390", "spell:20034"): the profession and the skill it takes, "Engineering 175".
+local recipeInfo = {}
 
 local frame, scroll, child, input, button, measure, statusLine
 local blocks = {}
@@ -203,9 +206,11 @@ end
 local function BuildLinkText(token)
     local kind, body = token:sub(1, 1), token:sub(2)
     if kind == "i" then
-        local id, quality, name = body:match("^(%d+)%^(%d+)%^(.*)$")
+        -- What makes it comes last (protocol 9); an older server sends three fields.
+        local id, quality, name, made = body:match("^(%d+)%^(%d+)%^([^%^]*)%^?(.*)$")
         if id then
             RequestItem(id)
+            recipeInfo["item:" .. id] = made ~= "" and made or nil
             return (QUALITY_COLORS[tonumber(quality)] or QUALITY_COLORS[1]) .. "|Hitem:" .. id
                 .. ":0:0:0:0:0:0:0:" .. UnitLevel("player") .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
@@ -250,8 +255,10 @@ local function BuildLinkText(token)
         end
     elseif kind == "s" then
         -- A spell: the client knows it, so its own link and tooltip are used.
-        local id, name = body:match("^(%d+)%^(.*)$")
+        -- The skill a recipe or an enchant takes comes last (protocol 9); an older server sends two fields.
+        local id, name, needs = body:match("^(%d+)%^([^%^]*)%^?(.*)$")
         if id then
+            recipeInfo["spell:" .. id] = needs ~= "" and needs or nil
             return COLOR_SPELL .. "|Hspell:" .. id .. "|h[" .. Sanitize(name) .. "]|h|r"
         end
     elseif kind == "k" then
@@ -629,6 +636,17 @@ local function OwnSkill(info)
     return info.rank, info.max
 end
 
+-- The line on what a recipe, an enchant or a crafted item takes, under the client's own tooltip: that one says it of a
+-- recipe item only.
+local function AddRecipeLine(link)
+    local kind, id = link:match("^(%a+):(%d+)")
+    local profession, skill = (kind and recipeInfo[kind .. ":" .. id] or ""):match("^(.+) (%d+)$")
+    if profession then
+        GameTooltip:AddLine((kind == "item" and "Made with " or "Requires ") .. profession .. " (" .. skill .. ")",
+            1, 1, 1)
+    end
+end
+
 -- Lines to put back on a quest tooltip once the client has filled it: { owner, link, travel, first, at }.
 local lateLines
 
@@ -754,6 +772,7 @@ local function OnLinkEnter(self, link)
         return -- a link of ours that is made no longer, in a transcript an older version kept
     else
         GameTooltip:SetHyperlink(link)
+        AddRecipeLine(link)
     end
     local travel = state.travel and (npcId or dungeonId or placeX or objectId or link:match("^quest:"))
     local first = AddClickLines(link, travel)
@@ -820,6 +839,7 @@ local function UpdatePendingTooltip()
         pendingLink, pendingOwner = nil, nil
         GameTooltip:SetOwner(owner, "ANCHOR_NONE")
         GameTooltip:SetHyperlink(link)
+        AddRecipeLine(link)
         GameTooltip:Show()
         PlaceLinkTooltip()
         HideCompare() -- UpdateCompare reopens them for the item now shown
@@ -2093,6 +2113,13 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             end
             db.fontDefaultsVersion = 2
         end
+        -- The same for the space of an empty line, which was 7 pixels. Once: a 7 the player picks later stays.
+        if not db.gapDefaultsVersion then
+            if db.paragraphGap == 7 then
+                db.paragraphGap = nil
+            end
+            db.gapDefaultsVersion = 1
+        end
         for key, value in pairs(DEFAULTS) do
             if db[key] == nil then
                 db[key] = value
@@ -2113,6 +2140,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             objectInfo = db.objectInfo or objectInfo
             questInfo = db.questInfo or questInfo
             skillInfo = db.skillInfo or skillInfo
+            recipeInfo = db.recipeInfo or recipeInfo
             state.restoredEntries = #db.transcript > 0
             for _, saved in ipairs(db.transcript) do
                 local entry = { prefix = saved.prefix, text = saved.text, continued = saved.continued,
@@ -2136,7 +2164,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
         SendHello()
     elseif event == "PLAYER_LOGOUT" then
         db.transcript, db.npcInfo, db.dungeonInfo, db.memberInfo, db.placeNames = nil, nil, nil, nil, nil
-        db.objectInfo, db.wayInfo, db.questInfo, db.skillInfo = nil, nil, nil, nil
+        db.objectInfo, db.wayInfo, db.questInfo, db.skillInfo, db.recipeInfo = nil, nil, nil, nil, nil
         if db.keepTranscript then
             db.transcript = {}
             for _, entry in ipairs(state.entries) do
@@ -2145,7 +2173,7 @@ events:SetScript("OnEvent", function(_, event, prefix, message, _, sender)
             end
             db.npcInfo, db.dungeonInfo = npcInfo, dungeonInfo
             db.memberInfo, db.placeNames, db.objectInfo = memberInfo, placeNames, objectInfo
-            db.wayInfo, db.questInfo, db.skillInfo = wayInfo, questInfo, skillInfo
+            db.wayInfo, db.questInfo, db.skillInfo, db.recipeInfo = wayInfo, questInfo, skillInfo, recipeInfo
             -- And the place in it.
             db.atEnd = stickToEnd
             db.scrollOffset = (frame and frame:IsShown()) and scroll:GetVerticalScroll() or restoreOffset

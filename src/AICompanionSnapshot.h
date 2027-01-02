@@ -64,6 +64,10 @@ void FreeBagSlots(Player* player, uint32_t& general, uint32_t& special,
 // kind of item only)". With `row`: the sentence a display row says to the character, its bags as links.
 std::string FreeBagSlotsText(Player* player, bool row = false);
 
+// A skill of the character's with the cap of its rank, without what race, gear or a lure add, and that behind them:
+// "70/75 (+15, counts as 85)". With the bonus in the cap alone, "70/90" read as twenty points to gain.
+std::string SkillStanding(Player const* player, unsigned int skill);
+
 // Compact plain-text description of the character for the prompt: identity,
 // talents, location, gold, equipped gear, quest log, professions.
 // Reads live Player state, so world thread only. `settled`: where its last lines begin, the ones that change from

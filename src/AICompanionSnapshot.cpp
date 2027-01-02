@@ -446,6 +446,13 @@ std::string QuestLeft(Player* player, Quest const& quest)
 }
 }
 
+std::string SkillStanding(Player const* player, unsigned int skill)
+{
+    int32 const bonus = player->GetSkillPermBonusValue(skill) + player->GetSkillTempBonusValue(skill);
+    return Acore::StringFormat("{}/{}", player->GetPureSkillValue(skill), player->GetPureMaxSkillValue(skill))
+        + (bonus ? Acore::StringFormat(" ({:+}, counts as {})", bonus, player->GetSkillValue(skill)) : std::string());
+}
+
 std::string BuildSnapshot(Player* player, std::size_t* settled, std::size_t* clock)
 {
     LocaleConstant const locale = player->GetSession()->GetSessionDbcLocale();
@@ -499,8 +506,8 @@ std::string BuildSnapshot(Player* player, std::size_t* settled, std::size_t* clo
             if (!skill || skill->categoryId != SKILL_CATEGORY_WEAPON || !skill->name[LOCALE_enUS] || !*skill->name[LOCALE_enUS])
                 continue;
 
-            skills += Acore::StringFormat("{}{} {}/{}", skills.empty() ? "" : ", ", skill->name[LOCALE_enUS],
-                player->GetPureSkillValue(skillId), player->GetMaxSkillValue(skillId));
+            skills += Acore::StringFormat("{}{} {}", skills.empty() ? "" : ", ", skill->name[LOCALE_enUS],
+                SkillStanding(player, skillId));
         }
 
         if (!skills.empty())
@@ -640,8 +647,7 @@ std::string BuildSnapshot(Player* player, std::size_t* settled, std::size_t* clo
         if (!name || !*name)
             continue;
 
-        professions += Acore::StringFormat("- {} {}/{}\n", name,
-            player->GetPureSkillValue(skillId), player->GetMaxSkillValue(skillId));
+        professions += Acore::StringFormat("- {} {}\n", name, SkillStanding(player, skillId));
     }
 
     out += professions.empty() ? "Professions: none\n" : "Professions:\n" + professions;

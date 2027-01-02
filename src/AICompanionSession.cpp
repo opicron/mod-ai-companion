@@ -349,6 +349,7 @@ struct Session
     bool                 LinkStanding = false;
     bool                 LinkWalks = false; // it reads how far a walk leads to a place (protocol 6); off likewise
     bool                 LinkSkills = false; // it shows a profession as a link (protocol 8); off likewise
+    bool                 LinkRecipes = false; // it reads the skill a recipe asks for (protocol 9); off likewise
     std::string          Answer; // the form of answer the player chose in the addon; empty: AICompanion.Answer
 
     // Names the model has been shown in this conversation, for Linkify.
@@ -2085,7 +2086,7 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 // unless `final`. `levels`: the addon reads the levels some links carry (protocol 4, see ResolveLink); `standing`:
 // also what NPC and quest links say of the player (protocol 5); `walks`: how far a walk leads to a place (protocol 6).
 std::size_t SendText(Player* player, std::string const& id, std::string const& outbox, bool final, bool levels,
-    bool standing, bool walks, bool skills)
+    bool standing, bool walks, bool skills, bool recipes)
 {
     std::size_t offset = 0;
     auto const resolve = [&](std::string_view marker)
@@ -2093,7 +2094,9 @@ std::size_t SendText(Player* player, std::string const& id, std::string const& o
         if (std::string words = skills ? std::string() : ProfessionAsWords(marker, player); !words.empty())
             return words;
 
-        return ResolveLink(marker, levels, standing ? player : nullptr, walks);
+        // What a tooltip says for a newer addon stands behind the link as words, a space in front.
+        return (!recipes && marker.starts_with("tip:") ? " " : "")
+            + ResolveLink(marker, levels, standing ? player : nullptr, walks, recipes);
     };
 
     for (std::string const& piece : DeltaPieces(outbox, offset, MaxPiecesPerFlush, final, resolve))
@@ -3235,7 +3238,8 @@ bool Flush(ObjectGuid guid, Session& session, Config const& config)
 
     if (player)
         session.Outbox.erase(0, SendText(player, job.Id, session.Outbox, second ? job.ModelSent : done,
-            session.LinkLevels, session.LinkStanding, session.LinkWalks, session.LinkSkills));
+            session.LinkLevels, session.LinkStanding, session.LinkWalks, session.LinkSkills,
+            session.LinkRecipes));
     else
         session.Outbox.clear();
 
@@ -3429,8 +3433,8 @@ std::vector<std::string> WireProblems()
 
     uint32 const zoneId = longest["loc"].second;
     longest.erase("loc");
-    std::string sample = "It costs [[money:1250]], [[dim:in all]], with [[skill:Cooking]].\n";
-    std::size_t links = 5;
+    std::string sample = "It costs [[money:1250]], [[dim:in all]], with [[skill:Cooking]][[tip:(skill 300)]].\n";
+    std::size_t links = 6;
     for (auto const& [kind, thing] : longest)
         if (thing.second)
         {
@@ -3447,7 +3451,7 @@ std::vector<std::string> WireProblems()
     std::size_t made = 0;
     std::vector<std::string> problems;
     for (std::string const& piece : DeltaPieces(sample, offset, sample.size(), true,
-             [](std::string_view marker) { return ResolveLink(marker, true, nullptr, true); }))
+             [](std::string_view marker) { return ResolveLink(marker, true, nullptr, true, true); }))
     {
         for (std::size_t at = piece.find("\\L"); at != std::string::npos; at = piece.find("\\L", at + 1))
             ++made;
@@ -3701,6 +3705,7 @@ void HandleMessage(Player* player, std::string_view payload)
             session.LinkStanding = protocol >= 5;
             session.LinkWalks = protocol >= 6;
             session.LinkSkills = protocol >= 8;
+            session.LinkRecipes = protocol >= 9;
             // From protocol 7 on the form of answer the player chose; empty, or a word that is none, is the setting.
             std::string_view const answer = NextField(rest);
             Config scratch;
