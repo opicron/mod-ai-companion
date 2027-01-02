@@ -359,3 +359,7 @@ which elixir, flask or scroll should i use, what gives me better stats for a whi
 where do i find a portal, which portals can i use, where are the portals (a portal, and no place it should lead to) => flight_paths {"portals":true}
 what is in my guild bank, where do my guild bank items come from, does my guild have a bank => list_inventory {"location":"guild_bank"}
 which skill of me is too low, are my skills good for my level, is my weapon skill up to date, which profession is behind => profession_info {}
+what drops here that i can use, what can i farm here for my professions, which mobs here drop cloth or meat for me (the creatures of a zone, none named) => loot_table {"usable_by_player":true}
+what drops in westfall that is useful for me, what can i farm in desolace => loot_table {"zone":"Westfall","usable_by_player":true}
+what can i do in 20 minutes, i have only half an hour, what can i do quickly before i log off, im bored (a short time or nothing named, not a quest asked for) => find_quests {"little_time":true}
+what is going on in this town, what is here in town (the town the character stands in) => find_nearby {}

@@ -1209,6 +1209,12 @@ void RowBook::AddMore(std::size_t number, std::string more)
         _more[number] = std::move(more);
 }
 
+void RowBook::Extend(std::size_t number, std::string const& sentence)
+{
+    if (Find(number) && !sentence.empty())
+        _rows[number - 1] += " " + sentence;
+}
+
 std::string const& RowBook::MoreOf(std::size_t number) const
 {
     static std::string const none;
@@ -8511,6 +8517,13 @@ std::vector<std::string> RunSelfTests(std::size_t& passed)
         expect(brief(HeadsOf(near, 1, { 1, 2 })) == "0|[[npc:352]]|[[loc:1519:71.0:72.5:>632 yd W;Stormwind City]]|"
                 "[[npc:352]][[npc:523]]",
             "the nearest that opens a list of NPCs is the first of them");
+
+        near.Extend(2, "Where you stand with it: [[warn:needs level 77]].");
+        near.Extend(9, "Nothing.");
+        expect(near.Size() == 2 && *near.Find(1) == "[[npc:352]][[loc:1519:71.0:72.5:>632 yd W;Stormwind City]] stands "
+                "nearest." && *near.Find(2) == "[[npc:523]] stands in Westfall. Where you stand with it: [[warn:needs "
+                "level 77]].",
+            "a sentence on what bars the character goes behind the row it is about, and nowhere else");
 
         // The dungeon a list opens with has an entry, which the opening row has said already; so has the zone to go to.
         RowBook picks;

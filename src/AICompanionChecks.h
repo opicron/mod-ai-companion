@@ -311,6 +311,10 @@ public:
     // Empty for a row that has nothing more to say.
     std::string const& MoreOf(std::size_t number) const;
 
+    // Puts a sentence behind a row: what bars the character from the thing a line is about, which became the
+    // conclusion that opens the answer after it was written.
+    void Extend(std::size_t number, std::string const& sentence);
+
     // Withdraws a row the model is not shown after all.
     void Hide(std::size_t number);
 
