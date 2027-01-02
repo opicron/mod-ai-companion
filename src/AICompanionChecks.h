@@ -429,6 +429,7 @@ public:
         std::size_t              CountOf = 0;     // its list is counted by this part of what it lists (NoteCountOf)
         std::string              CountSays;       // what is counted, in words; empty: a conclusion has told it
         std::string              Entries;         // what its entries are, for the count line (NoteEntries)
+        std::string              Order;           // what its first entries are of all of them (NoteOrder)
         std::optional<std::size_t> ReadFirst;     // its list goes by turn, that many entries are due (NoteReadFirst)
         bool                     Offer = false;   // it lists what else could be done (NoteOffer)
         bool                     Names = false;   // an offer of names alone, to look one of them up (NoteOffer)
@@ -488,6 +489,10 @@ public:
     // What the entries of the lookup that is running are ("other gear slots"), for the line under an answer of rows
     // that counts those it leaves out: "2 more" under slots that a conclusion had counted read as two of any kind.
     void NoteEntries(std::string what);
+    // What the first entries of the list of the lookup that is running are of all of them, as a name for them ("the
+    // most common"): where the list is cut, a model that writes the whole answer itself says with the picks how many
+    // there are and that these are those (CodelessView).
+    void NoteOrder(std::string first);
     // The list of the lookup that is running goes by turn, as a quest log: its first `entries` can be acted on now
     // (the quests to hand in). A model that writes the whole answer itself always reads those, and of what comes
     // later only the entries with a row (CodelessView). In an answer of rows they come with the lookup's opening

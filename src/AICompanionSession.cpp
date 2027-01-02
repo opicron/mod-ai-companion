@@ -1820,6 +1820,9 @@ std::string RecordedResult(Job& job, ToolCall& call)
     if (auto const entries = recorded.find("entries"); entries != recorded.end() && entries->is_string())
         job.Rows.NoteEntries(entries->get<std::string>());
 
+    if (auto const order = recorded.find("order"); order != recorded.end() && order->is_string())
+        job.Rows.NoteOrder(order->get<std::string>());
+
     if (auto const first = recorded.find("read_first"); first != recorded.end() && first->is_number_unsigned())
         job.Rows.NoteReadFirst(first->get<std::size_t>());
 
@@ -2015,6 +2018,9 @@ void ServeTools(Player* player, Session& session, Job& job, Config const& config
 
             if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().Entries.empty())
                 job.Lookups.back()["entries"] = job.Rows.Lookups().back().Entries;
+
+            if (job.Rows.Lookups().size() > lookupsBefore && !job.Rows.Lookups().back().Order.empty())
+                job.Lookups.back()["order"] = job.Rows.Lookups().back().Order;
 
             if (job.Rows.Lookups().size() > lookupsBefore && job.Rows.Lookups().back().ReadFirst)
                 job.Lookups.back()["read_first"] = *job.Rows.Lookups().back().ReadFirst;

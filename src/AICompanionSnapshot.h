@@ -54,6 +54,9 @@ std::vector<GroupMember> GroupMembers(Player* player);
 // character. World thread only.
 bool DescribeCharacter(std::string const& name, GroupMember& out);
 
+// Whether any of a class's talent trees is one to tank with.
+bool CanTank(unsigned char cls);
+
 // The free bag slots of a character: `general` in the backpack and the bags that take any item, `special` in the
 // bags that take one kind of item only (a quiver, a soul bag, a herb bag), which `specialBags` then names.
 // Counted together, free room for arrows or soul shards read as room for loot. World thread only.

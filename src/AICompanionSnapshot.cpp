@@ -319,6 +319,16 @@ bool DescribeCharacter(std::string const& name, GroupMember& out)
     return guid && DescribeOffline(guid, out);
 }
 
+bool CanTank(unsigned char cls)
+{
+    constexpr uint8 Trees = 3;
+    for (uint8 tree = 0; tree < Trees; ++tree)
+        if (TreeRoles(cls, tree) & GROUP_ROLE_TANK)
+            return true;
+
+    return false;
+}
+
 char const* TreeName(uint8 cls, uint8 tab)
 {
     return TalentTreeName(cls, tab);

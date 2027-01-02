@@ -588,6 +588,11 @@ local function AddClickLines(link, travel)
     local wayKind, wayId, way = WayFor(link)
     local quest = wayKind == "quest" and questInfo[wayId]
     if quest then
+        -- The quest's own level, which the client shows by the colour of the name alone. (-1: it goes with the player's.)
+        local level = tonumber(link:match("^quest:%d+:(%-?%d+)"))
+        if level and level > 0 then
+            add("Level " .. level, 1, 0.82, 0)
+        end
         if (tonumber(quest.required) or 0) > 1 then
             add("Requires level " .. quest.required, 1, 1, 1)
         end

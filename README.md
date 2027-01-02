@@ -215,16 +215,16 @@ Server admins can also ask from the console or over SOAP, without a client: `.ai
 | `npc_offers` | What a vendor sells and a trainer teaches, with costs. |
 | `lookup_dungeon` | Group size, enemy levels, entrance, bosses, entry requirements; on request, whether your group is ready. |
 | `profession_info` | Your recipes, reagents, and what you can craft now; what any profession makes at a skill level; how one named thing is made and what an enchant gives; a kind of thing as what you can make or use; every profession judged for your character. |
-| `find_enchants` | The enchant on each piece you wear and the best one that fits it for your class and spec; or every enchant for one slot, with who makes it. |
+| `find_enchants` | The enchant on each piece you wear and the best one that fits it for your class and spec; or every enchant for one slot, with who makes it; the sharpening stones and oils for a weapon. |
 | `party_status` | Bag space, durability and quest differences of your group. |
 | `flight_paths` | Your faction's flight points, known or not, the flights to take to a town or to a dungeon's door, and the boats and zeppelins that stop there. |
 | `reputation` | Your standings; for one faction its rewards and how to gain standing. |
 | `achievements` | Achievements earned and nearest to done, or one by name with its parts and your progress; your titles and how to get one. |
 | `zone_info` | A zone's level range and the zones that fit your level. |
-| `zone_creatures` | What can be fought in a zone, by level; pets a hunter can tame; the zone's rare creatures. |
+| `zone_creatures` | What can be fought in a zone, by level; the elites too strong to fight alone; pets a hunter can tame; the zone's rare creatures. |
 | `gathering_spots` | Herb and ore nodes of a zone, and what fishing gives. |
 | `lookup_name` | A name with nothing that says what it is: every kind of thing that carries it (a quest, an item, an NPC, a place), or the closest names when it is misspelled. |
-| `character_stats` | The character's own ratings, durability with the worst piece and repair cost, and average item level. |
+| `character_stats` | The character's own ratings, durability with the worst piece and repair cost, and average item level; the hit, expertise and defense caps. |
 | `general_knowledge` | No data: the model calls it when an answer comes from its own knowledge of the game, and the server then marks the answer as general knowledge, not this server's data. The server adds the mark by itself when an answer used no lookup and states a name or number the character state does not hold. |
 | `read_guide` | Opens one of your own guide files. |
 

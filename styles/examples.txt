@@ -347,3 +347,9 @@ how many achievements do i have, how many achievement points have i got, which a
 how do i get World Explorer, what is left for the loremaster achievement, how far am i with Explore Kalimdor (one achievement named, as the player wrote it) => achievements {"name":"World Explorer"}
 what titles can i get, which titles do i have, what title can i earn at my level => achievements {"titles":true}
 how do i become the Explorer, how do i get the title Loremaster, can i get the title Ambassador (one title named: its words without my name) => achievements {"titles":true,"name":"the Explorer"}
+are there elites here i can not do alone, which elites around here are too strong for me => zone_creatures {"dangers":true,"rank":"elite"}
+is there a faster dagger for me, i want a faster sword, a slower two-hand mace for me (a kind of weapon is named: give its type) => find_items {"type":"dagger","speed":"faster","usable_by_player":true}
+what pet should i get, which companion can i buy, where do i get a cat or a vanity pet (mounts: category mount) => find_items {"category":"companion"}
+which rune or stone makes my weapon better, what can i put on my weapon, which sharpening stone or oil should i use => find_enchants {"slot":"main_hand"}
+what is the defense cap for tanking, what is the defense cap at 80, how much defense so a boss does not crit me (for_class only when a class is named) => character_stats {"caps":true,"cap":"defense"}
+how are my bots set up, what spec is each of my bots and which role do they play, do the talents of my bots fit => party_status {}
